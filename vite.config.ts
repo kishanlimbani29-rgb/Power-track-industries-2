@@ -4,12 +4,13 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
+export default defineConfig(({ command }) => {
   return {
     plugins: [
       react(),
       tailwindcss(),
       VitePWA({
+        disable: command === 'serve',
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pti-logo.png', 'logo.png'],
         manifest: {

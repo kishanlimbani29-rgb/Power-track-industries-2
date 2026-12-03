@@ -16,9 +16,37 @@ export interface KhataEntry {
   paymentEntry?: PaymentEntry;
   advance?: CustomerAdvance;
   salesReturn?: SalesReturn;
+  // One Receive-payment spread over several bills, shown as a single row
+  paymentGroup?: { sale: Sale; payment: PaymentEntry }[];
 }
 
+// Customer added from the Customers page (stored in the 'customers' collection)
+export interface SavedCustomer {
+  id: string;
+  name: string;
+  nameKey: string;
+  phone?: string;
+  address?: string;
+  gstin?: string;
+  openingDue?: number; // old due when the customer was added
+  createdAt: string;
+  createdBy?: string;
+  createdByName?: string;
+}
+
+// Same-name check: ignores capitals and extra spaces
+export const customerNameKey = (name?: string): string => (name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+// Same-phone check: last 10 digits (empty when fewer than 6 digits)
+export const customerPhoneKey = (phone?: string): string => {
+  const d = (phone || '').replace(/\D/g, '');
+  if (d.length < 6) return '';
+  return d.length >= 10 ? d.slice(-10) : d;
+};
+
 export interface CustomerAccount {
+  savedCustomerId?: string;
+  openingDue: number;
   key: string;
   name: string;
   phone: string;
@@ -40,8 +68,14 @@ export interface CustomerAccount {
   balanceDue: number;
   billsCount: number;
   lastSaleAt: string;
-  khataRows: KhataEntry[]; // newest first
+  khataRows: KhataEntry[]; // oldest first
 }
+
+// Bill date typed on the sale form is saved in notes as "Bill Date: YYYY-MM-DD"
+const billDateFromNotes = (notes?: string): string => {
+  const m = (notes || '').match(/Bill Date:\s*(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : '';
+};
 
 const normalizePhoneKey = (phone?: string): string => {
   const digits = (phone || '').replace(/\D/g, '');
@@ -100,7 +134,8 @@ const fmtCompactRupee = (n: number): string => {
 export function buildCustomerAccounts(
   sales: Sale[],
   salesReturns: SalesReturn[],
-  customerAdvances: CustomerAdvance[] = []
+  customerAdvances: CustomerAdvance[] = [],
+  savedCustomers: SavedCustomer[] = []
 ): CustomerAccount[] {
   // Sales arrive newest-first from Firestore. Group active + cancelled sales cleanly.
   const returnsBySaleId = new Map<string, SalesReturn[]>();
@@ -120,6 +155,9 @@ export function buildCustomerAccounts(
       gstin: string;
       sales: Sale[];
       advances: CustomerAdvance[];
+      savedId?: string;
+      openingDue?: number;
+      openingAt?: string;
     }
   >();
 
@@ -166,6 +204,68 @@ export function buildCustomerAccounts(
     }
   }
 
+  // Saved customers (added from the Customers page) — shown even with no bills yet
+  for (const sc of savedCustomers) {
+    // If the phone already belongs to a customer with a DIFFERENT name, keep this one separate
+    const phoneKey = getCustomerKey({ name: sc.name, phone: sc.phone });
+    const clashGroup = groups.get(phoneKey);
+    const key =
+      clashGroup && customerNameKey(clashGroup.name) !== customerNameKey(sc.name) ? `saved:${sc.id}` : phoneKey;
+    const existing = groups.get(key);
+    if (!existing) {
+      groups.set(key, {
+        key,
+        name: (sc.name || 'Customer').trim(),
+        phone: (sc.phone || '').trim(),
+        address: (sc.address || '').trim(),
+        gstin: (sc.gstin || '').trim(),
+        sales: [],
+        advances: [],
+        savedId: sc.id,
+        openingDue: sc.openingDue || 0,
+        openingAt: sc.createdAt,
+      });
+    } else {
+      existing.savedId = sc.id;
+      existing.openingDue = sc.openingDue || 0;
+      existing.openingAt = sc.createdAt;
+      if (!existing.phone && sc.phone) existing.phone = sc.phone.trim();
+      if (!existing.address && sc.address) existing.address = sc.address.trim();
+      if (!existing.gstin && sc.gstin) existing.gstin = sc.gstin.trim();
+    }
+  }
+
+  // Third pass: same customer saved once WITHOUT phone (name only) and later WITH phone.
+  // Merge the name-only entries into the phone customer when exactly one phone customer has that name.
+  const phoneKeysByName = new Map<string, string[]>();
+  for (const g of groups.values()) {
+    if (!g.key.startsWith('phone:')) continue;
+    const n = (g.name || '').trim().toLowerCase();
+    if (!n) continue;
+    const arr = phoneKeysByName.get(n) || [];
+    arr.push(g.key);
+    phoneKeysByName.set(n, arr);
+  }
+  for (const [k, g] of Array.from(groups.entries())) {
+    if (!k.startsWith('name:')) continue;
+    const targets = phoneKeysByName.get(k.slice(5));
+    if (!targets || targets.length !== 1) continue;
+    const target = groups.get(targets[0]);
+    if (!target) continue;
+    target.sales.push(...g.sales);
+    target.advances.push(...g.advances);
+    if (!target.address && g.address) target.address = g.address;
+    if (!target.gstin && g.gstin) target.gstin = g.gstin;
+    if (!target.savedId && g.savedId) target.savedId = g.savedId;
+    if (!target.openingDue && g.openingDue) {
+      target.openingDue = g.openingDue;
+      target.openingAt = g.openingAt;
+    }
+    target.sales.sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt));
+    target.advances.sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt));
+    groups.delete(k);
+  }
+
   const nowMs = Date.now();
   const result: CustomerAccount[] = [];
 
@@ -181,6 +281,21 @@ export function buildCustomerAccounts(
     let oldestUnpaidMs = Infinity;
 
     const rawEvents: Omit<KhataEntry, 'balanceAfter'>[] = [];
+
+    // Old due entered when the customer was added
+    const openingDue = round2(g.openingDue || 0);
+    if (openingDue > 0.009) {
+      rawInvoicesDue = round2(rawInvoicesDue + openingDue);
+      rawEvents.push({
+        id: `opening-${g.savedId || g.key}`,
+        kind: 'bill',
+        timestamp: g.openingAt || '2000-01-01T00:00:00',
+        date: g.openingAt || '',
+        detail: 'Old due (opening balance)',
+        billAmount: openingDue,
+        paidAmount: null,
+      });
+    }
 
     for (const s of liveSales) {
       const pos = moneyPosition(s);
@@ -204,16 +319,41 @@ export function buildCustomerAccounts(
       }
 
       const prodText = itemsSummary(s.lines);
+      // Show and order the bill by its bill date (time of day kept from when it was saved)
+      const bd = billDateFromNotes(s.notes);
+      let billTs = s.createdAt;
+      if (bd) {
+        const c = new Date(s.createdAt);
+        const hh = isNaN(c.getTime()) ? '12:00:00' : `${String(c.getHours()).padStart(2, '0')}:${String(c.getMinutes()).padStart(2, '0')}:${String(c.getSeconds()).padStart(2, '0')}`;
+        billTs = `${bd}T${hh}`;
+      }
       rawEvents.push({
         id: `bill-${s.id}`,
         kind: 'bill',
-        timestamp: s.createdAt,
-        date: s.createdAt,
+        timestamp: billTs,
+        date: billTs,
         detail: prodText ? `${s.invoiceNumber} · ${prodText}` : s.invoiceNumber,
         billAmount: round2(s.grandTotal || 0),
         paidAmount: null,
         sale: s,
       });
+
+      const modeLabel = (mode?: string): string => {
+        switch ((mode || 'cash').toLowerCase()) {
+          case 'cash':
+            return 'Cash';
+          case 'upi':
+            return 'UPI';
+          case 'bank':
+            return 'Bank';
+          case 'cheque':
+            return 'Cheque';
+          case 'advance':
+            return 'Advance';
+          default:
+            return 'Other';
+        }
+      };
 
       for (const p of s.payments || []) {
         if (p.mode === 'advance') {
@@ -236,7 +376,7 @@ export function buildCustomerAccounts(
             kind: 'payment',
             timestamp: p.date && p.date.length === 10 ? `${p.date}T12:00:00` : p.date || s.createdAt,
             date: p.date || s.createdAt,
-            detail: `Payment · ${(p.mode || 'cash').toUpperCase()}`,
+            detail: `Payment · ${modeLabel(p.mode)}`,
             subDetail: `${s.invoiceNumber}${p.note ? ` · ${p.note}` : ''}`,
             billAmount: null,
             paidAmount: round2(p.amount || 0),
@@ -252,7 +392,7 @@ export function buildCustomerAccounts(
           kind: 'refund',
           timestamp: rf.date && rf.date.length === 10 ? `${rf.date}T12:00:00` : rf.date || s.createdAt,
           date: rf.date || s.createdAt,
-          detail: `Refund · ${(rf.mode || 'cash').toUpperCase()}`,
+          detail: `Refund · ${modeLabel(rf.mode)}`,
           subDetail: `${s.invoiceNumber}${rf.note ? ` · ${rf.note}` : ''}`,
           billAmount: round2(rf.amount || 0),
           paidAmount: null,
@@ -277,6 +417,21 @@ export function buildCustomerAccounts(
       }
     }
 
+    const advModeLabel = (mode?: string): string => {
+      switch ((mode || 'cash').toLowerCase()) {
+        case 'cash':
+          return 'Cash';
+        case 'upi':
+          return 'UPI';
+        case 'bank':
+          return 'Bank';
+        case 'cheque':
+          return 'Cheque';
+        default:
+          return 'Other';
+      }
+    };
+
     let advanceRemaining = 0;
     for (const adv of g.advances) {
       totalPaid = round2(totalPaid + (adv.amount || 0));
@@ -290,13 +445,54 @@ export function buildCustomerAccounts(
         kind: 'advance',
         timestamp: adv.date && adv.date.length === 10 ? `${adv.date}T12:00:00` : adv.createdAt,
         date: adv.date || adv.createdAt,
-        detail: `Advance received ${(adv.mode || 'cash').toUpperCase()}`,
+        detail: `Advance received · ${advModeLabel(adv.mode)}`,
         subDetail: [remPart, adv.note].filter(Boolean).join(' · '),
         billAmount: null,
         paidAmount: round2(adv.amount || 0),
         advance: adv,
       });
     }
+
+    // One payment line that cleared several bills -> show it as ONE payment row.
+    // Entries with groupId group strictly by groupId so two separate lines for the
+    // same customer (even same mode/date/note) never merge into one row.
+    const groupBuckets = new Map<string, Omit<KhataEntry, 'balanceAfter'>[]>();
+    for (const ev of rawEvents) {
+      const p = ev.paymentEntry;
+      if (ev.kind !== 'payment' || !p || !ev.sale) continue;
+      let bucketKey: string | null = null;
+      if (p.groupId) {
+        bucketKey = `grp:${p.groupId}`;
+      } else if ((p.note || '').includes('On-account payment')) {
+        const recMs = toMs(p.recordedAt || '');
+        bucketKey = [p.date, p.mode, p.note, p.recordedBy, Math.round(recMs / 120000)].join('|');
+      }
+      if (!bucketKey) continue;
+      const arr = groupBuckets.get(bucketKey) || [];
+      arr.push(ev);
+      groupBuckets.set(bucketKey, arr);
+    }
+    const groupedIds = new Set<string>();
+    const mergedEvents: Omit<KhataEntry, 'balanceAfter'>[] = [];
+    for (const list of groupBuckets.values()) {
+      if (list.length < 2) continue;
+      const first = list[0];
+      const parts = list.map((e) => ({ sale: e.sale as Sale, payment: e.paymentEntry as PaymentEntry }));
+      const extraNote = (first.paymentEntry?.note || '').replace(/\s*·?\s*On-account payment$/, '').trim();
+      list.forEach((e) => groupedIds.add(e.id));
+      mergedEvents.push({
+        id: `paygroup-${first.id}`,
+        kind: 'payment',
+        timestamp: first.timestamp,
+        date: first.date,
+        detail: first.detail,
+        subDetail: parts.map((x) => x.sale.invoiceNumber).join(', ') + (extraNote ? ` · ${extraNote}` : ''),
+        billAmount: null,
+        paidAmount: round2(list.reduce((a, e) => a + (e.paidAmount || 0), 0)),
+        paymentGroup: parts,
+      });
+    }
+    const finalEvents = rawEvents.filter((e) => !groupedIds.has(e.id)).concat(mergedEvents);
 
     // Compute running balance chronologically oldest -> newest, then reverse to newest-first
     const kindOrder: Record<KhataEntry['kind'], number> = {
@@ -307,10 +503,17 @@ export function buildCustomerAccounts(
       payment: 4,
       refund: 5,
     };
-    const chronological = [...rawEvents].sort((a, b) => {
-      const diff = toMs(a.timestamp) - toMs(b.timestamp);
-      if (diff !== 0) return diff;
-      return kindOrder[a.kind] - kindOrder[b.kind];
+    // Same day: bill first, then returns/advances/payments; otherwise by time
+    const dayOf = (ts: string) => {
+      const d = new Date(toMs(ts));
+      return isNaN(d.getTime()) ? 0 : d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
+    };
+    const chronological = [...finalEvents].sort((a, b) => {
+      const dayDiff = dayOf(a.timestamp) - dayOf(b.timestamp);
+      if (dayDiff !== 0) return dayDiff;
+      const kindDiff = kindOrder[a.kind] - kindOrder[b.kind];
+      if (kindDiff !== 0) return kindDiff;
+      return toMs(a.timestamp) - toMs(b.timestamp);
     });
 
     let running = 0;
@@ -320,7 +523,8 @@ export function buildCustomerAccounts(
       return { ...ev, balanceAfter: running };
     });
 
-    const khataRows = withBalance.reverse();
+    // Oldest entry on top, newest at the bottom (like a khata book)
+    const khataRows = withBalance;
     const rawNetDue = round2(rawInvoicesDue - advanceRemaining);
     const invoicesDue = Math.abs(rawInvoicesDue) <= 0.009 ? 0 : rawInvoicesDue;
     const balanceDue = Math.abs(rawNetDue) <= 0.009 ? 0 : rawNetDue;
@@ -340,6 +544,8 @@ export function buildCustomerAccounts(
     const lastSaleAt = toMs(latestFromAdv) > toMs(latestFromSales) ? latestFromAdv : latestFromSales;
 
     result.push({
+      savedCustomerId: g.savedId,
+      openingDue: round2(g.openingDue || 0),
       key: g.key,
       name: g.name || 'Customer',
       phone: g.phone,

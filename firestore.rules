@@ -47,6 +47,14 @@ service cloud.firestore {
       return getUserData().get('role', '');
     }
 
+    function isDriver() {
+      return isProfileActive() && getUserRole() == 'driver';
+    }
+
+    function isStaffActive() {
+      return isProfileActive() && !isDriver();
+    }
+
     function hasSettingsDoc() {
       return exists(/databases/$(database)/documents/settings/roles_permissions);
     }
@@ -63,7 +71,7 @@ service cloud.firestore {
 
     function canAdjustStock() {
       return isAdmin() || (
-        isProfileActive() && (
+        isStaffActive() && (
           hasSettingsDoc() ?
             getRolePerms().get('canAdjustStock', false) == true :
             getUserRole() in ['manager', 'staff']
@@ -73,7 +81,7 @@ service cloud.firestore {
 
     function canProduceBatch() {
       return isAdmin() || (
-        isProfileActive() && (
+        isStaffActive() && (
           hasSettingsDoc() ?
             getRolePerms().get('canProduceBatch', false) == true :
             getUserRole() in ['manager', 'staff']
@@ -83,7 +91,7 @@ service cloud.firestore {
 
     function canEditItems() {
       return isAdmin() || (
-        isProfileActive() && (
+        isStaffActive() && (
           hasSettingsDoc() ?
             getRolePerms().get('canEditItems', false) == true :
             getUserRole() == 'manager'
@@ -93,7 +101,7 @@ service cloud.firestore {
 
     function canDeleteItems() {
       return isAdmin() || (
-        isProfileActive() && (
+        isStaffActive() && (
           hasSettingsDoc() ?
             getRolePerms().get('canDeleteItems', false) == true :
             getUserRole() == 'manager'
@@ -103,7 +111,7 @@ service cloud.firestore {
 
     function canEditRecipes() {
       return isAdmin() || (
-        isProfileActive() && (
+        isStaffActive() && (
           hasSettingsDoc() ?
             getRolePerms().get('canEditRecipes', false) == true :
             getUserRole() == 'manager'
@@ -113,7 +121,7 @@ service cloud.firestore {
 
     function canDeleteRecipes() {
       return isAdmin() || (
-        isProfileActive() && (
+        isStaffActive() && (
           hasSettingsDoc() ?
             getRolePerms().get('canDeleteRecipes', false) == true :
             getUserRole() == 'manager'
@@ -123,7 +131,7 @@ service cloud.firestore {
 
     function canAuditRequests() {
       return isAdmin() || (
-        isProfileActive() && (
+        isStaffActive() && (
           hasSettingsDoc() ?
             getRolePerms().get('canAuditRequests', false) == true :
             getUserRole() == 'manager'
@@ -136,13 +144,15 @@ service cloud.firestore {
     // A switch missing from settings/roles_permissions falls back to the role's default.
     function hasPerm(key, defaultRoles) {
       return isAdmin() || (
-        isProfileActive() && (
+        isStaffActive() && (
           hasSettingsDoc() ?
             getRolePerms().get(key, getUserRole() in defaultRoles) == true :
             getUserRole() in defaultRoles
         )
       );
     }
+
+    function canManageRides() { return hasPerm('canManageRides', []); }
 
     function canViewSales() { return hasPerm('canViewSalesOption', ['manager']); }
     function canCreateSales() { return hasPerm('canCreateSales', ['manager']); }
@@ -222,8 +232,8 @@ service cloud.firestore {
 
     // 3. Inventory items
     match /items/{itemId} {
-      allow get: if (isProfileActive() || isAdmin()) && isValidId(itemId);
-      allow list: if (isProfileActive() || isAdmin());
+      allow get: if (isStaffActive() || isAdmin()) && isValidId(itemId);
+      allow list: if (isStaffActive() || isAdmin());
       allow create: if (canEditItems() || canAuditRequests()) && isValidId(itemId);
       allow delete: if canDeleteItems() && isValidId(itemId);
       allow update: if isValidId(itemId) && (
@@ -245,8 +255,8 @@ service cloud.firestore {
 
     // 3b. Item product photos (full-res photo lazy loaded only on zoom)
     match /item_photos/{itemId} {
-      allow get: if (isProfileActive() || isAdmin()) && isValidId(itemId);
-      allow list: if (isProfileActive() || isAdmin());
+      allow get: if (isStaffActive() || isAdmin()) && isValidId(itemId);
+      allow list: if (isStaffActive() || isAdmin());
       allow create, update: if canEditItems() && isValidId(itemId) &&
         request.resource.data.dataUrl is string &&
         request.resource.data.dataUrl.size() < 400000;
@@ -255,16 +265,16 @@ service cloud.firestore {
 
     // 4. Recipes (Bill of Materials)
     match /recipes/{recipeId} {
-      allow get: if (isProfileActive() || isAdmin()) && isValidId(recipeId);
-      allow list: if (isProfileActive() || isAdmin());
+      allow get: if (isStaffActive() || isAdmin()) && isValidId(recipeId);
+      allow list: if (isStaffActive() || isAdmin());
       allow create, update: if canEditRecipes() && isValidId(recipeId);
       allow delete: if canDeleteRecipes() && isValidId(recipeId);
     }
 
     // 5. Stock movements ledger - Append-only immutable log
     match /movements/{movementId} {
-      allow get: if (isProfileActive() || isAdmin()) && isValidId(movementId);
-      allow list: if (isProfileActive() || isAdmin());
+      allow get: if (isStaffActive() || isAdmin()) && isValidId(movementId);
+      allow list: if (isStaffActive() || isAdmin());
       allow create: if (canAdjustStock() || canProduceBatch() || canEditItems() || canAuditRequests() || canMoveStockForTrade()) &&
         isValidId(movementId) &&
         request.resource.data.get('performedBy', '') == request.auth.uid;
@@ -275,8 +285,8 @@ service cloud.firestore {
 
     // 6. Production batches ledger - Append-only with authorized voiding only
     match /batches/{batchId} {
-      allow get: if (isProfileActive() || isAdmin()) && isValidId(batchId);
-      allow list: if (isProfileActive() || isAdmin());
+      allow get: if (isStaffActive() || isAdmin()) && isValidId(batchId);
+      allow list: if (isStaffActive() || isAdmin());
       allow create: if canProduceBatch() && isValidId(batchId);
       allow update: if canAuditRequests() && isValidId(batchId) &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isVoid', 'voidedAt', 'voidedBy', 'voidedByName', 'voidReason']) &&
@@ -287,22 +297,22 @@ service cloud.firestore {
 
     // 7. System settings & RBAC configuration
     match /settings/{settingId} {
-      allow get: if (isProfileActive() || isAdmin()) && isValidId(settingId);
-      allow list: if (isProfileActive() || isAdmin());
+      allow get: if (isStaffActive() || isAdmin()) && isValidId(settingId);
+      allow list: if (isStaffActive() || isAdmin());
       allow write: if isAdmin() && isValidId(settingId);
     }
 
     // 8. Audit requests & governance workflow
     match /audit_requests/{requestId} {
-      allow get: if (isProfileActive() || isAdmin()) && isValidId(requestId);
-      allow list: if (isProfileActive() || isAdmin());
-      allow create: if (isProfileActive() || isAdmin()) && isValidId(requestId);
+      allow get: if (isStaffActive() || isAdmin()) && isValidId(requestId);
+      allow list: if (isStaffActive() || isAdmin());
+      allow create: if (isStaffActive() || isAdmin()) && isValidId(requestId);
       allow update: if canAuditRequests() && isValidId(requestId);
       allow delete: if isAdmin() && isValidId(requestId);
     }
       // 9. Sequential numbers (INV / SR / PO / PR) - can only go up by one
     match /counters/{counterId} {
-      allow get: if (isProfileActive() || isAdmin()) && isValidId(counterId);
+      allow get: if (isStaffActive() || isAdmin()) && isValidId(counterId);
       allow list: if false;
       allow create: if (canCreateSales() || canCreateSalesReturn() || canCreatePurchase() || canCreatePurchaseReturn()) &&
         isValidId(counterId) &&
@@ -378,6 +388,11 @@ service cloud.firestore {
           resource.data.receipts.size() == 0 &&
           onlyChanges(['supplier', 'lines', 'subtotal', 'gstTotal', 'grandTotal', 'expectedDate', 'notes', 'updatedAt'])
         ) ||
+        // Edit a saved purchase whose goods are in stock (stock is adjusted in the same transaction)
+        (
+          canEditPurchase() && resource.data.status == 'received' &&
+          onlyChanges(['supplier', 'lines', 'subtotal', 'gstTotal', 'grandTotal', 'notes', 'receivedQty', 'receipts', 'returnStatus', 'paymentStatus', 'updatedAt'])
+        ) ||
         // Cancel: only while nothing has been received
         (
           canCreatePurchase() && resource.data.status == 'ordered' &&
@@ -418,8 +433,8 @@ service cloud.firestore {
 
     // 14. Battery checks (warranty / service intake and resolution)
     match /battery_checks/{checkId} {
-      allow get: if (isProfileActive() || isAdmin()) && isValidId(checkId);
-      allow list: if isProfileActive() || isAdmin();
+      allow get: if (isStaffActive() || isAdmin()) && isValidId(checkId);
+      allow list: if isStaffActive() || isAdmin();
       allow create: if canCreateSalesReturn() && isValidId(checkId) &&
         request.resource.data.createdBy == request.auth.uid;
       allow update: if canCreateSalesReturn() && isValidId(checkId);
@@ -428,12 +443,206 @@ service cloud.firestore {
 
     // 15. Customer advances (overpayments / advance receipts kept on party khata)
     match /customer_advances/{advanceId} {
-      allow get: if (isProfileActive() || isAdmin()) && isValidId(advanceId);
-      allow list: if isProfileActive() || isAdmin();
+      allow get: if (isStaffActive() || isAdmin()) && isValidId(advanceId);
+      allow list: if isStaffActive() || isAdmin();
       allow create: if canRecordPayments() && isValidId(advanceId) &&
         request.resource.data.createdBy == request.auth.uid;
       allow update: if (canRecordPayments() || canEditPayments() || canDeletePayments() || canCreateSales() || canEditSales()) && isValidId(advanceId);
       allow delete: if canDeletePayments() && isValidId(advanceId);
+    }
+
+    // Staff (salary, advances & payments)
+    match /staff/{staffId} {
+      allow get: if hasPerm('canViewStaffOption', []) && isValidId(staffId);
+      allow list: if hasPerm('canViewStaffOption', []);
+      allow create: if hasPerm('canManageStaff', []) && isValidId(staffId) &&
+        request.resource.data.name is string && request.resource.data.name.size() > 0;
+      allow update: if hasPerm('canManageStaff', []) && isValidId(staffId);
+      allow delete: if hasPerm('canManageStaff', []) && isValidId(staffId);
+    }
+
+    match /staff_entries/{entryId} {
+      allow get: if hasPerm('canViewStaffSalary', []) && isValidId(entryId);
+      allow list: if hasPerm('canViewStaffSalary', []);
+      allow create: if isValidId(entryId) && request.resource.data.amount is number && (
+        (request.resource.data.kind == 'salary' && hasPerm('canAddStaffSalary', [])) ||
+        (request.resource.data.kind == 'work' && hasPerm('canAddStaffSalary', [])) ||
+        (request.resource.data.kind == 'advance' && hasPerm('canGiveStaffAdvance', [])) ||
+        (request.resource.data.kind == 'payment' && hasPerm('canPayStaffSalary', []))
+      );
+      allow update: if hasPerm('canEditStaffEntries', []) && isValidId(entryId) &&
+        request.resource.data.kind == resource.data.kind;
+      allow delete: if hasPerm('canDeleteStaffEntries', []) && isValidId(entryId);
+    }
+
+    // Customers added from the Customers page (no bill needed)
+    match /customers/{customerId} {
+      allow get: if canViewSales() && isValidId(customerId);
+      allow list: if canViewSales();
+      allow create: if canCreateSales() && isValidId(customerId) &&
+        request.resource.data.name is string && request.resource.data.name.size() > 0;
+      allow update: if canEditSales() && isValidId(customerId);
+      allow delete: if canDeleteSales() && isValidId(customerId);
+    }
+
+    // Quotations (price quotes). They never change stock or the customer's khata.
+    match /quotations/{quoteId} {
+      allow get: if canViewSales() && isValidId(quoteId);
+      allow list: if canViewSales();
+      allow create: if canCreateSales() && isValidId(quoteId) &&
+        request.resource.data.createdBy == request.auth.uid &&
+        request.resource.data.status == 'open';
+      allow update: if isValidId(quoteId) && (
+        canEditSales() ||
+        (
+          canCreateSales() &&
+          onlyChanges(['status', 'saleId', 'invoiceNumber', 'convertedAt', 'convertedBy', 'convertedByName', 'pendingSaleId', 'pendingAt', 'pendingBy', 'pendingByName', 'lostAt', 'lostBy', 'lostByName', 'updatedAt'])
+        )
+      );
+      allow delete: if isValidId(quoteId) && canDeleteSales();
+    }
+
+    // ---------- Customer app ----------
+    // Each customer reads only their own copy: customer_portal/{their Gmail, lower case}.
+    // Staff with sales rights keep the copies up to date.
+    function canWriteCustomerPortal() {
+      return canCreateSales() || canEditSales() || canRecordPayments() || canEditPayments() || canDeletePayments() ||
+             canCreateSalesReturn() || canEditSalesReturn() || canDeleteSalesReturn();
+    }
+
+    match /customer_portal/{email} {
+      allow get: if isValidId(email) && (
+        canViewSales() || (
+          isSignedIn() &&
+          !isDriver() &&
+          request.auth.token.email != null &&
+          request.auth.token.email_verified == true &&
+          request.auth.token.email.lower() == email &&
+          resource.data.get('enabled', false) == true
+        )
+      );
+      allow list: if canViewSales();
+      allow create, update: if canWriteCustomerPortal() && isValidId(email) &&
+        request.resource.data.email == email &&
+        request.resource.data.customerKey is string;
+      allow delete: if (canEditSales() || canDeleteSales()) && isValidId(email);
+    }
+
+    // ---------- Auto Rickshaw Rides & Month-End Driver Payments ----------
+    function isValidDriverRideCreate(data) {
+      return data.keys().hasAll([
+          'driverUid', 'driverName', 'rideDate', 'rideDateTs', 'month',
+          'stops', 'totalParcels', 'charge', 'status',
+          'addedByUid', 'addedByName', 'addedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'driverUid', 'driverName', 'rideDate', 'rideDateTs', 'month',
+          'stops', 'totalParcels', 'charge', 'status',
+          'addedByUid', 'addedByName', 'addedAt'
+        ]) &&
+        data.driverUid == request.auth.uid &&
+        data.addedByUid == request.auth.uid &&
+        data.driverName is string && data.driverName.size() > 0 && data.driverName.size() <= 120 &&
+        data.addedByName is string && data.addedByName.size() > 0 && data.addedByName.size() <= 120 &&
+        data.rideDate is string && data.rideDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.month is string && data.month.matches('^\\d{4}-\\d{2}$') &&
+        data.month == data.rideDate[0:7] &&
+        data.rideDateTs is timestamp &&
+        data.rideDateTs <= request.time &&
+        data.rideDateTs > request.time - duration.value(2, 'd') &&
+        data.stops is list && data.stops.size() > 0 && data.stops.size() <= 30 &&
+        data.stops[0] is map &&
+        data.stops[0].keys().hasOnly(['transportId', 'transportName', 'parcels']) &&
+        data.stops[0].transportId is string && data.stops[0].transportId.size() > 0 &&
+        data.stops[0].transportName is string && data.stops[0].transportName.size() > 0 &&
+        data.stops[0].parcels is int && data.stops[0].parcels >= 1 &&
+        data.totalParcels is int && data.totalParcels >= 1 &&
+        data.charge is number && data.charge > 0 &&
+        data.status == 'pending' &&
+        data.addedAt == request.time;
+    }
+
+    match /rides/{rideId} {
+      allow get: if isValidId(rideId) && (
+        canManageRides() || (isDriver() && resource.data.driverUid == request.auth.uid)
+      );
+      allow list: if canManageRides() || (isDriver() && resource.data.driverUid == request.auth.uid);
+      allow create: if isDriver() && isValidId(rideId) && isValidDriverRideCreate(request.resource.data);
+      allow update: if canManageRides() && isValidId(rideId) &&
+        onlyChanges(['status', 'decidedByUid', 'decidedByName', 'decidedAt']) &&
+        request.resource.data.status in ['approved', 'rejected'] &&
+        request.resource.data.decidedByUid == request.auth.uid &&
+        request.resource.data.decidedByName is string &&
+        request.resource.data.decidedByName.size() > 0 &&
+        request.resource.data.decidedByName.size() <= 120 &&
+        request.resource.data.decidedAt == request.time;
+      allow delete: if canManageRides() && isValidId(rideId);
+    }
+
+    function isValidRideTransportCreate(data) {
+      return data.keys().hasAll(['name', 'nameLower', 'createdByUid', 'createdByName', 'createdAt']) &&
+        data.keys().hasOnly(['name', 'nameLower', 'createdByUid', 'createdByName', 'createdAt']) &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
+        data.nameLower is string && data.nameLower == data.name.lower() &&
+        data.createdByUid == request.auth.uid &&
+        data.createdByName is string && data.createdByName.size() > 0 && data.createdByName.size() <= 120 &&
+        data.createdAt == request.time;
+    }
+
+    match /ride_transports/{transportId} {
+      allow get: if isValidId(transportId) && (isDriver() || canManageRides());
+      allow list: if isDriver() || canManageRides();
+      allow create: if (isDriver() || canManageRides()) && isValidId(transportId) &&
+        isValidRideTransportCreate(request.resource.data);
+      allow update: if canManageRides() && isValidId(transportId) &&
+        onlyChanges(['name', 'nameLower']) &&
+        request.resource.data.name is string &&
+        request.resource.data.name.size() > 0 &&
+        request.resource.data.name.size() <= 100 &&
+        request.resource.data.nameLower == request.resource.data.name.lower();
+      allow delete: if canManageRides() && isValidId(transportId);
+    }
+
+    function isValidDriverPaymentCreate(data) {
+      return data.keys().hasAll([
+          'driverUid', 'driverName', 'type', 'amount', 'mode',
+          'date', 'month', 'note',
+          'createdByUid', 'createdByName', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'driverUid', 'driverName', 'type', 'amount', 'mode',
+          'date', 'month', 'note',
+          'createdByUid', 'createdByName', 'createdAt'
+        ]) &&
+        data.driverUid is string && data.driverUid.size() > 0 && data.driverUid.size() <= 128 &&
+        data.driverName is string && data.driverName.size() > 0 && data.driverName.size() <= 120 &&
+        data.type in ['payment', 'advance'] &&
+        data.amount is number && data.amount > 0 &&
+        data.mode in ['cash', 'upi', 'bank'] &&
+        data.date is string && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.month is string && data.month.matches('^\\d{4}-\\d{2}$') &&
+        data.note is string && data.note.size() <= 300 &&
+        data.createdByUid == request.auth.uid &&
+        data.createdByName is string && data.createdByName.size() > 0 && data.createdByName.size() <= 120 &&
+        data.createdAt == request.time;
+    }
+
+    match /driver_payments/{paymentId} {
+      allow get: if isValidId(paymentId) && (
+        canManageRides() || (isDriver() && resource.data.driverUid == request.auth.uid)
+      );
+      allow list: if canManageRides() || (isDriver() && resource.data.driverUid == request.auth.uid);
+      allow create: if canManageRides() && isValidId(paymentId) &&
+        isValidDriverPaymentCreate(request.resource.data);
+      allow update: if canManageRides() && isValidId(paymentId) &&
+        onlyChanges(['type', 'amount', 'mode', 'date', 'month', 'note']) &&
+        request.resource.data.type in ['payment', 'advance'] &&
+        request.resource.data.amount is number && request.resource.data.amount > 0 &&
+        request.resource.data.mode in ['cash', 'upi', 'bank'] &&
+        request.resource.data.date is string && request.resource.data.date.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        request.resource.data.month is string && request.resource.data.month.matches('^\\d{4}-\\d{2}$') &&
+        request.resource.data.note is string && request.resource.data.note.size() <= 300;
+      allow delete: if canManageRides() && isValidId(paymentId);
     }
   }
 }

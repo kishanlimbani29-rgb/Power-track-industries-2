@@ -1,13 +1,13 @@
 import { Purchase, PurchaseReturn, Sale, SalesReturn } from '../types/inventory';
-import { PdfDoc, pdfDate, pdfMoney } from './tradePdf';
+import { PdfDoc, pdfDate, pdfMoney, textWidth } from './tradePdf';
 import { moneyPosition } from './tradeMath';
 
 const BUSINESS = 'Power Track Industries (PTI)';
 
-function header(pdf: PdfDoc, title: string, number: string, date: string) {
+function header(pdf: PdfDoc, title: string, number: string, date: string, refLine = `No. ${number}`) {
   pdf.text(pdf.left, pdf.y + 20, BUSINESS, 20, { bold: true });
   pdf.text(pdf.right, pdf.y + 14, title, 13, { bold: true, align: 'right' });
-  pdf.text(pdf.right, pdf.y + 30, `No. ${number}`, 10, { align: 'right' });
+  pdf.text(pdf.right, pdf.y + 30, refLine, 10, { align: 'right' });
   pdf.text(pdf.right, pdf.y + 44, `Date: ${date}`, 10, { align: 'right', gray: true });
   pdf.y += 56;
   pdf.line(pdf.left, pdf.y, pdf.right, pdf.y, 1.2, false);
@@ -169,59 +169,253 @@ export function purchaseReturnPdf(ret: PurchaseReturn, po?: Purchase): Blob {
   return pdf.toBlob();
 }
 
-export interface StatementKhataRow {
+// ---------------------------------------------------------------------------
+// Customer statement, laid out like an accounting-software account statement:
+// Date | Doc No. | Type | Particulars | Credit | Debit | Closing Balance.
+// Bills list each item as "name   qty x rate   amount". Balances end in DB / CR.
+// Long statements carry totals forward: "C/F -> On Page 2" and "B/F -> From Page 1".
+// ---------------------------------------------------------------------------
+
+/** The parts of a khata row (KhataEntry in customerKhata.ts) that the statement needs. */
+export interface StatementSourceRow {
+  kind: string;
   date: string;
   detail: string;
+  subDetail?: string;
   billAmount: number | null;
   paidAmount: number | null;
   balanceAfter: number;
+  sale?: Pick<Sale, 'invoiceNumber' | 'lines'>;
+  salesReturn?: Pick<SalesReturn, 'returnNumber' | 'invoiceNumber' | 'lines' | 'reason'>;
+  paymentEntry?: { mode?: string; note?: string };
+  advance?: { mode?: string; note?: string };
+}
+
+interface LedgerItem {
+  name: string;
+  quantity: number;
+  rate: number;
+  discountPct: number;
+  amount: number;
+}
+
+interface LedgerRow {
+  date: string;
+  docNo: string;
+  type: string;
+  account: string;
+  notes: string[];
+  items: LedgerItem[];
+  credit: number;
+  debit: number;
+  balanceAfter: number;
+}
+
+const MODE_ACCOUNT: Record<string, { type: string; account: string }> = {
+  cash: { type: 'CRct', account: 'Cash Account' },
+  upi: { type: 'BRct', account: 'UPI' },
+  bank: { type: 'BRct', account: 'Bank Account' },
+  cheque: { type: 'BRct', account: 'Cheque' },
+  other: { type: 'Rcpt', account: 'Other' },
+};
+
+function statementMode(r: StatementSourceRow): string {
+  const m = r.paymentEntry?.mode || r.advance?.mode || /\b(cash|upi|bank|cheque)\b/i.exec(r.detail || '')?.[1] || '';
+  return m.toLowerCase();
+}
+
+function ledgerItems(lines?: { itemName: string; quantity: number; rate: number; discountPct?: number; amount?: number }[]): LedgerItem[] {
+  return (lines || []).map((l) => {
+    const quantity = Number(l.quantity) || 0;
+    const rate = Number(l.rate) || 0;
+    const discountPct = Number(l.discountPct) || 0;
+    const amount = typeof l.amount === 'number' ? l.amount : quantity * rate * (1 - discountPct / 100);
+    return { name: l.itemName, quantity, rate, discountPct, amount };
+  });
+}
+
+function toLedgerRow(r: StatementSourceRow): LedgerRow | null {
+  const base: LedgerRow = {
+    date: r.date,
+    docNo: '',
+    type: '',
+    account: r.detail,
+    notes: [],
+    items: [],
+    credit: r.paidAmount && r.paidAmount > 0 ? r.paidAmount : 0,
+    debit: r.billAmount && r.billAmount > 0 ? r.billAmount : 0,
+    balanceAfter: r.balanceAfter,
+  };
+  const pay = MODE_ACCOUNT[statementMode(r)] || { type: 'Rcpt', account: 'Receipt' };
+  switch (r.kind) {
+    case 'advance_use':
+      return null; // no money moves here: the advance was credited when it was received
+    case 'bill':
+      return { ...base, docNo: r.sale?.invoiceNumber || '', type: 'Sale', account: 'Sales A/c.', items: ledgerItems(r.sale?.lines) };
+    case 'return': {
+      const ret = r.salesReturn;
+      return {
+        ...base,
+        docNo: ret?.returnNumber || '',
+        type: 'SRet',
+        account: 'Sales Return',
+        notes: ret ? [`Against ${ret.invoiceNumber}${ret.reason ? ` · ${ret.reason}` : ''}`] : r.subDetail ? [r.subDetail] : [],
+        items: ledgerItems(ret?.lines),
+      };
+    }
+    case 'payment':
+      return { ...base, type: pay.type, account: pay.account, notes: r.subDetail ? [`Against ${r.subDetail}`] : [] };
+    case 'advance':
+      return { ...base, type: pay.type, account: pay.account, notes: [`Advance${r.advance?.note ? ` · ${r.advance.note}` : ''}`] };
+    case 'refund':
+      return { ...base, type: 'Pymt', account: pay.account, notes: [`Refund${r.subDetail ? ` against ${r.subDetail}` : ''}`] };
+    default:
+      return { ...base, notes: r.subDetail ? [r.subDetail] : [] };
+  }
+}
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+const dmy = (iso: string) => {
+  const d = new Date(iso && iso.length === 10 ? `${iso}T00:00:00` : iso);
+  return isNaN(d.getTime()) ? '' : `${pad2(d.getDate())}/${pad2(d.getMonth() + 1)}/${d.getFullYear()}`;
+};
+const ledgerAmount = (n: number) => (n ? pdfMoney(n).replace('Rs. ', '') : '');
+const ledgerBalance = (n: number) => {
+  const a = pdfMoney(Math.abs(n)).replace('Rs. ', '');
+  return n > 0.009 ? `${a} DB` : n < -0.009 ? `${a} CR` : '0.00';
+};
+const ledgerNum = (n: number) =>
+  n.toLocaleString('en-IN', { minimumFractionDigits: n % 1 ? 2 : 0, maximumFractionDigits: 2 });
+const ledgerQty = (q: number) => q.toLocaleString('en-IN', { maximumFractionDigits: 3 });
+
+function ledgerWrap(text: string, size: number, maxWidth: number): string[] {
+  const words = String(text || '').split(/\s+/).filter(Boolean);
+  const out: string[] = [];
+  let cur = '';
+  for (const w of words) {
+    const test = cur ? `${cur} ${w}` : w;
+    if (!cur || textWidth(test, size) <= maxWidth) cur = test;
+    else {
+      out.push(cur);
+      cur = w;
+    }
+  }
+  if (cur) out.push(cur);
+  return out.length ? out : [''];
 }
 
 export function customerStatementPdf(params: {
-  customer: { name: string; phone?: string; address?: string };
-  totalBought: number;
-  totalPaid: number;
-  totalReturns: number;
-  balanceDue: number;
-  rows: StatementKhataRow[];
+  customerName: string;
+  /** Khata rows in the same order as on screen: oldest first. */
+  rows: StatementSourceRow[];
 }): Blob {
-  const { customer, totalBought, totalPaid, totalReturns, balanceDue, rows } = params;
+  const rows = params.rows.map(toLedgerRow).filter((r): r is LedgerRow => r !== null);
   const pdf = new PdfDoc();
-  header(pdf, 'CUSTOMER STATEMENT', 'KHATA', pdfDate(new Date().toISOString()));
-  party(pdf, 'Customer Account', customer, [
-    `Total Bought: ${pdfMoney(totalBought)}`,
-    `Total Paid: ${pdfMoney(totalPaid)}`,
-    ...(totalReturns > 0 ? [`Returns: ${pdfMoney(totalReturns)}`] : []),
-    `${balanceDue >= 0 ? 'Balance Due' : 'Advance'}: ${pdfMoney(Math.abs(balanceDue))}`,
-  ]);
+  pdf.pageNumbers = false; // "Page : n" is printed at the top of each page instead
 
-  pdf.table(
-    [
-      { title: 'Date', frac: 0.14 },
-      { title: 'Detail', frac: 0.41 },
-      { title: 'Bill', frac: 0.15, align: 'right' },
-      { title: 'Paid / Cr', frac: 0.15, align: 'right' },
-      { title: 'Balance', frac: 0.15, align: 'right' },
-    ],
-    rows.map((r) => [
-      pdfDate(r.date),
-      r.detail,
-      r.billAmount !== null && r.billAmount > 0 ? pdfMoney(r.billAmount).replace('Rs. ', '') : '-',
-      r.paidAmount !== null && r.paidAmount > 0 ? pdfMoney(r.paidAmount).replace('Rs. ', '') : '-',
-      pdfMoney(r.balanceAfter).replace('Rs. ', ''),
-    ]),
-    8.5
-  );
+  const SIZE = 8.5;
+  const ITEM = 8;
+  const LH = SIZE + 3.5;
+  const L = pdf.left;
+  const x = { date: L, doc: L + 50, type: L + 116, part: L + 142 };
+  const balR = pdf.right; // right edge of Closing Balance
+  const debitR = balR - 74; // right edge of Debit
+  const creditR = debitR - 60; // right edge of Credit
+  const partR = creditR - 60; // right edge of Particulars
+  const partW = partR - x.part - 6;
+  const labelR = partR - 8; // right edge of the "C/F", "B/F" and "Total" labels
+  const midR = partR - 52; // right edge of "50 x 900"
+  const amtR = partR - 4; // right edge of an item's amount
 
-  pdf.gap(12);
-  pdf.totals([
-    { label: 'Total Bought', value: pdfMoney(totalBought) },
-    ...(totalReturns > 0 ? [{ label: 'Less: Returns', value: `- ${pdfMoney(totalReturns)}` }] : []),
-    { label: 'Total Paid', value: `- ${pdfMoney(totalPaid)}` },
-    { label: balanceDue >= 0 ? 'Balance Due' : 'Advance', value: pdfMoney(Math.abs(balanceDue)), bold: true },
-  ]);
+  const today = dmy(new Date().toISOString());
+  const times = rows.map((r) => new Date(r.date && r.date.length === 10 ? `${r.date}T00:00:00` : r.date).getTime()).filter((t) => !isNaN(t));
+  const fromLine = times.length ? `From ${dmy(new Date(Math.min(...times)).toISOString())} To ${today}` : `As on ${today}`;
 
-  footer(pdf, ['Thank you for your business with Power Track Industries (Welten).']);
+  let creditSoFar = 0;
+  let debitSoFar = 0;
+
+  const pageHeader = () => {
+    pdf.text(L, pdf.y + 9, `Account Statement For ${params.customerName}`, 9.5, { bold: true });
+    pdf.text(L, pdf.y + 22, fromLine, 9);
+    pdf.text(pdf.right, pdf.y + 22, `Page : ${pdf.pages.length}`, 9, { align: 'right' });
+    pdf.y += 28;
+    pdf.line(L, pdf.y, pdf.right, pdf.y, 1, false);
+    const hy = pdf.y + 11;
+    pdf.text(x.date + 2, hy, 'Date', SIZE, { bold: true });
+    pdf.text(x.doc + 2, hy, 'Doc No.', SIZE, { bold: true });
+    pdf.text(x.type + 2, hy, 'Type', SIZE, { bold: true });
+    pdf.text(x.part + 2, hy, 'Particulars', SIZE, { bold: true });
+    pdf.text(creditR - 2, hy, 'Credit', SIZE, { bold: true, align: 'right' });
+    pdf.text(debitR - 2, hy, 'Debit', SIZE, { bold: true, align: 'right' });
+    pdf.text(balR - 2, hy, 'Closing Balance', SIZE, { bold: true, align: 'right' });
+    pdf.y += 15;
+    pdf.line(L, pdf.y, pdf.right, pdf.y, 0.8, false);
+    pdf.y += 5;
+  };
+
+  const totalsLine = (label: string, bold = false, closing?: string) => {
+    pdf.line(partR, pdf.y, closing ? balR : debitR, pdf.y, 0.6, false);
+    const by = pdf.y + 11;
+    pdf.text(labelR, by, label, SIZE, { bold, align: 'right' });
+    pdf.text(creditR - 2, by, ledgerAmount(creditSoFar) || '0.00', SIZE, { bold, align: 'right' });
+    pdf.text(debitR - 2, by, ledgerAmount(debitSoFar) || '0.00', SIZE, { bold, align: 'right' });
+    if (closing) pdf.text(balR - 2, by, closing, SIZE, { bold, align: 'right' });
+    pdf.y += 17;
+  };
+
+  const nextPage = () => {
+    const page = pdf.pages.length;
+    totalsLine(`C/F -> On Page ${page + 1}`);
+    pdf.newPage();
+    pageHeader();
+    pdf.text(labelR, pdf.y + 9, `B/F -> From Page ${page}`, SIZE, { align: 'right' });
+    pdf.text(creditR - 2, pdf.y + 9, ledgerAmount(creditSoFar) || '0.00', SIZE, { align: 'right' });
+    pdf.text(debitR - 2, pdf.y + 9, ledgerAmount(debitSoFar) || '0.00', SIZE, { align: 'right' });
+    pdf.y += 17;
+  };
+
+  pageHeader();
+
+  for (const r of rows) {
+    // Particulars: account line, notes, then one line per item: name, "qty x rate" and amount.
+    const lines: { text: string; size: number; mid?: string; right?: string }[] = [];
+    ledgerWrap(r.account, SIZE, partW).forEach((t) => lines.push({ text: t, size: SIZE }));
+    for (const n of r.notes) ledgerWrap(n, SIZE, partW).forEach((t) => lines.push({ text: t, size: SIZE }));
+    for (const it of r.items) {
+      const mid = it.rate
+        ? `${ledgerQty(it.quantity)} x ${ledgerNum(it.rate)}${it.discountPct ? ` -${it.discountPct}%` : ''}`
+        : `${ledgerQty(it.quantity)} x FREE`;
+      const amount = it.rate ? ledgerNum(it.amount) : '-';
+      const nameW = midR - textWidth(mid, ITEM) - 8 - (x.part + 2);
+      ledgerWrap(it.name, ITEM, nameW).forEach((t, k) =>
+        lines.push(k === 0 ? { text: t, size: ITEM, mid, right: amount } : { text: t, size: ITEM })
+      );
+    }
+    const h = lines.length * LH + 7;
+    if (pdf.y + h + 22 > pdf.bottom) nextPage();
+
+    const by = pdf.y + SIZE;
+    pdf.text(x.date + 2, by, dmy(r.date), SIZE);
+    if (r.docNo) pdf.text(x.doc + 2, by, r.docNo, SIZE);
+    pdf.text(x.type + 2, by, r.type, SIZE);
+    if (r.credit) pdf.text(creditR - 2, by, ledgerAmount(r.credit), SIZE, { align: 'right' });
+    if (r.debit) pdf.text(debitR - 2, by, ledgerAmount(r.debit), SIZE, { align: 'right' });
+    pdf.text(balR - 2, by, ledgerBalance(r.balanceAfter), SIZE, { align: 'right' });
+    lines.forEach((ln, k) => {
+      const ly = by + k * LH;
+      pdf.text(x.part + 2, ly, ln.text, ln.size);
+      if (ln.mid) pdf.text(midR, ly, ln.mid, ln.size, { align: 'right' });
+      if (ln.right) pdf.text(amtR, ly, ln.right, ln.size, { align: 'right' });
+    });
+    creditSoFar += r.credit;
+    debitSoFar += r.debit;
+    pdf.y += h;
+  }
+
+  if (pdf.y + 40 > pdf.bottom) nextPage();
+  pdf.y += 2;
+  const closing = rows.length ? rows[rows.length - 1].balanceAfter : 0;
+  totalsLine('Total', true, ledgerBalance(closing));
   return pdf.toBlob();
 }
 

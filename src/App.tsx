@@ -19,8 +19,13 @@ import { AuditReportView } from './components/AuditReportView';
 import { AuthScreen } from './components/AuthScreen';
 import { PWAInstallModal } from './components/PWAInstallModal';
 import { TradeProvider } from './context/TradeContext';
+import { CustomerPortalSync } from './components/trade/CustomerPortalSync';
 import { SalesView } from './components/trade/SalesView';
+import { StaffView } from './components/StaffView';
+import { QuotationsView } from './components/trade/QuotationsView';
 import { PurchaseView } from './components/trade/PurchaseView';
+import { DriverRidesApp } from './components/rides/DriverRidesApp';
+import { OwnerRidesView } from './components/rides/OwnerRidesView';
 import { InventoryItem, Recipe } from './types/inventory';
 import { CheckCircle2, FileSpreadsheet, Eye, LogOut, Loader2, AlertTriangle, X } from 'lucide-react';
 
@@ -29,7 +34,12 @@ const TAB_TITLES: Record<ActiveTab, string> = {
   recipes: 'Product BOM',
   production: 'Batch Production',
   sales: 'Sales',
+  quotations: 'Quotations',
+  customers: 'Customers',
+  staff: 'Staff',
+  rides: 'Rides',
   purchase: 'Purchase',
+  suppliers: 'Suppliers',
   audit: 'Audit Reports',
   analytics: 'Analytics & Reports',
   movements: 'Stock Movements',
@@ -93,10 +103,16 @@ function StodoApp() {
     if (!permissions.canViewRolesAccessOption && activeTab === 'team') {
       setActiveTab('inventory');
     }
-    if (!permissions.canViewSalesOption && activeTab === 'sales') {
+    if (!permissions.canViewStaffOption && activeTab === 'staff') {
       setActiveTab('inventory');
     }
-    if (!(permissions.canViewPurchaseOption || permissions.canReceivePurchase) && activeTab === 'purchase') {
+    if (!permissions.canManageRides && activeTab === 'rides') {
+      setActiveTab('inventory');
+    }
+    if (!permissions.canViewSalesOption && (activeTab === 'sales' || activeTab === 'quotations' || activeTab === 'customers')) {
+      setActiveTab('inventory');
+    }
+    if (!(permissions.canViewPurchaseOption || permissions.canReceivePurchase) && (activeTab === 'purchase' || activeTab === 'suppliers')) {
       setActiveTab('inventory');
     }
   }, [
@@ -109,6 +125,8 @@ function StodoApp() {
     permissions.canViewBatchProductionOption,
     permissions.canViewStockMovementsOption,
     permissions.canViewRolesAccessOption,
+    permissions.canViewStaffOption,
+    permissions.canManageRides,
     activeTab,
   ]);
 
@@ -175,27 +193,70 @@ function StodoApp() {
     }
   }, [isAnyModalOpen]);
 
+  // Lock the page behind ANY open pop-up, full-screen sheet or side menu (works on iPhone + Android).
+  // Watches the screen for full-cover layers (.fixed.inset-0) instead of tracking each pop-up one by one.
   useEffect(() => {
-    if (!isMobileSidebarOpen) return;
+    let locked = false;
+    let savedY = 0;
+    let frame = 0;
 
-    const y = window.scrollY;
-    document.body.style.position = 'fixed';
-    document.body.style.top = `-${y}px`;
-    document.body.style.left = '0';
-    document.body.style.right = '0';
-    document.body.style.width = '100%';
-    document.body.style.overflow = 'hidden';
+    const lock = () => {
+      if (locked) return;
+      locked = true;
+      savedY = window.scrollY;
+      const s = document.body.style;
+      s.position = 'fixed';
+      s.top = `-${savedY}px`;
+      s.left = '0';
+      s.right = '0';
+      s.width = '100%';
+      s.overflow = 'hidden';
+    };
+
+    const unlock = () => {
+      if (!locked) return;
+      locked = false;
+      const s = document.body.style;
+      s.position = '';
+      s.top = '';
+      s.left = '';
+      s.right = '';
+      s.width = '';
+      s.overflow = '';
+      window.scrollTo(0, savedY);
+    };
+
+    const hasOpenLayer = () => {
+      const layers = document.querySelectorAll('.fixed.inset-0');
+      for (let i = 0; i < layers.length; i++) {
+        const el = layers[i] as HTMLElement;
+        if (el.offsetWidth > 0 && el.offsetHeight > 0) return true;
+      }
+      return false;
+    };
+
+    const check = () => {
+      frame = 0;
+      if (hasOpenLayer()) lock();
+      else unlock();
+    };
+
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(check);
+    };
+
+    const observer = new MutationObserver(schedule);
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+    window.addEventListener('resize', schedule);
+    check();
 
     return () => {
-      document.body.style.position = '';
-      document.body.style.top = '';
-      document.body.style.left = '';
-      document.body.style.right = '';
-      document.body.style.width = '';
-      document.body.style.overflow = '';
-      window.scrollTo(0, y);
+      observer.disconnect();
+      window.removeEventListener('resize', schedule);
+      if (frame) cancelAnimationFrame(frame);
+      unlock();
     };
-  }, [isMobileSidebarOpen]);
+  }, []);
 
   const handleOpenAddItem = () => {
     setItemToEdit(null);
@@ -241,6 +302,37 @@ function StodoApp() {
 
   if (!currentUser || !isEmailVerified || isPendingApproval || isSuspended || profileError) {
     return <AuthScreen />;
+  }
+
+  // Active Driver sees ONLY the two-screen DriverRidesApp (My rides & Add ride).
+  // No side menu, no dashboard, no other page, and no way to reach other routes.
+  if (role === 'driver') {
+    return (
+      <div className="min-h-screen bg-slate-50">
+        {isTestingRole && (
+          <div className="bg-amber-400 text-slate-950 px-4 py-2.5 text-xs font-semibold flex items-center justify-between gap-3 shadow-md sticky top-0 z-50 border-b border-amber-500">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-2.5 h-2.5 rounded-full bg-amber-900 animate-ping shrink-0" />
+              <span className="font-extrabold uppercase tracking-wide">Admin Role Preview:</span>
+              <span className="truncate">
+                Testing system as <strong className="font-extrabold underline">DRIVER</strong>.
+              </span>
+            </div>
+            <button
+              onClick={() => {
+                exitSimulatedRole();
+                setActiveTab('team');
+                setReturnToAllRolesKey((k) => k + 1);
+              }}
+              className="px-3 py-1 rounded-lg bg-slate-900 text-white font-bold text-xs hover:bg-slate-800 transition shrink-0 cursor-pointer shadow-xs active:scale-95"
+            >
+              Exit Preview
+            </button>
+          </div>
+        )}
+        <DriverRidesApp />
+      </div>
+    );
   }
 
   return (
@@ -330,10 +422,17 @@ function StodoApp() {
             />
           )}
 
-          {activeTab === 'sales' && permissions.canViewSalesOption && <SalesView />}
+          {activeTab === 'sales' && permissions.canViewSalesOption && <SalesView key="sales" mode="invoices" />}
+          {activeTab === 'quotations' && permissions.canViewSalesOption && <QuotationsView />}
+          {activeTab === 'customers' && permissions.canViewSalesOption && <SalesView key="customers" mode="customers" />}
+          {activeTab === 'staff' && permissions.canViewStaffOption && <StaffView />}
+          {activeTab === 'rides' && permissions.canManageRides && <OwnerRidesView />}
 
           {activeTab === 'purchase' && (permissions.canViewPurchaseOption || permissions.canReceivePurchase) && (
-            <PurchaseView />
+            <PurchaseView key="purchase" mode="bills" />
+          )}
+          {activeTab === 'suppliers' && (permissions.canViewPurchaseOption || permissions.canReceivePurchase) && (
+            <PurchaseView key="suppliers" mode="suppliers" />
           )}
 
           {activeTab === 'audit' && permissions.canViewAuditReports && (
@@ -462,6 +561,7 @@ export default function App() {
     <AuthProvider>
       <InventoryProvider>
         <TradeProvider>
+          <CustomerPortalSync />
           <StodoApp />
         </TradeProvider>
       </InventoryProvider>

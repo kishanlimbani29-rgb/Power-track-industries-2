@@ -145,6 +145,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             manager: resolveRolePermissions('manager', parsed),
             staff: resolveRolePermissions('staff', parsed),
             viewer: resolveRolePermissions('viewer', parsed),
+            driver: resolveRolePermissions('driver', parsed),
           };
         }
       }
@@ -172,7 +173,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Listen to Firestore settings/roles_permissions in real time
   // Start this listener only when currentUser exists and the profile is loaded with status 'active'
   useEffect(() => {
-    if (!currentUser || !profile || profile.status !== 'active') {
+    if (!currentUser || !profile || profile.status !== 'active' || profile.role === 'driver') {
       return;
     }
 
@@ -197,6 +198,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               manager: resolveRolePermissions('manager', data.permissions, latestCustomRoles),
               staff: resolveRolePermissions('staff', data.permissions, latestCustomRoles),
               viewer: resolveRolePermissions('viewer', data.permissions, latestCustomRoles),
+              driver: resolveRolePermissions('driver', data.permissions, latestCustomRoles),
             };
             Object.keys(data.permissions).forEach((roleKey) => {
               if (!merged[roleKey]) {
@@ -935,7 +937,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!isRealAdmin) {
       throw new Error('Only administrators have authority to delete custom roles.');
     }
-    if (['admin', 'manager', 'staff', 'viewer'].includes(roleId)) {
+    if (['admin', 'manager', 'staff', 'viewer', 'driver'].includes(roleId)) {
       throw new Error('Built-in system roles cannot be deleted.');
     }
 
@@ -975,7 +977,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!isRealAdmin) {
       throw new Error('Only administrators have authority to rename custom roles.');
     }
-    if (['admin', 'manager', 'staff', 'viewer'].includes(roleId)) {
+    if (['admin', 'manager', 'staff', 'viewer', 'driver'].includes(roleId)) {
       throw new Error('Built-in system roles cannot be renamed.');
     }
     const trimmed = newTitle.trim();

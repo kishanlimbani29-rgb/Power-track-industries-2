@@ -27,6 +27,8 @@ import { CustomerAccount, getCustomerKey } from './customerKhata';
 export interface NewSalePageProps {
   editingSale?: Sale | null;
   initialCustomer?: PartyInfo | null;
+  /** Items to start with, e.g. when a quotation becomes a sale. */
+  initialLines?: SaleLineInput[] | null;
   customerAccounts: CustomerAccount[];
   startWithPhoto?: boolean;
   onCancel: () => void;
@@ -196,6 +198,7 @@ function parseSaleNotesMeta(rawNotes?: string, createdAt?: string) {
 export const NewSalePage: React.FC<NewSalePageProps> = ({
   editingSale = null,
   initialCustomer,
+  initialLines = null,
   customerAccounts,
   startWithPhoto = false,
   onCancel,
@@ -251,7 +254,16 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
           gstPct: l.gstPct || 0,
           fromPhoto: false,
         }))
-      : []
+      : (initialLines || []).map((l, idx) => ({
+          id: `quote-${idx}-${l.itemId}`,
+          originalText: '',
+          itemId: l.itemId,
+          quantity: String(l.quantity),
+          rate: String(l.rate),
+          discountPct: l.discountPct || 0,
+          gstPct: l.gstPct || 0,
+          fromPhoto: false,
+        }))
   );
 
   // More details (collapsed by default unless opened or filled by photo)
@@ -625,10 +637,22 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     return itemChanges;
   }, [editingSale, evaluatedRows]);
 
-  const selectedPartyKey = useMemo(
-    () => (customerName.trim() ? getCustomerKey({ name: customerName, phone: customerPhone }) : ''),
-    [customerName, customerPhone]
-  );
+  const selectedPartyKey = useMemo(() => {
+    const nm = customerName.trim();
+    if (!nm) return '';
+    const mainKey = getCustomerKey({ name: customerName, phone: customerPhone });
+    const nameKey = getCustomerKey({ name: customerName });
+    const open = customerAdvances.filter((a) => (a.remaining || 0) > 0.009);
+    if (open.some((a) => a.partyKey === mainKey)) return mainKey;
+    // Advance saved before the phone number was added (or the other way round): find it by name
+    const lower = nm.toLowerCase();
+    const sameName = open.find(
+      (a) =>
+        a.partyKey === nameKey ||
+        (mainKey === nameKey && (a.partyName || '').trim().toLowerCase() === lower)
+    );
+    return sameName ? sameName.partyKey : mainKey;
+  }, [customerName, customerPhone, customerAdvances]);
 
   const partyAdvanceRemaining = useMemo(() => {
     if (!selectedPartyKey) return 0;

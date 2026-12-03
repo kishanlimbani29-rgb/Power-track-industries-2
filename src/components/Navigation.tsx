@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  UserCheck,
   Boxes,
   ClipboardList,
   Sparkles,
@@ -11,11 +12,12 @@ import {
   ClipboardCheck,
   ShoppingCart,
   ShoppingBag,
+  Truck,
 } from 'lucide-react';
 import { useInventory } from '../context/InventoryContext';
 import { useAuth } from '../context/AuthContext';
 
-export type ActiveTab = 'inventory' | 'recipes' | 'production' | 'sales' | 'purchase' | 'analytics' | 'audit' | 'movements' | 'team';
+export type ActiveTab = 'inventory' | 'recipes' | 'production' | 'sales' | 'quotations' | 'customers' | 'staff' | 'rides' | 'purchase' | 'suppliers' | 'analytics' | 'audit' | 'movements' | 'team';
 
 interface NavigationProps {
   activeTab: ActiveTab;
@@ -68,8 +70,32 @@ export const Navigation: React.FC<NavigationProps> = ({ activeTab, onSelectTab }
       visible: permissions.canViewSalesOption,
     },
     {
+      id: 'customers',
+      label: 'Customers',
+      icon: Users,
+      visible: permissions.canViewSalesOption,
+    },
+    {
+      id: 'staff',
+      label: 'Staff',
+      icon: UserCheck,
+      visible: permissions.canViewStaffOption,
+    },
+    {
+      id: 'rides',
+      label: 'Rides',
+      icon: Truck,
+      visible: permissions.canManageRides,
+    },
+    {
       id: 'purchase',
       label: 'Purchase',
+      icon: ShoppingBag,
+      visible: permissions.canViewPurchaseOption || permissions.canReceivePurchase,
+    },
+    {
+      id: 'suppliers',
+      label: 'Suppliers',
       icon: ShoppingBag,
       visible: permissions.canViewPurchaseOption || permissions.canReceivePurchase,
     },

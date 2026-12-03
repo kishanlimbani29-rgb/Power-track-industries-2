@@ -15,7 +15,8 @@ import { useAuth } from '../../context/AuthContext';
 import { useInventory } from '../../context/InventoryContext';
 import { useTrade } from '../../context/TradeContext';
 import { CustomerAdvance, PartyInfo, PaymentEntry, PaymentMode, Sale } from '../../types/inventory';
-import { CustomerAccount, KhataEntry } from './customerKhata';
+import { CustomerAccount, KhataEntry, getCustomerKey, customerNameKey, customerPhoneKey } from './customerKhata';
+import { CustomerAppCard } from './CustomerAppCard';
 import { formatINR, moneyPosition, round2, todayISODate } from '../../utils/tradeMath';
 import { customerStatementPdf } from '../../utils/tradeDocuments';
 import { shareOrDownloadPdf } from '../../utils/tradePdf';
@@ -42,6 +43,10 @@ interface CustomerAccountPageProps {
   onReceivePayment: () => void;
   onNewSaleForCustomer: (party: PartyInfo) => void;
   onError: (msg: string) => void;
+  canEditCustomer?: boolean;
+  onCustomerKeyChange?: (newKey: string) => void;
+  otherCustomerNames?: string[];
+  otherCustomerPhones?: { name: string; phone: string }[];
 }
 
 export function getInitials(name: string): string {
@@ -51,6 +56,17 @@ export function getInitials(name: string): string {
   return (words[0][0] + words[1][0]).toUpperCase();
 }
 
+// Ledger date as dd-mm-yy (e.g. 18-11-26)
+const fmtDDMMYY = (iso?: string): string => {
+  if (!iso) return '';
+  const d = /^\d{4}-\d{2}-\d{2}$/.test(iso) ? new Date(`${iso}T12:00:00`) : new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yy = String(d.getFullYear()).slice(-2);
+  return `${dd}-${mm}-${yy}`;
+};
+
 const fmtShortDate = (iso?: string): string => {
   if (!iso) return '';
   return formatShortDate(iso, true);
@@ -59,6 +75,15 @@ const fmtShortDate = (iso?: string): string => {
 const fmtCompactMoney = (n: number): string => {
   const v = round2(n);
   return '₹' + v.toLocaleString('en-IN', {
+    minimumFractionDigits: v % 1 === 0 ? 0 : 2,
+    maximumFractionDigits: 2,
+  });
+};
+
+// Table amounts: no ₹ sign so full amounts fit on phone screens
+const fmtTableMoney = (n: number): string => {
+  const v = round2(n);
+  return v.toLocaleString('en-IN', {
     minimumFractionDigits: v % 1 === 0 ? 0 : 2,
     maximumFractionDigits: 2,
   });
@@ -139,6 +164,10 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
   onReceivePayment,
   onNewSaleForCustomer,
   onError,
+  canEditCustomer,
+  onCustomerKeyChange,
+  otherCustomerNames = [],
+  otherCustomerPhones = [],
 }) => {
   const { permissions, role, realUserUid } = useAuth();
   const { showActionToast } = useInventory();
@@ -147,14 +176,17 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
     deleteSalePayment,
     editCustomerAdvance,
     deleteCustomerAdvance,
+    updateCustomerDetails,
   } = useTrade();
 
   const [sharingPdf, setSharingPdf] = useState(false);
+  const [editCustomerOpen, setEditCustomerOpen] = useState(false);
 
   // Floating ⋮ menu state
   const [menuState, setMenuState] = useState<{
     rowId: string;
-    target: PaymentTarget;
+    target: PaymentTarget | null;
+    group?: { sale: Sale; payment: PaymentEntry }[] | null;
     top: number;
     right: number;
   } | null>(null);
@@ -162,13 +194,18 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
   // Edit / Remove sheets
   const [editingTarget, setEditingTarget] = useState<PaymentTarget | null>(null);
   const [removingTarget, setRemovingTarget] = useState<PaymentTarget | null>(null);
+  const [removingGroup, setRemovingGroup] = useState<{ sale: Sale; payment: PaymentEntry }[] | null>(null);
 
   useEffect(() => {
     if (!menuState) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setMenuState(null);
     };
-    const onScroll = () => setMenuState(null);
+    const onScroll = () => {
+      // Ignore the jump caused by the page lock when this menu opens
+      if (document.body.style.position === 'fixed') return;
+      setMenuState(null);
+    };
     window.addEventListener('keydown', onKey);
     window.addEventListener('scroll', onScroll, true);
     return () => {
@@ -197,31 +234,7 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
     if (sharingPdf) return;
     setSharingPdf(true);
     try {
-      const blob = customerStatementPdf({
-        customer: {
-          name: account.name,
-          phone: account.phone || undefined,
-          address: account.address || undefined,
-        },
-        totalBought: account.totalBought,
-        totalPaid: account.totalPaid,
-        totalReturns: account.totalReturns,
-        balanceDue: account.balanceDue,
-        rows: account.khataRows.map((r) => {
-          const baseDetail = r.subDetail ? `${r.detail} (${r.subDetail})` : r.detail;
-          const detailWithInfo =
-            r.kind === 'advance_use' && r.infoAmount
-              ? `${baseDetail} (${fmtCompactMoney(r.infoAmount)})`
-              : baseDetail;
-          return {
-            date: r.date,
-            detail: detailWithInfo,
-            billAmount: r.billAmount,
-            paidAmount: r.paidAmount,
-            balanceAfter: r.balanceAfter,
-          };
-        }),
-      });
+      const blob = customerStatementPdf({ customerName: account.name, rows: account.khataRows });
       const safeName = account.name.replace(/\s+/g, '_') || 'Customer';
       await shareOrDownloadPdf(
         blob,
@@ -239,20 +252,21 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
   const openMenuForRow = (e: React.MouseEvent<HTMLButtonElement>, row: KhataEntry) => {
     e.stopPropagation();
     const target = targetFromRow(row);
-    if (!target) return;
+    const group = row.paymentGroup && row.paymentGroup.length ? row.paymentGroup : null;
+    if (!target && !group) return;
     if (menuState?.rowId === row.id) {
       setMenuState(null);
       return;
     }
     const rect = e.currentTarget.getBoundingClientRect();
-    const menuHeight = (canEditPayments ? 40 : 0) + (canDeletePayments ? 40 : 0) + 12;
+    const menuHeight = (canEditPayments && !group ? 40 : 0) + (canDeletePayments ? 40 : 0) + 12;
     const spaceBelow = window.innerHeight - rect.bottom;
     const top =
       spaceBelow < menuHeight + 16
         ? Math.max(8, rect.top - menuHeight - 4)
         : rect.bottom + 4;
     const right = Math.max(8, window.innerWidth - rect.right);
-    setMenuState({ rowId: row.id, target, top, right });
+    setMenuState({ rowId: row.id, target, group, top, right });
   };
 
   return (
@@ -313,50 +327,69 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
           </div>
         </div>
 
-        {/* Action Buttons Row */}
-        <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-100">
-          {hasPhone && (
-            <a
-              href={`tel:${account.phone.replace(/\s+/g, '')}`}
-              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 transition active:scale-95"
-            >
-              <Phone className="w-3.5 h-3.5 text-slate-600" />
-              <span>Call</span>
-            </a>
+        {/* Action Buttons: small actions row, then main actions row */}
+        <div className="pt-3 border-t border-slate-100 space-y-2">
+          {(hasPhone || canEditCustomer || hasBalanceDue) && (
+            <div className="flex items-center gap-2">
+              {hasPhone && (
+                <a
+                  href={`tel:${account.phone.replace(/\s+/g, '')}`}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition active:scale-95 bg-white border border-slate-300 text-slate-700 hover:bg-slate-50"
+                >
+                  <Phone className="w-3.5 h-3.5 text-slate-600" />
+                  <span>Call</span>
+                </a>
+              )}
+
+              {canEditCustomer && (
+                <button
+                  type="button"
+                  onClick={() => setEditCustomerOpen(true)}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition active:scale-95 bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5 text-slate-600" />
+                  <span>Edit</span>
+                </button>
+              )}
+
+              {hasBalanceDue && (
+                <a
+                  href={waHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition active:scale-95 bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-100"
+                >
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  <span>Remind</span>
+                </a>
+              )}
+            </div>
           )}
 
-          {hasBalanceDue && (
-            <a
-              href={waHref}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-100 transition active:scale-95"
-            >
-              <MessageCircle className="w-3.5 h-3.5" />
-              <span>Remind</span>
-            </a>
-          )}
+          {(canRecordPayments || canCreateSales) && (
+            <div className="flex items-center gap-2">
+              {canRecordPayments && (
+                <button
+                  type="button"
+                  onClick={onReceivePayment}
+                  className="inline-flex flex-1 min-w-0 items-center justify-center gap-1.5 px-2 py-2.5 rounded-xl text-xs font-bold whitespace-nowrap bg-emerald-600 hover:bg-emerald-700 text-white transition cursor-pointer active:scale-95"
+                >
+                  <Wallet className="w-3.5 h-3.5 hidden sm:inline-block shrink-0" />
+                  <span>₹ Receive payment</span>
+                </button>
+              )}
 
-          {canRecordPayments && (
-            <button
-              type="button"
-              onClick={onReceivePayment}
-              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white transition cursor-pointer active:scale-95"
-            >
-              <Wallet className="w-3.5 h-3.5" />
-              <span>₹ Receive payment</span>
-            </button>
-          )}
-
-          {canCreateSales && (
-            <button
-              type="button"
-              onClick={() => onNewSaleForCustomer(account.party)}
-              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-purple-600 hover:bg-purple-700 text-white transition cursor-pointer active:scale-95 ml-auto sm:ml-0"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Sale</span>
-            </button>
+              {canCreateSales && (
+                <button
+                  type="button"
+                  onClick={() => onNewSaleForCustomer(account.party)}
+                  className="inline-flex flex-1 min-w-0 items-center justify-center gap-1.5 px-2 py-2.5 rounded-xl text-xs font-bold whitespace-nowrap bg-purple-600 hover:bg-purple-700 text-white transition cursor-pointer active:scale-95"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Sale</span>
+                </button>
+              )}
+            </div>
           )}
         </div>
 
@@ -389,18 +422,21 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
         </div>
       </div>
 
+      {/* Customer app: this customer sees their own bills in the separate customer app */}
+      <CustomerAppCard account={account} />
+
       {/* Khata Table (newest first) */}
       <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
         <table className="w-full table-fixed text-left border-collapse">
           <thead>
             <tr className="bg-slate-50 border-b border-slate-200 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-              <th className="py-2.5 pl-2.5 sm:pl-3 pr-1 w-[15%]">Date</th>
-              <th className={`py-2.5 px-1 ${canManagePayments ? 'w-[32%]' : 'w-[35%]'}`}>Detail</th>
-              <th className="py-2.5 px-1 text-right w-[15%]">Bill</th>
-              <th className="py-2.5 px-1 text-right w-[15%]">Paid</th>
+              <th className="py-2.5 pl-2 sm:pl-3 pr-1 w-[16%]">Date</th>
+              <th className="py-2.5 px-1">Detail</th>
+              <th className="py-2.5 px-0.5 text-right w-[17%]">Bill</th>
+              <th className="py-2.5 px-0.5 text-right w-[17%]">Paid</th>
               <th
                 className={`py-2.5 pl-1 ${
-                  canManagePayments ? 'pr-1 w-[17%]' : 'pr-3 w-[18%]'
+                  canManagePayments ? 'pr-1 w-[18%]' : 'pr-3 w-[20%]'
                 } text-right`}
               >
                 Bal
@@ -418,13 +454,29 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
             ) : (
               account.khataRows.map((row) => {
                 const isBillClickable = row.kind === 'bill' && Boolean(row.sale);
+                const groupParts = row.kind === 'payment' && row.paymentGroup && row.paymentGroup.length ? row.paymentGroup : null;
                 const isPaymentEntry =
+                  Boolean(groupParts) ||
                   (row.kind === 'payment' && Boolean(row.sale) && Boolean(row.paymentEntry)) ||
                   (row.kind === 'advance' && Boolean(row.advance));
 
                 const changeCheck =
                   canManagePayments && isPaymentEntry
-                    ? row.kind === 'payment' && row.sale && row.paymentEntry
+                    ? groupParts
+                      ? canChangeEntry(
+                          {
+                            createdByUid: groupParts[0].payment.recordedBy || groupParts[0].sale.createdBy,
+                            createdByName: groupParts[0].payment.recordedByName || groupParts[0].sale.createdByName,
+                            createdAt:
+                              groupParts[0].payment.recordedAt ||
+                              groupParts[0].payment.date ||
+                              groupParts[0].sale.createdAt,
+                          },
+                          realUserUid,
+                          permissions,
+                          role
+                        )
+                      : row.kind === 'payment' && row.sale && row.paymentEntry
                       ? canChangeEntry(
                           {
                             createdByUid: row.paymentEntry.recordedBy || row.sale.createdBy,
@@ -452,7 +504,9 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
                       : null
                     : null;
 
-                const isEditableRow = Boolean(canManagePayments && isPaymentEntry && changeCheck?.allowed);
+                const isEditableRow = Boolean(
+                  canManagePayments && isPaymentEntry && changeCheck?.allowed && (!groupParts || canDeletePayments)
+                );
 
                 return (
                   <tr
@@ -466,8 +520,8 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
                         : ''
                     }
                   >
-                    <td className="py-2.5 pl-2.5 sm:pl-3 pr-1 align-top text-slate-500 whitespace-nowrap">
-                      {fmtShortDate(row.date)}
+                    <td className="py-2.5 pl-2 sm:pl-3 pr-1 align-top text-[10px] sm:text-xs text-slate-500 whitespace-nowrap">
+                      {fmtDDMMYY(row.date)}
                     </td>
                     <td className="py-2.5 px-1 align-top min-w-0">
                       <div
@@ -500,20 +554,20 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
                           </div>
                         )}
                     </td>
-                    <td className="py-2.5 px-1 text-right align-top font-mono tabular-nums text-rose-600 font-semibold whitespace-nowrap">
+                    <td className="py-2.5 px-0.5 text-right align-top font-mono tabular-nums text-[10px] sm:text-xs text-rose-600 font-semibold whitespace-nowrap">
                       {row.billAmount !== null && row.billAmount > 0
-                        ? fmtCompactMoney(row.billAmount)
+                        ? fmtTableMoney(row.billAmount)
                         : '—'}
                     </td>
-                    <td className="py-2.5 px-1 text-right align-top font-mono tabular-nums font-semibold whitespace-nowrap">
+                    <td className="py-2.5 px-0.5 text-right align-top font-mono tabular-nums text-[10px] sm:text-xs font-semibold whitespace-nowrap">
                       {row.paidAmount !== null && row.paidAmount > 0 ? (
-                        <span className="text-emerald-600">{fmtCompactMoney(row.paidAmount)}</span>
+                        <span className="text-emerald-600">{fmtTableMoney(row.paidAmount)}</span>
                       ) : row.kind === 'advance_use' && row.infoAmount ? (
                         <span
                           className="text-[10px] font-medium text-emerald-700/75"
                           title="Adjusted from advance"
                         >
-                          ({fmtCompactMoney(row.infoAmount)})
+                          ({fmtTableMoney(row.infoAmount)})
                         </span>
                       ) : (
                         <span className="text-emerald-600">—</span>
@@ -522,13 +576,18 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
                     <td
                       className={`py-2.5 pl-1 ${
                         canManagePayments ? 'pr-1' : 'pr-3'
-                      } text-right align-top font-mono tabular-nums font-bold whitespace-nowrap ${
+                      } text-right align-top font-mono tabular-nums text-[10px] sm:text-xs font-bold whitespace-nowrap ${
                         row.balanceAfter < -0.009 ? 'text-emerald-700' : 'text-slate-900'
                       }`}
                     >
-                      {row.balanceAfter < -0.009
-                        ? `Adv ${fmtCompactMoney(-row.balanceAfter)}`
-                        : fmtCompactMoney(row.balanceAfter)}
+                      {row.balanceAfter < -0.009 ? (
+                        <>
+                          <span className="block text-[9px] font-semibold uppercase tracking-wide leading-none mb-0.5">Adv</span>
+                          {fmtTableMoney(-row.balanceAfter)}
+                        </>
+                      ) : (
+                        fmtTableMoney(row.balanceAfter)
+                      )}
                     </td>
                     {canManagePayments && (
                       <td className="py-1.5 pr-1 align-top text-right">
@@ -577,13 +636,13 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
             style={{ top: menuState.top, right: menuState.right }}
             className="fixed z-50 w-36 bg-white rounded-xl shadow-xl border border-slate-200 py-1 overflow-hidden"
           >
-            {canEditPayments && (
+            {canEditPayments && menuState.target && (
               <button
                 type="button"
                 onClick={() => {
                   const t = menuState.target;
                   setMenuState(null);
-                  setEditingTarget(t);
+                  if (t) setEditingTarget(t);
                 }}
                 className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-700 hover:bg-slate-50 active:bg-slate-100 flex items-center gap-2 cursor-pointer"
               >
@@ -596,8 +655,10 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
                 type="button"
                 onClick={() => {
                   const t = menuState.target;
+                  const g = menuState.group;
                   setMenuState(null);
-                  setRemovingTarget(t);
+                  if (g && g.length) setRemovingGroup(g);
+                  else if (t) setRemovingTarget(t);
                 }}
                 className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-rose-600 hover:bg-rose-50 active:bg-rose-100 flex items-center gap-2 cursor-pointer"
               >
@@ -607,6 +668,42 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
             )}
           </div>
         </>
+      )}
+
+      {/* Edit Customer Details Sheet */}
+      {editCustomerOpen && (
+        <EditCustomerSheet
+          account={account}
+          otherCustomerNames={otherCustomerNames}
+          otherCustomerPhones={otherCustomerPhones}
+          onClose={() => setEditCustomerOpen(false)}
+          onSave={async (details, openingDue) => {
+            await updateCustomerDetails(
+              account.sales.map((s) => s.id),
+              account.advances.map((a) => a.id),
+              details,
+              account.savedCustomerId,
+              openingDue
+            );
+            showActionToast('Customer updated', details.name.trim(), 'success');
+            onCustomerKeyChange?.(getCustomerKey(details));
+          }}
+        />
+      )}
+
+      {/* Remove one payment that covered several bills */}
+      {removingGroup && (
+        <RemovePaymentGroupSheet
+          parts={removingGroup}
+          currentPartyDue={account.balanceDue}
+          onClose={() => setRemovingGroup(null)}
+          onConfirm={async () => {
+            for (const part of removingGroup) {
+              await deleteSalePayment(part.sale.id, part.payment.id);
+            }
+            showActionToast('Payment removed', removingGroup.map((p) => p.sale.invoiceNumber).join(', '), 'success');
+          }}
+        />
       )}
 
       {/* Edit Payment / Advance Sheet */}
@@ -650,6 +747,112 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
 // ---------------------------------------------------------------------------
 // Edit Payment / Advance Bottom Sheet
 // ---------------------------------------------------------------------------
+const EditCustomerSheet: React.FC<{
+  account: CustomerAccount;
+  otherCustomerNames: string[];
+  otherCustomerPhones: { name: string; phone: string }[];
+  onClose: () => void;
+  onSave: (details: PartyInfo, openingDue?: number) => Promise<void>;
+}> = ({ account, otherCustomerNames, otherCustomerPhones, onClose, onSave }) => {
+  const [oldDue, setOldDue] = useState(account.openingDue ? String(account.openingDue) : '');
+  const [name, setName] = useState(account.name || '');
+  const [phone, setPhone] = useState(account.phone || '');
+  const [address, setAddress] = useState(account.address || '');
+  const [gstin, setGstin] = useState(account.gstin || '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const billsCount = account.sales.filter((s) => s.status !== 'cancelled').length;
+  const advancesCount = account.advances.length;
+
+  const clash = otherCustomerNames.find((n) => customerNameKey(n) === customerNameKey(name) && customerNameKey(name) !== '') || '';
+
+  const phoneOwner =
+    (customerPhoneKey(phone) &&
+      otherCustomerPhones.find((p) => customerPhoneKey(p.phone) === customerPhoneKey(phone))?.name) ||
+    '';
+
+  const submit = async () => {
+    if (!name.trim()) {
+      setError('Customer name is required.');
+      return;
+    }
+    if (clash) {
+      setError(`A customer named "${clash}" already exists.`);
+      return;
+    }
+    if (phoneOwner) {
+      setError(`This phone number belongs to "${phoneOwner}".`);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const due = account.savedCustomerId ? Math.max(0, Number(oldDue) || 0) : undefined;
+      await onSave({ name: name.trim(), phone: phone.trim(), address: address.trim(), gstin: gstin.trim() }, due);
+      onClose();
+    } catch (e: any) {
+      setError(e?.message || 'Could not update customer.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Sheet
+      open
+      onClose={onClose}
+      tone="indigo"
+      icon={Pencil}
+      title="Edit customer"
+      subtitle={account.name}
+      footer={
+        <PrimaryButton tone="indigo" busy={busy} onClick={submit}>
+          Save
+        </PrimaryButton>
+      }
+    >
+      <Field label="Name *">
+        <input className={inputCls} value={name} onChange={(e) => { setName(e.target.value); setError(null); }} placeholder="Customer name" />
+      </Field>
+      {clash && (
+        <div className="text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
+          "{clash}" already exists. Use a different name.
+        </div>
+      )}
+      <Field label="Phone">
+        <input className={inputCls} inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="Optional" />
+      </Field>
+      {phoneOwner && (
+        <div className="text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
+          This phone number belongs to "{phoneOwner}".
+        </div>
+      )}
+      <Field label="Address">
+        <input className={inputCls} value={address} onChange={(e) => setAddress(e.target.value)} placeholder="Address, city" />
+      </Field>
+      <Field label="GSTIN">
+        <input className={inputCls} value={gstin} onChange={(e) => setGstin(e.target.value.toUpperCase())} placeholder="Optional" />
+      </Field>
+      {account.savedCustomerId && (
+        <Field label="Old due (opening balance)">
+          <input className={inputCls} type="number" inputMode="decimal" min="0" step="any" value={oldDue} onChange={(e) => setOldDue(e.target.value)} placeholder="₹ 0" />
+        </Field>
+      )}
+      <InfoBox>
+        This will update <b>{billsCount} {billsCount === 1 ? 'bill' : 'bills'}</b>
+        {advancesCount > 0 && (
+          <>
+            {' '}and <b>{advancesCount} {advancesCount === 1 ? 'advance' : 'advances'}</b>
+          </>
+        )}{' '}
+        of this customer. Amounts and payments are not changed.
+      </InfoBox>
+      <ErrorBox message={error} />
+    </Sheet>
+  );
+};
+
 const EditPaymentEntrySheet: React.FC<{
   target: PaymentTarget;
   onClose: () => void;
@@ -801,6 +1004,68 @@ const EditPaymentEntrySheet: React.FC<{
 // ---------------------------------------------------------------------------
 // Remove Payment / Advance Confirm Sheet
 // ---------------------------------------------------------------------------
+const RemovePaymentGroupSheet: React.FC<{
+  parts: { sale: Sale; payment: PaymentEntry }[];
+  currentPartyDue: number;
+  onClose: () => void;
+  onConfirm: () => Promise<void>;
+}> = ({ parts, currentPartyDue, onClose, onConfirm }) => {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const amt = round2(parts.reduce((a, p) => a + (p.payment.amount || 0), 0));
+  const nextDue = round2(currentPartyDue + amt);
+
+  const submit = async () => {
+    setError(null);
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setError('No internet connection — nothing was saved. Please try again.');
+      return;
+    }
+    setBusy(true);
+    try {
+      await onConfirm();
+      onClose();
+    } catch (e: any) {
+      setError(e?.message || 'Could not remove payment.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Sheet
+      open
+      onClose={onClose}
+      tone="rose"
+      icon={Trash2}
+      title="Remove payment?"
+      subtitle={parts.map((p) => p.sale.invoiceNumber).join(', ')}
+      footer={
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={busy}
+            className="py-3 rounded-xl border border-slate-200 bg-white text-slate-700 text-sm font-bold hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+          >
+            Go Back
+          </button>
+          <PrimaryButton tone="rose" busy={busy} onClick={submit}>
+            Remove
+          </PrimaryButton>
+        </div>
+      }
+    >
+      <p className="text-sm text-slate-700 leading-relaxed">
+        Remove payment of <b>{fmtCompactMoney(amt)}</b> on <b>{fmtDate(parts[0].payment.date)}</b>? It covered{' '}
+        <b>{parts.map((p) => p.sale.invoiceNumber).join(', ')}</b>. Party due goes from{' '}
+        <b>{fmtPartyBalanceText(currentPartyDue)}</b> to <b>{fmtPartyBalanceText(nextDue)}</b>.
+      </p>
+      <ErrorBox message={error} />
+    </Sheet>
+  );
+};
+
 const RemovePaymentConfirmSheet: React.FC<{
   target: PaymentTarget;
   currentPartyDue: number;

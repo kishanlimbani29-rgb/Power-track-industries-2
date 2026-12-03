@@ -55,6 +55,7 @@ import {
   BooleanPermissionKey,
   ChangeWindow,
   tradePermissions,
+  staffPermissions,
   resolveRolePermissions,
 } from '../types/inventory';
 import { CHANGE_WINDOW_OPTIONS } from '../utils/changeWindow';
@@ -62,7 +63,7 @@ import { CHANGE_WINDOW_OPTIONS } from '../utils/changeWindow';
 interface CapabilityConfig {
   key: BooleanPermissionKey;
   title: string;
-  category: 'inventory' | 'recipes' | 'production' | 'finances' | 'admin' | 'audit' | 'movements' | 'sales' | 'purchase';
+  category: 'inventory' | 'recipes' | 'production' | 'finances' | 'admin' | 'audit' | 'movements' | 'sales' | 'purchase' | 'staff' | 'rides';
   categoryLabel: string;
   icon: React.ComponentType<{ className?: string }>;
   allowedDesc: string;
@@ -289,6 +290,87 @@ const CAPABILITY_LIST: CapabilityConfig[] = [
     deniedDesc: 'Editing customer payment or advance entries is restricted for this role.',
   },
   {
+    key: 'canViewStaffOption',
+    title: 'See Staff Page',
+    category: 'staff',
+    categoryLabel: 'Staff & Salary',
+    icon: UserCheck,
+    allowedDesc: 'User can open the Staff menu and see staff names.',
+    deniedDesc: 'Staff menu is hidden.',
+  },
+  {
+    key: 'canManageStaff',
+    title: 'Add & Edit Staff',
+    category: 'staff',
+    categoryLabel: 'Staff & Salary',
+    icon: UserCheck,
+    allowedDesc: 'User can add staff and edit name, phone, work, pay type and rate.',
+    deniedDesc: 'Adding or editing staff is restricted.',
+  },
+  {
+    key: 'canViewStaffSalary',
+    title: 'See Salaries & Balances',
+    category: 'staff',
+    categoryLabel: 'Staff & Salary',
+    icon: Coins,
+    allowedDesc: 'User can see salary rates, statements and balances to pay.',
+    deniedDesc: 'Salary amounts are hidden.',
+  },
+  {
+    key: 'canAddStaffSalary',
+    title: 'Add Salary',
+    category: 'staff',
+    categoryLabel: 'Staff & Salary',
+    icon: Coins,
+    allowedDesc: 'User can add monthly salary from days present and overtime.',
+    deniedDesc: 'Adding salary is restricted.',
+  },
+  {
+    key: 'canGiveStaffAdvance',
+    title: 'Give Advance',
+    category: 'staff',
+    categoryLabel: 'Staff & Salary',
+    icon: Wallet,
+    allowedDesc: 'User can record advances (upad) given to staff.',
+    deniedDesc: 'Giving advances is restricted.',
+  },
+  {
+    key: 'canPayStaffSalary',
+    title: 'Pay Salary',
+    category: 'staff',
+    categoryLabel: 'Staff & Salary',
+    icon: Wallet,
+    allowedDesc: 'User can record salary paid to staff.',
+    deniedDesc: 'Paying salary is restricted.',
+  },
+  {
+    key: 'canEditStaffEntries',
+    title: 'Edit Staff Entries',
+    category: 'staff',
+    categoryLabel: 'Staff & Salary',
+    icon: Pencil,
+    allowedDesc: 'User can edit salary, advance and payment entries (within the time limit).',
+    deniedDesc: 'Editing staff entries is restricted.',
+  },
+  {
+    key: 'canDeleteStaffEntries',
+    title: 'Remove Staff Entries',
+    category: 'staff',
+    categoryLabel: 'Staff & Salary',
+    icon: Trash2,
+    allowedDesc: 'User can remove salary, advance and payment entries (within the time limit).',
+    deniedDesc: 'Removing staff entries is restricted.',
+  },
+  {
+    key: 'canManageRides',
+    title: 'Manage Rides & Driver Payments',
+    category: 'rides',
+    categoryLabel: 'Rides & Drivers',
+    icon: Truck,
+    allowedDesc: 'User can open the Rides page, approve or reject driver rides, and record month-end driver payments.',
+    deniedDesc: 'The Rides menu is hidden and driver approvals/payments are restricted.',
+  },
+  {
     key: 'canDeletePayments',
     title: 'Remove Payments',
     category: 'sales',
@@ -508,6 +590,34 @@ export const SECTIONS: SectionDefinition[] = [
     },
   },
   {
+    id: 'staff',
+    name: 'Staff',
+    icon: '🧑‍🏭',
+    viewKeys: ['canViewStaffOption'],
+    workKeys: ['canViewStaffOption', 'canViewStaffSalary', 'canAddStaffSalary', 'canGiveStaffAdvance'],
+    fullKeys: ['canViewStaffOption', 'canManageStaff', 'canViewStaffSalary', 'canAddStaffSalary', 'canGiveStaffAdvance', 'canPayStaffSalary', 'canEditStaffEntries', 'canDeleteStaffEntries'],
+    allKeys: ['canViewStaffOption', 'canManageStaff', 'canViewStaffSalary', 'canAddStaffSalary', 'canGiveStaffAdvance', 'canPayStaffSalary', 'canEditStaffEntries', 'canDeleteStaffEntries'],
+    descriptions: {
+      hidden: "Can't see staff",
+      view: 'Look only: staff names (no salaries)',
+      work: 'See salaries, add salary, give advance',
+      full: 'Add/edit staff, pay salary, edit/remove entries',
+    },
+  },
+  {
+    id: 'rides',
+    name: 'Rides',
+    icon: '🛺',
+    viewKeys: [],
+    fullKeys: ['canManageRides'],
+    allKeys: ['canManageRides'],
+    descriptions: {
+      hidden: "Can't see rides or approve driver trips",
+      view: "Can't see rides",
+      full: 'Approve/reject driver rides and pay drivers at month end',
+    },
+  },
+  {
     id: 'purchase',
     name: 'Purchase',
     icon: '🚚',
@@ -642,6 +752,51 @@ export const PERMISSION_META: Record<keyof RolePermissions, { shortName: string;
     shortName: 'Remove payments',
     tag: 'remove payments',
     desc: 'Remove payment or advance entries and recalculate party due.',
+  },
+  canViewStaffOption: {
+    shortName: 'See staff page',
+    tag: 'staff page',
+    desc: 'Open the Staff menu and see staff names.',
+  },
+  canManageStaff: {
+    shortName: 'Add / edit staff',
+    tag: 'manage staff',
+    desc: 'Add staff and edit their details, pay type and rate.',
+  },
+  canViewStaffSalary: {
+    shortName: 'See salaries & balances',
+    tag: 'see salaries',
+    desc: 'See salary rates, statements and balance to pay.',
+  },
+  canAddStaffSalary: {
+    shortName: 'Add salary',
+    tag: 'add salary',
+    desc: 'Add monthly salary from days present and OT hours.',
+  },
+  canGiveStaffAdvance: {
+    shortName: 'Give advance',
+    tag: 'give advance',
+    desc: 'Record advance (upad) given to staff.',
+  },
+  canPayStaffSalary: {
+    shortName: 'Pay salary',
+    tag: 'pay salary',
+    desc: 'Record salary paid to staff.',
+  },
+  canEditStaffEntries: {
+    shortName: 'Edit staff entries',
+    tag: 'edit staff entries',
+    desc: 'Edit salary, advance and payment entries.',
+  },
+  canDeleteStaffEntries: {
+    shortName: 'Remove staff entries',
+    tag: 'remove staff entries',
+    desc: 'Remove salary, advance and payment entries.',
+  },
+  canManageRides: {
+    shortName: 'Manage rides & driver payments',
+    tag: 'manage rides',
+    desc: 'Open Rides page, approve/reject driver rides, and record driver payments.',
   },
   canCreateSalesReturn: {
     shortName: 'Sales returns (credit notes)',
@@ -854,6 +1009,8 @@ const SECTION_SHORT_LABELS: Record<string, string> = {
   production: 'Production',
   audit: 'Audit',
   sales: 'Sales',
+  staff: 'Staff',
+  rides: 'Rides',
   purchase: 'Purchase',
   finances: 'Money',
   team: 'Team',
@@ -970,6 +1127,8 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
     canAuditRequests: false,
     canManageUsers: false,
     ...tradePermissions(false),
+    ...staffPermissions(false),
+    canManageRides: false,
     changeWindow: '2h',
     canChangeOthersEntries: false,
   });
@@ -1255,6 +1414,8 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
         canAuditRequests: false,
         canManageUsers: targetRole === 'admin', // keep manage users on admin to prevent lockout
         ...tradePermissions(false),
+        ...staffPermissions(false),
+        canManageRides: targetRole === 'admin',
         changeWindow: targetRole === 'admin' ? 'none' : '15m',
         canChangeOthersEntries: targetRole === 'admin',
       };
@@ -1320,7 +1481,7 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
     }
 
     if (roleDef.isSystem) {
-      showNotification('Built-in system roles (Admin, Manager, Staff, Viewer) cannot be deleted.');
+      showNotification('Built-in system roles (Owner, Manager, Staff, Viewer, Driver) cannot be deleted.');
       return;
     }
 
@@ -1373,6 +1534,8 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
         canAuditRequests: false,
         canManageUsers: false,
         ...tradePermissions(false),
+        ...staffPermissions(false),
+        canManageRides: false,
         changeWindow: '2h',
         canChangeOthersEntries: false,
       });
@@ -1447,6 +1610,7 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
     if (id === 'manager') return 'Manager';
     if (id === 'staff') return 'Staff';
     if (id === 'viewer') return 'Viewer';
+    if (id === 'driver') return 'Driver';
     return r?.title || id;
   };
 
@@ -1492,11 +1656,14 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
     if (roleId === 'admin') {
       return { ...ROLE_PERMISSIONS.admin };
     }
+    if (roleId === 'driver') {
+      return { ...ROLE_PERMISSIONS.driver };
+    }
     return draftRolePermissions[roleId] || getRoleEffectivePermissions(roleId);
   };
 
   const getRoleDiffCount = (roleId: string): number => {
-    if (roleId === 'admin') return 0;
+    if (roleId === 'admin' || roleId === 'driver') return 0;
     const draft = draftRolePermissions[roleId];
     if (!draft) return 0;
     const saved = getRoleEffectivePermissions(roleId);
@@ -1509,7 +1676,7 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
   const workingPerms = getWorkingPermissions(selectedRole);
 
   const changedKeys =
-    !editingRoleId || selectedRole === 'admin'
+    !editingRoleId || selectedRole === 'admin' || selectedRole === 'driver'
       ? []
       : (Object.keys(savedPerms) as (keyof RolePermissions)[]).filter(
           (k) => workingPerms[k] !== savedPerms[k]
@@ -1720,7 +1887,7 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
 
   // Set standard level for a section (Hidden, View, Work, Full)
   const handleSetSectionLevel = (section: SectionDefinition, targetLevel: AccessLevel) => {
-    if (selectedRole === 'admin') return; // Owner locked
+    if (selectedRole === 'admin' || selectedRole === 'driver') return; // Owner & Driver locked
     if (!isAdmin) {
       showNotification('Administrator privileges required to change permissions.');
       return;
@@ -1760,7 +1927,7 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
 
   // Toggle single capability switch inside Fine-tune bottom sheet or Time-limit card
   const handleToggleCapabilityInDraft = (key: keyof RolePermissions) => {
-    if (selectedRole === 'admin') return; // Owner locked
+    if (selectedRole === 'admin' || selectedRole === 'driver') return; // Owner & Driver locked
     if (!isAdmin) {
       showNotification('Administrator privileges required.');
       return;
@@ -1779,7 +1946,7 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
   };
 
   const handleSetChangeWindowInDraft = (win: ChangeWindow) => {
-    if (selectedRole === 'admin') return;
+    if (selectedRole === 'admin' || selectedRole === 'driver') return;
     if (!isAdmin) {
       showNotification('Administrator privileges required.');
       return;
@@ -1800,7 +1967,7 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
       showNotification('Administrator privileges required to save permissions.');
       return;
     }
-    if (!isDirty || selectedRole === 'admin') return;
+    if (!isDirty || selectedRole === 'admin' || selectedRole === 'driver') return;
 
     setIsSaving(true);
     try {
@@ -2023,11 +2190,16 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
                           )}
                         </div>
 
-                        {/* Summary chips OR Owner lock line */}
+                        {/* Summary chips OR Owner/Driver lock line */}
                         {isOwner ? (
                           <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600">
                             <Lock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                             <span>Full access · cannot be changed</span>
+                          </div>
+                        ) : r.id === 'driver' ? (
+                          <div className="flex items-center gap-1.5 text-xs font-medium text-sky-700">
+                            <Truck className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                            <span>Driver app only · My rides &amp; Add ride</span>
                           </div>
                         ) : (
                           <div className="line-clamp-2 overflow-hidden leading-6 text-xs text-slate-400">
@@ -2144,20 +2316,22 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
                           </button>
 
                           {/* Copy from… */}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setIsMenuOpen(false);
-                              setIsCopyFromModalOpen(true);
-                            }}
-                            className="w-full text-left px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 flex items-center gap-2 transition cursor-pointer"
-                          >
-                            <Copy className="w-3.5 h-3.5 text-slate-400" />
-                            <span>Copy from…</span>
-                          </button>
+                          {selectedRole !== 'driver' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsMenuOpen(false);
+                                setIsCopyFromModalOpen(true);
+                              }}
+                              className="w-full text-left px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 flex items-center gap-2 transition cursor-pointer"
+                            >
+                              <Copy className="w-3.5 h-3.5 text-slate-400" />
+                              <span>Copy from…</span>
+                            </button>
+                          )}
 
                           {/* ↺ Reset to default */}
-                          {selectedRoleDef?.isSystem && selectedRole !== 'admin' && (
+                          {selectedRoleDef?.isSystem && selectedRole !== 'admin' && selectedRole !== 'driver' && (
                             <button
                               type="button"
                               onClick={() => {
@@ -2214,11 +2388,17 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
               Hidden = can&apos;t see · View = look only · Work = create &amp; update · Full = also edit &amp; delete
             </p>
 
-            {/* Owner read-only banner */}
+            {/* Owner / Driver read-only banner */}
             {selectedRole === 'admin' && (
               <div className="p-3 sm:p-3.5 rounded-xl bg-amber-50/80 border border-amber-200 text-amber-900 text-xs font-semibold flex items-center gap-2.5 shadow-2xs">
                 <Lock className="w-4 h-4 text-amber-600 shrink-0" />
                 <span>Full access · cannot be changed (Owner always has full access)</span>
+              </div>
+            )}
+            {selectedRole === 'driver' && (
+              <div className="p-3 sm:p-3.5 rounded-xl bg-sky-50 border border-sky-200 text-sky-900 text-xs font-semibold flex items-center gap-2.5 shadow-2xs">
+                <Lock className="w-4 h-4 text-sky-600 shrink-0" />
+                <span>Driver app only · sees only &quot;My rides&quot; and &quot;Add ride&quot;. No access to business data.</span>
               </div>
             )}
 
@@ -2227,8 +2407,12 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
               {SECTIONS.map((section) => {
                 const evalResult = evaluateSectionLevel(section, workingPerms);
                 const isOwner = selectedRole === 'admin';
+                const isLockedRole = selectedRole === 'admin' || selectedRole === 'driver';
                 const isTeam = section.id === 'team';
-                const options: AccessLevel[] = isTeam
+                const isRides = section.id === 'rides';
+                const options: AccessLevel[] = isRides
+                  ? ['Hidden', 'Full']
+                  : isTeam
                   ? ['Hidden', 'View', 'Full']
                   : ['Hidden', 'View', 'Work', 'Full'];
 
@@ -2255,7 +2439,7 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
                             </span>
                           )}
                         </div>
-                        {!isOwner ? (
+                        {!isLockedRole ? (
                           <button
                             type="button"
                             onClick={() => setFineTuneSection(section)}
@@ -2274,7 +2458,7 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
                       {/* Segmented Control */}
                       <div
                         className={`grid ${
-                          isTeam ? 'grid-cols-3' : 'grid-cols-4'
+                          isRides ? 'grid-cols-2' : isTeam ? 'grid-cols-3' : 'grid-cols-4'
                         } gap-1 p-1 bg-slate-100 rounded-xl select-none`}
                       >
                         {options.map((opt) => {
@@ -2291,13 +2475,13 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
                             <button
                               key={`${section.id}-${opt}`}
                               type="button"
-                              disabled={isOwner || !isAdmin}
+                              disabled={isLockedRole || !isAdmin}
                               onClick={() => handleSetSectionLevel(section, opt)}
                               className={`py-2 text-xs rounded-lg transition font-bold text-center ${
                                 isSelected
                                   ? 'bg-indigo-600 text-white shadow-xs'
                                   : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
-                              } ${isOwner || !isAdmin ? 'cursor-default' : 'cursor-pointer'}`}
+                              } ${isLockedRole || !isAdmin ? 'cursor-default' : 'cursor-pointer'}`}
                             >
                               {buttonLabel}
                             </button>
@@ -2329,7 +2513,7 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
                     </p>
                   </div>
                 </div>
-                {selectedRole === 'admin' && (
+                {(selectedRole === 'admin' || selectedRole === 'driver') && (
                   <span className="text-[11px] font-medium text-slate-400 flex items-center gap-1 shrink-0">
                     <Lock className="w-3 h-3" />
                     Locked
@@ -2341,6 +2525,11 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
                 <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-700 flex items-center justify-between gap-2">
                   <span>No limit · all entries</span>
                   <span className="text-[11px] font-normal text-slate-500">Owner</span>
+                </div>
+              ) : selectedRole === 'driver' ? (
+                <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-700 flex items-center justify-between gap-2">
+                  <span>Today &amp; yesterday only · own rides</span>
+                  <span className="text-[11px] font-normal text-slate-500">Driver</span>
                 </div>
               ) : (
                 <div className="space-y-3 pt-1">
@@ -2414,6 +2603,11 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
                     <Lock className="w-3.5 h-3.5 text-amber-600" />
                     Owner always has full access
                   </span>
+                ) : selectedRole === 'driver' ? (
+                  <span className="text-xs font-medium text-slate-500 flex items-center gap-1.5">
+                    <Lock className="w-3.5 h-3.5 text-sky-600" />
+                    Driver access is locked to rides only
+                  </span>
                 ) : isDirty ? (
                   <span className="text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-full flex items-center gap-1.5">
                     <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
@@ -2428,7 +2622,7 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
                 )}
               </div>
 
-              {selectedRole !== 'admin' && (
+              {selectedRole !== 'admin' && selectedRole !== 'driver' && (
                 <div className="flex items-center gap-2">
                   <button
                     type="button"

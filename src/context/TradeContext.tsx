@@ -11,6 +11,7 @@ import {
   DocumentReference,
   DocumentSnapshot,
   Transaction,
+  writeBatch,
 } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import { useAuth } from './AuthContext';
@@ -37,7 +38,7 @@ import {
   StockMovement,
   TradeReturnLine,
 } from '../types/inventory';
-import { getCustomerKey } from '../components/trade/customerKhata';
+import { getCustomerKey, customerNameKey, customerPhoneKey, SavedCustomer } from '../components/trade/customerKhata';
 import {
   calcLine,
   docNumber,
@@ -79,6 +80,13 @@ export interface NewPurchaseInput {
   expectedDate?: string;
   notes?: string;
 }
+export interface EditPurchaseBillInput {
+  supplier: PartyInfo;
+  lines: PurchaseLineInput[];
+  billNumber?: string;
+  billDate?: string;
+  notes?: string;
+}
 export interface QtyLineInput {
   itemId: string;
   quantity: number;
@@ -88,6 +96,50 @@ export interface PaymentInput {
   date: string;
   mode: PaymentMode;
   note?: string;
+}
+
+export type ReceivePaymentMode = 'cash' | 'upi' | 'bank' | 'cheque';
+
+export interface BatchPaymentLineInput {
+  id: string;
+  mode: ReceivePaymentMode;
+  amount: number;
+  ref?: string;
+  note?: string;
+}
+
+export interface BatchCustomerPaymentInput {
+  partyKey: string;
+  partyName: string;
+  partyPhone?: string;
+  unpaidSaleIds: string[];
+  balanceDueBefore: number;
+  lines: BatchPaymentLineInput[];
+}
+
+export interface BatchCustomerPaymentSaved {
+  partyKey: string;
+  partyName: string;
+  partyPhone?: string;
+  totalPaid: number;
+  balanceDueBefore: number;
+  balanceDueAfter: number;
+  billsClearedCount: number;
+  advanceCreated: number;
+  lines: {
+    id: string;
+    mode: ReceivePaymentMode;
+    amount: number;
+    ref?: string;
+    note?: string;
+  }[];
+}
+
+export interface BatchPaymentResult {
+  date: string;
+  totalAmount: number;
+  totalPaymentsCount: number;
+  customers: BatchCustomerPaymentSaved[];
 }
 
 export interface PartySuggestion extends PartyInfo {
@@ -114,6 +166,8 @@ interface TradeContextType {
   salesReturns: SalesReturn[];
   batteryChecks: BatteryCheck[];
   customerAdvances: CustomerAdvance[];
+  savedCustomers: SavedCustomer[];
+  createCustomer: (details: PartyInfo, openingDue?: number) => Promise<SavedCustomer>;
   purchases: Purchase[];
   purchaseReturns: PurchaseReturn[];
   hasMoreSales: boolean;
@@ -143,9 +197,20 @@ interface TradeContextType {
     date: string;
     note?: string;
   }) => Promise<CustomerAdvance>;
+  recordBatchCustomerPayments: (input: {
+    date: string;
+    groups: BatchCustomerPaymentInput[];
+  }) => Promise<BatchPaymentResult>;
   editCustomerAdvance: (advanceId: string, p: PaymentInput) => Promise<void>;
   deleteCustomerAdvance: (advanceId: string) => Promise<void>;
   applyCustomerAdvanceToSale: (saleId: string, partyKey: string, date: string) => Promise<number>;
+  updateCustomerDetails: (
+    saleIds: string[],
+    advanceIds: string[],
+    details: PartyInfo,
+    customerDocId?: string,
+    openingDue?: number
+  ) => Promise<number>;
   createSalesReturn: (
     saleId: string,
     input: { lines: QtyLineInput[]; reason: string; condition: SalesReturnCondition; date: string; notes?: string }
@@ -160,6 +225,7 @@ interface TradeContextType {
 
   createPurchase: (input: NewPurchaseInput) => Promise<Purchase>;
   editPurchase: (purchaseId: string, input: NewPurchaseInput) => Promise<Purchase>;
+  editPurchaseBill: (purchaseId: string, input: EditPurchaseBillInput) => Promise<Purchase>;
   deletePurchase: (purchaseId: string, reason?: string) => Promise<void>;
   cancelPurchase: (purchaseId: string, reason: string) => Promise<void>;
   receivePurchase: (
@@ -283,6 +349,28 @@ function ensureUniqueLines(lines: { itemId: string }[]) {
   }
 }
 
+/**
+ * Item cost after a received purchase bill is edited: re-price the units from that bill
+ * that are still in stock, then add or remove the quantity difference at the new rate.
+ */
+function costAfterBillEdit(onHand: number, cost: number, oldQty: number, oldRate: number, newQty: number, newRate: number): number {
+  const q = Math.max(0, Number(onHand) || 0);
+  let c = Number(cost) || 0;
+  if (q > 0 && oldQty > 0 && Math.abs(newRate - oldRate) > 1e-9) {
+    const still = Math.min(oldQty, q);
+    c = (q * c + still * (newRate - oldRate)) / q;
+  }
+  const delta = newQty - oldQty;
+  if (delta > 1e-9) {
+    c = q > 0 ? (q * c + delta * newRate) / (q + delta) : newRate;
+  } else if (delta < -1e-9) {
+    const left = q + delta;
+    if (left > 1e-9) c = (q * c + delta * newRate) / left;
+  }
+  if (!Number.isFinite(c) || c < 0) c = newQty > 0 ? newRate : Number(cost) || 0;
+  return round2(c);
+}
+
 // ---------------------------------------------------------------------------
 // Provider
 // ---------------------------------------------------------------------------
@@ -294,6 +382,9 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [rawSalesReturns, setRawSalesReturns] = useState<SalesReturn[]>([]);
   const [rawBatteryChecks, setRawBatteryChecks] = useState<BatteryCheck[]>([]);
   const [rawCustomerAdvances, setRawCustomerAdvances] = useState<CustomerAdvance[]>([]);
+  const [savedCustomers, setSavedCustomers] = useState<SavedCustomer[]>([]);
+  const savedCustomersRef = useRef<SavedCustomer[]>([]);
+  savedCustomersRef.current = savedCustomers;
   const [rawPurchases, setRawPurchases] = useState<Purchase[]>([]);
   const [rawPurchaseReturns, setRawPurchaseReturns] = useState<PurchaseReturn[]>([]);
   const [optimisticTradeOps, setOptimisticTradeOps] = useState<InternalOptimisticTradeOp[]>([]);
@@ -305,7 +396,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const canSeeSales = permissions.canViewSalesOption;
   const canSeePurchases = permissions.canViewPurchaseOption || permissions.canReceivePurchase;
-  const active = Boolean(currentUser && profile && profile.status === 'active');
+  const active = Boolean(currentUser && profile && profile.status === 'active' && profile.role !== 'driver');
 
   const registerTradeOp = useCallback((op: OptimisticTradeOpInput) => {
     setOptimisticTradeOps((prev) => [...prev, { ...op, createdAtMs: Date.now() }]);
@@ -520,6 +611,26 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       },
       (e: any) => {
         console.warn('Customer advances listener error:', e?.message || e);
+      }
+    );
+    return () => unsub();
+  }, [active, canSeeSales, role]);
+
+  // Customers added from the Customers page
+  useEffect(() => {
+    if (!active || !canSeeSales) {
+      setSavedCustomers([]);
+      return;
+    }
+    const unsub = onSnapshot(
+      query(collection(db, 'customers'), orderBy('createdAt', 'desc'), limit(1000)),
+      (snap) => {
+        const list: SavedCustomer[] = [];
+        snap.forEach((d) => list.push({ ...(d.data() as SavedCustomer), id: d.id }));
+        setSavedCustomers(list);
+      },
+      (e: any) => {
+        console.warn('Customers listener error:', e?.message || e);
       }
     );
     return () => unsub();
@@ -889,7 +1000,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (onOptimistic) onOptimistic(draftSale);
 
     try {
-      const savedSale = await runTransaction(db, async (tx) => {
+      const runSaleTx = (stockInTx: boolean) => runTransaction(db, async (tx) => {
         // ---- reads
         const counter = await readCounter(tx, 'sales');
         const itemMap = await readItems(tx, input.lines.map((l) => l.itemId));
@@ -920,7 +1031,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
         // ---- writes
         writeCounter(tx, counter);
-        for (const line of lines) {
+        for (const line of stockInTx ? lines : []) {
           const entry = itemMap.get(line.itemId)!;
           const prev = getItemQuantity(entry.item!);
           const next = round2(prev - line.quantity);
@@ -976,6 +1087,35 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         tx.set(saleRef, sale);
         return sale;
       });
+      let savedSale: Sale;
+      try {
+        savedSale = await runSaleTx(true);
+      } catch (firstErr: any) {
+        // A big bill can go over Firestore's limit of 20 rule look-ups per save for non-owner roles.
+        // Then save in small steps: the bill first, then take stock out one item at a time.
+        if (firstErr?.code !== 'permission-denied' || input.lines.length < 2) throw firstErr;
+        const saved = await runSaleTx(false);
+        savedSale = saved;
+        for (const line of saved.lines) {
+          await runTransaction(db, async (tx) => {
+            const ref = doc(db, 'items', line.itemId);
+            const snap = await tx.get(ref);
+            if (!snap.exists()) return;
+            const item = { id: snap.id, ...snap.data() } as InventoryItem;
+            const prev = getItemQuantity(item);
+            const next = round2(prev - line.quantity);
+            const reason = `Sale ${saved.invoiceNumber} to ${customerName}`;
+            tx.update(ref, {
+              quantity: next,
+              updatedAt: now,
+              lastUpdatedBy: realUserName,
+              lastMovementType: 'out',
+              lastMovementReason: reason,
+            });
+            movement(tx, item, 'out', line.quantity, prev, next, reason, saleRef.id, now, movRefs.get(line.itemId));
+          });
+        }
+      }
       confirmTradeOp(opId, { addedSales: [savedSale] });
       confirmOptimisticOp(opId);
       return savedSale;
@@ -1950,6 +2090,226 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
+  const recordBatchCustomerPayments: TradeContextType['recordBatchCustomerPayments'] = async (input) => {
+    assertOnline();
+    if (!permissions.canRecordPayments) throw new Error('Your role is not allowed to record payments.');
+
+    const cleanDate = (input.date || todayISODate()).trim();
+    const cleanedGroups = input.groups
+      .map((g) => ({
+        ...g,
+        lines: g.lines
+          .map((l) => ({
+            ...l,
+            amount: round2(Number(l.amount) || 0),
+            ref: l.ref?.trim() || undefined,
+            note: l.note?.trim() || undefined,
+          }))
+          .filter((l) => l.amount > 0.009),
+      }))
+      .filter((g) => g.lines.length > 0);
+
+    if (cleanedGroups.length === 0) {
+      throw new Error('Enter at least one payment amount before saving.');
+    }
+
+    const now = new Date().toISOString();
+
+    const planAllocation = (sourceSales: Map<string, Sale>) => {
+      const workingSales = new Map<string, Sale>();
+      sourceSales.forEach((s, id) => {
+        workingSales.set(id, { ...s, payments: [...(s.payments || [])] });
+      });
+
+      const touchedSaleIds = new Set<string>();
+      const advancesToCreate: CustomerAdvance[] = [];
+      const savedCustomers: BatchCustomerPaymentSaved[] = [];
+      let grandTotal = 0;
+      let totalPaymentsCount = 0;
+
+      for (const group of cleanedGroups) {
+        let customerPaid = 0;
+        let customerAdvanceCreated = 0;
+        const clearedSaleIds = new Set<string>();
+
+        for (const line of group.lines) {
+          let remaining = line.amount;
+          const groupId = newId();
+          customerPaid = round2(customerPaid + line.amount);
+          grandTotal = round2(grandTotal + line.amount);
+          totalPaymentsCount += 1;
+
+          for (const saleId of group.unpaidSaleIds) {
+            if (remaining <= 0.009) break;
+            const ws = workingSales.get(saleId);
+            if (!ws || ws.status === 'cancelled') continue;
+            const pos = moneyPosition(ws);
+            if (pos.balance <= 0.009) continue;
+            const take = round2(Math.min(remaining, pos.balance));
+            if (take <= 0.009) continue;
+
+            const entry: PaymentEntry = removeUndefinedFields({
+              id: newId(),
+              amount: take,
+              date: cleanDate,
+              mode: line.mode,
+              note: line.note || undefined,
+              groupId,
+              recordedBy: realUserUid,
+              recordedByName: realUserName,
+              recordedAt: now,
+            });
+            ws.payments = [...(ws.payments || []), entry];
+            ws.amountPaid = round2((ws.amountPaid || 0) + take);
+            ws.paymentStatus = moneyPosition(ws).status;
+            ws.updatedAt = now;
+            touchedSaleIds.add(saleId);
+            if (ws.paymentStatus === 'paid') clearedSaleIds.add(saleId);
+            remaining = round2(remaining - take);
+          }
+
+          if (remaining > 0.009) {
+            const advRef = doc(collection(db, 'customer_advances'));
+            const adv: CustomerAdvance = removeUndefinedFields({
+              id: advRef.id,
+              partyKey: group.partyKey,
+              partyName: group.partyName.trim() || 'Customer',
+              partyPhone: group.partyPhone?.trim() || undefined,
+              amount: remaining,
+              remaining,
+              mode: line.mode,
+              date: cleanDate,
+              note: line.note || undefined,
+              uses: [],
+              createdAt: now,
+              createdBy: realUserUid,
+              createdByName: realUserName,
+            });
+            advancesToCreate.push(adv);
+            customerAdvanceCreated = round2(customerAdvanceCreated + remaining);
+          }
+        }
+
+        const rawAfter = round2(group.balanceDueBefore - customerPaid);
+        savedCustomers.push({
+          partyKey: group.partyKey,
+          partyName: group.partyName,
+          partyPhone: group.partyPhone,
+          totalPaid: customerPaid,
+          balanceDueBefore: round2(group.balanceDueBefore),
+          balanceDueAfter: Math.abs(rawAfter) <= 0.009 ? 0 : rawAfter,
+          billsClearedCount: clearedSaleIds.size,
+          advanceCreated: customerAdvanceCreated,
+          lines: group.lines.map((l) => ({
+            id: l.id,
+            mode: l.mode,
+            amount: l.amount,
+            ref: l.ref,
+            note: l.note,
+          })),
+        });
+      }
+
+      const salePatches: Record<string, Partial<Sale>> = {};
+      touchedSaleIds.forEach((id) => {
+        const ws = workingSales.get(id)!;
+        salePatches[id] = {
+          payments: ws.payments,
+          amountPaid: ws.amountPaid,
+          paymentStatus: ws.paymentStatus,
+          updatedAt: now,
+        };
+      });
+
+      return {
+        salePatches,
+        advancesToCreate,
+        result: {
+          date: cleanDate,
+          totalAmount: grandTotal,
+          totalPaymentsCount,
+          customers: savedCustomers,
+        } as BatchPaymentResult,
+      };
+    };
+
+    // Unique sale IDs across all customers in this save
+    const distinctSaleIds = Array.from(
+      new Set(cleanedGroups.flatMap((g) => g.unpaidSaleIds))
+    );
+
+    // Optimistic preview plan using current loaded sales
+    const localSalesMap = new Map<string, Sale>();
+    for (const id of distinctSaleIds) {
+      const found = salesRef.current.find((s) => s.id === id);
+      if (found) localSalesMap.set(id, found);
+    }
+    const optPlan = planAllocation(localSalesMap);
+    const estWrites = Object.keys(optPlan.salePatches).length + optPlan.advancesToCreate.length;
+    if (estWrites > 450) {
+      throw new Error('Too many bills in one save. Please split this into two smaller batches.');
+    }
+
+    const opId = `batchPay-${Date.now()}`;
+    registerTradeOp({
+      id: opId,
+      salePatches: optPlan.salePatches,
+      addedAdvances: optPlan.advancesToCreate,
+    });
+
+    try {
+      const committed = await runTransaction(db, async (tx) => {
+        // 1. Read every potentially touched sale fresh from Firestore
+        const freshSalesMap = new Map<string, Sale>();
+        if (distinctSaleIds.length > 0) {
+          const snaps = await Promise.all(
+            distinctSaleIds.map((id) => tx.get(doc(db, 'sales', id)))
+          );
+          snaps.forEach((snap, idx) => {
+            if (snap.exists()) {
+              freshSalesMap.set(distinctSaleIds[idx], {
+                ...(snap.data() as Sale),
+                id: snap.id,
+              });
+            }
+          });
+        }
+
+        // 2. Compute authoritative sequential allocation against fresh balances
+        const finalPlan = planAllocation(freshSalesMap);
+        const totalWrites =
+          Object.keys(finalPlan.salePatches).length + finalPlan.advancesToCreate.length;
+        if (totalWrites > 450) {
+          throw new Error('Too many bills in one save. Please split this into two smaller batches.');
+        }
+
+        // 3. Commit every sale update and every new advance in one atomic transaction
+        for (const [saleId, patch] of Object.entries(finalPlan.salePatches)) {
+          tx.update(doc(db, 'sales', saleId), {
+            payments: patch.payments,
+            amountPaid: patch.amountPaid,
+            paymentStatus: patch.paymentStatus,
+            updatedAt: patch.updatedAt,
+          });
+        }
+        for (const adv of finalPlan.advancesToCreate) {
+          tx.set(doc(db, 'customer_advances', adv.id), adv);
+        }
+
+        return finalPlan;
+      });
+
+      confirmTradeOp(opId, {
+        salePatches: committed.salePatches,
+        addedAdvances: committed.advancesToCreate,
+      });
+      return committed.result;
+    } catch (err) {
+      revertTradeOp(opId);
+      throw friendly(err, 'Could not save payments. Nothing was saved — please try again.');
+    }
+  };
+
   const editCustomerAdvance: TradeContextType['editCustomerAdvance'] = async (advanceId, p) => {
     assertOnline();
     if (!permissions.canEditPayments) throw new Error('Your role is not allowed to edit payments.');
@@ -2128,8 +2488,15 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!permissions.canRecordPayments && !permissions.canCreateSales && !permissions.canEditSales) {
       throw new Error('Your role is not allowed to apply customer advances.');
     }
+    // Also use advances saved under the customer's name before a phone number was added
+    const saleForKeys = salesRef.current.find((s) => s.id === saleId);
+    const saleNameKey = saleForKeys?.customer?.name ? getCustomerKey({ name: saleForKeys.customer.name }) : '';
     const candidateAdvances = customerAdvancesRef.current
-      .filter((a) => a.partyKey === partyKey && (a.remaining || 0) > 0.009)
+      .filter(
+        (a) =>
+          (a.partyKey === partyKey || (saleNameKey !== '' && a.partyKey === saleNameKey)) &&
+          (a.remaining || 0) > 0.009
+      )
       .sort((a, b) => new Date(a.date || a.createdAt).getTime() - new Date(b.date || b.createdAt).getTime());
 
     if (candidateAdvances.length === 0) return 0;
@@ -2269,6 +2636,99 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (opId) revertTradeOp(opId);
       throw friendly(err, 'Could not apply advance.');
     }
+  };
+
+  // Add a customer from the Customers page (no bill needed). Same name is not allowed.
+  const createCustomer: TradeContextType['createCustomer'] = async (details, openingDue) => {
+    assertOnline();
+    if (!permissions.canCreateSales) {
+      throw new Error('Your role is not allowed to add customers.');
+    }
+    const name = (details.name || '').trim().replace(/\s+/g, ' ');
+    if (!name) throw new Error('Customer name is required.');
+    const nk = customerNameKey(name);
+    const clash =
+      savedCustomersRef.current.find((c) => customerNameKey(c.name) === nk)?.name ||
+      salesRef.current.find((s) => customerNameKey(s.customer?.name) === nk)?.customer?.name ||
+      customerAdvancesRef.current.find((a) => customerNameKey(a.partyName) === nk)?.partyName;
+    if (clash) throw new Error(`A customer named "${clash}" already exists.`);
+    const pk = customerPhoneKey(details.phone);
+    if (pk) {
+      const phoneOwner =
+        savedCustomersRef.current.find((c) => customerPhoneKey(c.phone) === pk)?.name ||
+        salesRef.current.find((s) => customerPhoneKey(s.customer?.phone) === pk)?.customer?.name ||
+        customerAdvancesRef.current.find((a) => customerPhoneKey(a.partyPhone) === pk)?.partyName;
+      if (phoneOwner) throw new Error(`This phone number belongs to "${phoneOwner}".`);
+    }
+    const ref = doc(collection(db, 'customers'));
+    const customer: SavedCustomer = removeUndefinedFields({
+      id: ref.id,
+      name,
+      nameKey: nk,
+      phone: details.phone?.trim() || undefined,
+      address: details.address?.trim() || undefined,
+      gstin: details.gstin?.trim().toUpperCase() || undefined,
+      openingDue: openingDue && openingDue > 0 ? Math.round(openingDue * 100) / 100 : undefined,
+      createdAt: new Date().toISOString(),
+      createdBy: realUserUid || undefined,
+      createdByName: realUserName || undefined,
+    });
+    try {
+      const batch = writeBatch(db);
+      batch.set(ref, customer);
+      await batch.commit();
+    } catch (err) {
+      throw friendly(err, 'Could not add customer.');
+    }
+    return customer;
+  };
+
+  // Edit customer details once: updates the customer on every bill and advance of that customer
+  const updateCustomerDetails: TradeContextType['updateCustomerDetails'] = async (saleIds, advanceIds, details, customerDocId, openingDue) => {
+    assertOnline();
+    if (!permissions.canEditSales) {
+      throw new Error('Your role is not allowed to edit customer details.');
+    }
+    const name = (details.name || '').trim();
+    if (!name) throw new Error('Customer name is required.');
+    const customer: PartyInfo = removeUndefinedFields({
+      name,
+      phone: details.phone?.trim() || undefined,
+      gstin: details.gstin?.trim().toUpperCase() || undefined,
+      address: details.address?.trim() || undefined,
+    });
+    const newKey = getCustomerKey(customer);
+    const now = new Date().toISOString();
+    const editableSales = salesRef.current.filter((s) => saleIds.includes(s.id) && s.status !== 'cancelled');
+    try {
+      const batch = writeBatch(db);
+      editableSales.forEach((s) => {
+        batch.update(doc(db, 'sales', s.id), { customer, updatedAt: now });
+      });
+      if (customerDocId) {
+        batch.update(doc(db, 'customers', customerDocId), {
+          name,
+          nameKey: customerNameKey(name),
+          phone: customer.phone ? customer.phone : deleteField(),
+          address: customer.address ? customer.address : deleteField(),
+          gstin: customer.gstin ? customer.gstin : deleteField(),
+          ...(openingDue !== undefined
+            ? { openingDue: openingDue > 0 ? Math.round(openingDue * 100) / 100 : deleteField() }
+            : {}),
+        });
+      }
+      advanceIds.forEach((id) => {
+        batch.update(doc(db, 'customer_advances', id), {
+          partyName: name,
+          partyPhone: customer.phone ? customer.phone : deleteField(),
+          partyKey: newKey,
+        });
+      });
+      await batch.commit();
+    } catch (err) {
+      throw friendly(err, 'Could not update customer details.');
+    }
+    return editableSales.length;
   };
 
   const createSalesReturn: TradeContextType['createSalesReturn'] = async (saleId, input) => {
@@ -3165,73 +3625,336 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
-  const deletePurchase = async (purchaseId: string, reason?: string) => {
+  // Edit a purchase bill whose goods are already in stock. Stock moves by the difference.
+  const editPurchaseBill: TradeContextType['editPurchaseBill'] = async (purchaseId, input) => {
     assertOnline();
-    if (!permissions.canDeletePurchase) throw new Error('Your role is not allowed to delete purchase orders.');
-    const localPo = purchasesRef.current.find((p) => p.id === purchaseId);
+    if (!permissions.canEditPurchase) throw new Error('Your role is not allowed to edit purchases.');
+    const supplierName = input.supplier.name?.trim();
+    if (!supplierName) throw new Error('Supplier name is required.');
+    if (!input.lines.length) throw new Error('Add at least one item.');
+    ensureUniqueLines(input.lines);
+    for (const l of input.lines) {
+      if (!(Number(l.quantity) > 0)) throw new Error(`Quantity for ${itemName(l.itemId)} must be more than 0.`);
+      if (Number(l.rate) < 0) throw new Error(`Rate for ${itemName(l.itemId)} can't be negative.`);
+    }
+
+    const ref = doc(db, 'purchases', purchaseId);
     const now = new Date().toISOString();
+    const movRefs = new Map<string, DocumentReference>();
+
+    // Same checks and numbers on the screen copy and inside the transaction
+    const plan = (po: Purchase, getItem: (id: string) => InventoryItem | null | undefined) => {
+      if (po.status !== 'received') {
+        throw new Error(
+          po.status === 'cancelled' ? 'Cancelled purchases cannot be edited.' : 'Only purchases with all goods received can be edited here.'
+        );
+      }
+      const check = canChangeEntry(
+        { createdByUid: po.createdBy, createdByName: po.createdByName, createdAt: po.createdAt },
+        realUserUid,
+        permissions,
+        role
+      );
+      if (!check.allowed) throw new Error(check.reason || 'Locked: cannot edit this purchase.');
+
+      const oldQty = new Map<string, number>();
+      const oldRate = new Map<string, number>();
+      for (const l of po.lines) {
+        oldQty.set(l.itemId, Number((po.receivedQty || {})[l.itemId]) || 0);
+        oldRate.set(l.itemId, Number(l.rate) || 0);
+      }
+      const newQty = new Map<string, number>();
+      const newRate = new Map<string, number>();
+      for (const l of input.lines) {
+        newQty.set(l.itemId, Number(l.quantity));
+        newRate.set(l.itemId, round2(Number(l.rate) || 0));
+      }
+      for (const [id, r] of Object.entries(po.returnedQty || {})) {
+        const rq = Number(r) || 0;
+        if (rq > 0 && (newQty.get(id) || 0) < rq - 1e-9) {
+          throw new Error(`${itemName(id)}: ${rq} was returned to the supplier, so the quantity can't be less than ${rq}.`);
+        }
+      }
+
+      const lines: PurchaseLine[] = input.lines.map((l) => {
+        const it = getItem(l.itemId);
+        if (!it) throw new Error(`${itemName(l.itemId)} was not found in inventory.`);
+        const calc = calcLine({ quantity: Number(l.quantity), rate: Number(l.rate), discountPct: 0, gstPct: Number(l.gstPct) || 0 });
+        return removeUndefinedFields({
+          itemId: l.itemId,
+          itemName: it.name,
+          sku: it.sku || undefined,
+          unit: it.unit,
+          quantity: Number(l.quantity),
+          rate: round2(l.rate),
+          gstPct: Number(l.gstPct) || 0,
+          ...calc,
+        });
+      });
+
+      const stock: { id: string; item: InventoryItem; delta: number; prev: number; next: number; unitCost: number }[] = [];
+      for (const id of Array.from(new Set([...oldQty.keys(), ...newQty.keys()]))) {
+        const oq = oldQty.get(id) || 0;
+        const nq = newQty.get(id) || 0;
+        const or = oldRate.get(id) || 0;
+        const nr = newRate.has(id) ? (newRate.get(id) as number) : or;
+        const delta = round2(nq - oq);
+        const moved = Math.abs(delta) > 1e-9;
+        const repriced = nq > 0 && oq > 0 && Math.abs(nr - or) > 1e-9;
+        if (!moved && !repriced) continue;
+        const it = getItem(id);
+        if (!it) {
+          if (!moved) continue;
+          throw new Error(`${itemName(id)} was deleted from inventory, so its quantity can't be changed.`);
+        }
+        const prev = getItemQuantity(it);
+        if (delta < 0 && prev < -delta - 1e-9) {
+          throw new Error(
+            `Only ${prev} ${it.unit} of ${it.name} is in stock, so ${-delta} can't be taken out. Some may already be used or sold.`
+          );
+        }
+        stock.push({ id, item: { ...it, id }, delta, prev, next: round2(prev + delta), unitCost: costAfterBillEdit(prev, it.unitCost || 0, oq, or, nq, nr) });
+      }
+
+      const totals = sumLines(lines);
+      const receivedQty: Record<string, number> = {};
+      for (const l of lines) receivedQty[l.itemId] = l.quantity;
+      const first = (po.receipts || [])[0];
+      const receipt: PurchaseReceipt = removeUndefinedFields({
+        id: first?.id || newId(),
+        billNumber: input.billNumber?.trim() || undefined,
+        billDate: input.billDate || undefined,
+        lines: lines.map((l) => ({ itemId: l.itemId, itemName: l.itemName, quantity: l.quantity })),
+        receivedBy: first?.receivedBy || realUserUid,
+        receivedByName: first?.receivedByName || realUserName || undefined,
+        receivedAt: first?.receivedAt || now,
+      });
+      const hasReturns = Object.values(po.returnedQty || {}).some((q) => Number(q) > 0);
+      const updated: Purchase = removeUndefinedFields({
+        ...po,
+        supplier: removeUndefinedFields({
+          name: supplierName,
+          phone: input.supplier.phone?.trim() || undefined,
+          gstin: input.supplier.gstin?.trim().toUpperCase() || undefined,
+          address: input.supplier.address?.trim() || undefined,
+        }),
+        lines,
+        subtotal: totals.subtotal,
+        gstTotal: totals.gstTotal,
+        grandTotal: totals.grandTotal,
+        notes: input.notes?.trim() || undefined,
+        receivedQty,
+        receipts: [receipt],
+        returnStatus: hasReturns ? returnStatusFor(lines, po.returnedQty || {}) : po.returnStatus || 'none',
+        updatedAt: now,
+      });
+      updated.paymentStatus = moneyPosition(updated).status;
+      return { updated, stock };
+    };
+
+    const localPo = purchasesRef.current.find((p) => p.id === purchaseId);
     let opId: string | null = null;
     if (localPo) {
-      if ((localPo.receipts || []).length > 0 || Object.values(localPo.receivedQty || {}).some((q) => Number(q) > 0)) {
-        throw new Error('Goods were already received on this order, so it cannot be deleted. Use Purchase Return or Cancel instead.');
+      const { updated, stock } = plan(localPo, (id) => itemsRef.current.find((i) => i.id === id));
+      const itemPatches: Record<string, Partial<InventoryItem>> = {};
+      const movs: StockMovement[] = [];
+      for (const s of stock) {
+        itemPatches[s.id] = { quantity: s.next, unitCost: s.unitCost, updatedAt: now, lastUpdatedBy: realUserName };
+        if (Math.abs(s.delta) > 1e-9) {
+          const mRef = doc(collection(db, 'movements'));
+          movRefs.set(s.id, mRef);
+          movs.push({
+            id: mRef.id,
+            itemId: s.id,
+            itemName: s.item.name,
+            type: s.delta > 0 ? 'in' : 'out',
+            quantity: Math.abs(s.delta),
+            previousQuantity: s.prev,
+            newQuantity: s.next,
+            reason: `Edited purchase ${localPo.poNumber} from ${updated.supplier.name}`,
+            referenceId: purchaseId,
+            performedBy: realUserUid,
+            performedByName: realUserName,
+            timestamp: now,
+          });
+        }
       }
-      if ((localPo.amountPaid || 0) > 0) {
-        throw new Error('Payments are recorded on this order, so it cannot be deleted. Cancel it instead so the record stays.');
+      opId = `editBill-${purchaseId}-${Date.now()}`;
+      registerTradeOp({ id: opId, purchasePatches: { [purchaseId]: updated } });
+      registerOptimisticOp({ id: opId, itemPatches, movements: movs });
+    }
+
+    try {
+      const updated = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists()) throw new Error('Purchase not found.');
+        const po = { ...(snap.data() as Purchase), id: purchaseId };
+        const itemMap = await readItems(tx, [...po.lines.map((l) => l.itemId), ...input.lines.map((l) => l.itemId)]);
+        const { updated, stock } = plan(po, (id) => itemMap.get(id)?.item);
+        for (const s of stock) {
+          const entry = itemMap.get(s.id)!;
+          const moved = Math.abs(s.delta) > 1e-9;
+          tx.update(entry.ref, {
+            quantity: s.next,
+            unitCost: s.unitCost,
+            updatedAt: now,
+            lastUpdatedBy: realUserName,
+            ...(moved ? { lastMovementType: s.delta > 0 ? 'in' : 'out', lastMovementReason: `Edited purchase ${po.poNumber}` } : {}),
+          });
+          if (moved) {
+            movement(
+              tx,
+              s.item,
+              s.delta > 0 ? 'in' : 'out',
+              Math.abs(s.delta),
+              s.prev,
+              s.next,
+              `Edited purchase ${po.poNumber} from ${updated.supplier.name}`,
+              po.id,
+              now,
+              movRefs.get(s.id)
+            );
+          }
+        }
+        tx.update(ref, {
+          supplier: updated.supplier,
+          lines: updated.lines,
+          subtotal: updated.subtotal,
+          gstTotal: updated.gstTotal,
+          grandTotal: updated.grandTotal,
+          notes: updated.notes || null,
+          receivedQty: updated.receivedQty,
+          receipts: updated.receipts,
+          returnStatus: updated.returnStatus,
+          paymentStatus: updated.paymentStatus,
+          updatedAt: now,
+        });
+        return updated;
+      });
+      if (opId) {
+        confirmTradeOp(opId, { purchasePatches: { [purchaseId]: updated } });
+        confirmOptimisticOp(opId);
+      }
+      return updated;
+    } catch (err: any) {
+      if (opId) {
+        revertTradeOp(opId);
+        revertOptimisticOp(opId);
+      }
+      if (/permission|insufficient/i.test(err?.message || '')) {
+        throw new Error('Not allowed by the database rules. Deploy the latest firestore.rules from AI Studio, or ask the owner to check your role switches.');
+      }
+      throw friendly(err, 'The purchase could not be edited.');
+    }
+  };
+
+  // Delete a purchase. Goods it brought into stock are taken back out.
+  const deletePurchase = async (purchaseId: string, reason?: string) => {
+    assertOnline();
+    if (!permissions.canDeletePurchase) throw new Error('Your role is not allowed to delete purchases.');
+    const now = new Date().toISOString();
+    const movRefs = new Map<string, DocumentReference>();
+    const why = reason?.trim() ? ` (${reason.trim()})` : '';
+
+    const plan = (po: Purchase, getItem: (id: string) => InventoryItem | null | undefined) => {
+      const received = Object.entries(po.receivedQty || {})
+        .map(([id, q]) => [id, Number(q) || 0] as [string, number])
+        .filter(([, q]) => q > 0);
+      if (received.length > 0 || (po.receipts || []).length > 0) {
+        const check = canChangeEntry(
+          { createdByUid: po.createdBy, createdByName: po.createdByName, createdAt: po.createdAt },
+          realUserUid,
+          permissions,
+          role
+        );
+        if (!check.allowed) throw new Error(check.reason || 'Locked: cannot delete this purchase.');
+      }
+      if (
+        (po.returnsTotal || 0) > 0 ||
+        Object.values(po.returnedQty || {}).some((q) => Number(q) > 0) ||
+        purchaseReturnsRef.current.some((r) => r.purchaseId === po.id)
+      ) {
+        throw new Error('This purchase has a return. Delete the return first, then delete the purchase.');
+      }
+      if ((po.amountPaid || 0) > 0 || (po.refundedTotal || 0) > 0) {
+        throw new Error(`${formatINR(po.amountPaid || 0)} is paid on this purchase, so it can't be deleted. You can edit it instead.`);
+      }
+      const stock: { id: string; item: InventoryItem; qty: number; prev: number; next: number }[] = [];
+      if (po.status !== 'cancelled') {
+        for (const [id, qty] of received) {
+          const it = getItem(id);
+          if (!it) continue; // item no longer in inventory: nothing to take back
+          const prev = getItemQuantity(it);
+          if (prev < qty - 1e-9) {
+            throw new Error(
+              `Only ${prev} ${it.unit} of ${it.name} is in stock, but this purchase added ${qty}. Some is already used or sold, so it can't be deleted.`
+            );
+          }
+          stock.push({ id, item: { ...it, id }, qty, prev, next: round2(prev - qty) });
+        }
+      }
+      return stock;
+    };
+
+    const localPo = purchasesRef.current.find((p) => p.id === purchaseId);
+    let opId: string | null = null;
+    let stockOp = false;
+    if (localPo) {
+      const stock = plan(localPo, (id) => itemsRef.current.find((i) => i.id === id));
+      const itemPatches: Record<string, Partial<InventoryItem>> = {};
+      const movs: StockMovement[] = [];
+      for (const s of stock) {
+        const mRef = doc(collection(db, 'movements'));
+        movRefs.set(s.id, mRef);
+        itemPatches[s.id] = { quantity: s.next, updatedAt: now, lastUpdatedBy: realUserName };
+        movs.push({
+          id: mRef.id,
+          itemId: s.id,
+          itemName: s.item.name,
+          type: 'out',
+          quantity: s.qty,
+          previousQuantity: s.prev,
+          newQuantity: s.next,
+          reason: `Deleted purchase ${localPo.poNumber}${why}`,
+          referenceId: purchaseId,
+          performedBy: realUserUid,
+          performedByName: realUserName,
+          timestamp: now,
+        });
       }
       opId = `delPO-${purchaseId}-${Date.now()}`;
       registerTradeOp({ id: opId, deletedPurchaseIds: [purchaseId] });
+      if (stock.length) {
+        registerOptimisticOp({ id: opId, itemPatches, movements: movs });
+        stockOp = true;
+      }
     }
     const ref = doc(db, 'purchases', purchaseId);
     try {
       await runTransaction(db, async (tx) => {
         const snap = await tx.get(ref);
-        if (!snap.exists()) throw new Error('Purchase order not found.');
-        const po = snap.data() as Purchase;
-        if ((po.receipts || []).length > 0 || Object.values(po.receivedQty || {}).some((q) => Number(q) > 0)) {
-          throw new Error('Goods were already received on this order, so it cannot be deleted. Use Purchase Return or Cancel instead.');
+        if (!snap.exists()) throw new Error('Purchase not found.');
+        const po = { ...(snap.data() as Purchase), id: purchaseId };
+        const itemMap = await readItems(tx, Object.keys(po.receivedQty || {}));
+        const stock = plan(po, (id) => itemMap.get(id)?.item);
+        for (const s of stock) {
+          tx.update(itemMap.get(s.id)!.ref, {
+            quantity: s.next,
+            updatedAt: now,
+            lastUpdatedBy: realUserName,
+            lastMovementType: 'out',
+            lastMovementReason: `Deleted purchase ${po.poNumber}`,
+          });
+          movement(tx, s.item, 'out', s.qty, s.prev, s.next, `Deleted purchase ${po.poNumber}${why}`, po.id, now, movRefs.get(s.id));
         }
-        if ((po.amountPaid || 0) > 0) {
-          throw new Error('Payments are recorded on this order, so it cannot be deleted. Cancel it instead so the record stays.');
-        }
-
-        const totalReceived = Object.values(po.receivedQty || {}).reduce((a, b) => a + Number(b), 0);
-        if (totalReceived > 0) {
-          const itemMap = await readItems(tx, po.lines.map((l) => l.itemId));
-          for (const line of po.lines) {
-            const qtyRec = (po.receivedQty || {})[line.itemId] || 0;
-            if (qtyRec > 0) {
-              const entry = itemMap.get(line.itemId);
-              if (!entry || !entry.item) continue;
-              const prev = getItemQuantity(entry.item);
-              const next = round2(Math.max(0, prev - qtyRec));
-              tx.update(entry.ref, {
-                quantity: next,
-                updatedAt: now,
-                lastUpdatedBy: realUserName,
-                lastMovementType: 'out',
-                lastMovementReason: `Deleted purchase order ${po.poNumber} (${reason || 'Received stock reversed'})`,
-              });
-              movement(
-                tx,
-                entry.item,
-                'out',
-                qtyRec,
-                prev,
-                next,
-                `Deleted PO ${po.poNumber}: received stock reversed`,
-                po.id,
-                now
-              );
-            }
-          }
-        }
-
         tx.delete(ref);
       });
       if (opId) confirmTradeOp(opId);
+      if (opId && stockOp) confirmOptimisticOp(opId);
     } catch (err) {
       if (opId) revertTradeOp(opId);
-      throw friendly(err, 'The purchase order could not be deleted.');
+      if (opId && stockOp) revertOptimisticOp(opId);
+      throw friendly(err, 'The purchase could not be deleted.');
     }
   };
 
@@ -4378,6 +5101,8 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         salesReturns,
         batteryChecks,
         customerAdvances,
+        savedCustomers,
+        createCustomer,
         purchases,
         purchaseReturns,
         hasMoreSales: rawSales.length >= salesLimit,
@@ -4398,9 +5123,11 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         deleteSalePayment,
         recordSaleRefund: (id, p) => recordSaleMoney(id, p, 'refund'),
         createCustomerAdvance,
+        recordBatchCustomerPayments,
         editCustomerAdvance,
         deleteCustomerAdvance,
         applyCustomerAdvanceToSale,
+        updateCustomerDetails,
         createSalesReturn,
         editSalesReturn,
         deleteSalesReturn,
@@ -4408,6 +5135,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         resolveBatteryCheck,
         createPurchase,
         editPurchase,
+        editPurchaseBill,
         deletePurchase,
         cancelPurchase,
         receivePurchase,

@@ -1,6 +1,6 @@
 export type ItemType = 'raw_material' | 'semi_finished' | 'finished_good' | 'both' | 'non_stock';
 
-export type UserRole = 'admin' | 'manager' | 'staff' | 'viewer' | (string & {});
+export type UserRole = 'admin' | 'manager' | 'staff' | 'viewer' | 'driver' | (string & {});
 
 export interface UserProfile {
   uid: string;
@@ -222,6 +222,17 @@ export interface RolePermissions {
   canCreatePurchaseReturn: boolean; // Return goods to supplier (debit notes)
   canEditPurchaseReturn: boolean; // Edit purchase return details and quantities
   canDeletePurchaseReturn: boolean; // Delete purchase return (reverses stock deduction)
+  // Staff (attendance-free salary, advances & payments)
+  canViewStaffOption: boolean; // See Staff menu and staff names
+  canManageStaff: boolean; // Add / edit staff
+  canViewStaffSalary: boolean; // See salaries, statements & balances
+  canAddStaffSalary: boolean; // Add monthly salary (days + OT)
+  canGiveStaffAdvance: boolean; // Give advance (upad)
+  canPayStaffSalary: boolean; // Pay salary
+  canEditStaffEntries: boolean; // Edit staff salary/advance/payment entries
+  canDeleteStaffEntries: boolean; // Remove staff entries
+  // Rides (auto rickshaw drivers & monthly settlement)
+  canManageRides: boolean; // Approve/reject driver rides & record driver payments
   // Time limit for changes
   changeWindow: ChangeWindow;
   canChangeOthersEntries: boolean;
@@ -274,6 +285,18 @@ export const tradePermissions = (value: boolean): Pick<RolePermissions, TradePer
   canDeletePurchaseReturn: value,
 });
 
+/** All Staff switches set to one value (Owner gets all; other roles start with none). */
+export const staffPermissions = (value: boolean) => ({
+  canViewStaffOption: value,
+  canManageStaff: value,
+  canViewStaffSalary: value,
+  canAddStaffSalary: value,
+  canGiveStaffAdvance: value,
+  canPayStaffSalary: value,
+  canEditStaffEntries: value,
+  canDeleteStaffEntries: value,
+});
+
 export const ROLE_PERMISSIONS: Record<UserRole, RolePermissions> = {
   admin: {
     canEditItems: true,
@@ -296,6 +319,8 @@ export const ROLE_PERMISSIONS: Record<UserRole, RolePermissions> = {
     canAuditRequests: true,
     canManageUsers: true,
     ...tradePermissions(true),
+    ...staffPermissions(true),
+    canManageRides: true,
     changeWindow: 'none',
     canChangeOthersEntries: true,
   },
@@ -320,6 +345,8 @@ export const ROLE_PERMISSIONS: Record<UserRole, RolePermissions> = {
     canAuditRequests: true,
     canManageUsers: false,
     ...tradePermissions(true),
+    ...staffPermissions(false),
+    canManageRides: false,
     changeWindow: 'none',
     canChangeOthersEntries: true,
   },
@@ -344,6 +371,8 @@ export const ROLE_PERMISSIONS: Record<UserRole, RolePermissions> = {
     canAuditRequests: false,
     canManageUsers: false,
     ...tradePermissions(false),
+    ...staffPermissions(false),
+    canManageRides: false,
     canViewPurchaseOption: true,
     canReceivePurchase: true,
     changeWindow: '2h',
@@ -370,6 +399,34 @@ export const ROLE_PERMISSIONS: Record<UserRole, RolePermissions> = {
     canAuditRequests: false,
     canManageUsers: false,
     ...tradePermissions(false),
+    ...staffPermissions(false),
+    canManageRides: false,
+    changeWindow: '15m',
+    canChangeOthersEntries: false,
+  },
+  driver: {
+    canEditItems: false,
+    canDeleteItems: false,
+    canOpenProductDetail: false,
+    canEditRecipes: false,
+    canDeleteRecipes: false,
+    canProduceBatch: false,
+    canAdjustStock: false,
+    canViewCostPerUnit: false,
+    canViewTotalAssetValue: false,
+    canViewFinances: false,
+    canViewShelfOption: false,
+    canViewBatchProductionOption: false,
+    canViewAuditReports: false,
+    canViewStockMovementsOption: false,
+    canViewRolesAccessOption: false,
+    canExportExcel: false,
+    canSubmitAuditRequests: false,
+    canAuditRequests: false,
+    canManageUsers: false,
+    ...tradePermissions(false),
+    ...staffPermissions(false),
+    canManageRides: false,
     changeWindow: '15m',
     canChangeOthersEntries: false,
   },
@@ -392,6 +449,9 @@ export function resolveRolePermissions(
 ): RolePermissions {
   if (roleId === 'admin') {
     return { ...ROLE_PERMISSIONS.admin };
+  }
+  if (roleId === 'driver') {
+    return { ...ROLE_PERMISSIONS.driver };
   }
 
   const builtInDefaults = ROLE_PERMISSIONS[roleId as keyof typeof ROLE_PERMISSIONS];
@@ -475,6 +535,15 @@ export const DEFAULT_ROLE_DEFINITIONS: RoleDefinition[] = [
     isSystem: true,
     permissions: ROLE_PERMISSIONS.viewer,
   },
+  {
+    id: 'driver',
+    title: 'Driver',
+    desc: 'Auto rickshaw driver: sees only My rides and Add ride.',
+    badge: 'bg-sky-100 text-sky-800 border-sky-200',
+    color: 'sky',
+    isSystem: true,
+    permissions: ROLE_PERMISSIONS.driver,
+  },
 ];
 
 
@@ -493,6 +562,7 @@ export interface PaymentEntry {
   mode: PaymentMode;
   note?: string;
   advanceId?: string;
+  groupId?: string;
   recordedBy: string;
   recordedByName?: string;
   recordedAt: string;
@@ -707,3 +777,62 @@ export interface PurchaseReturn {
   createdByName?: string;
   createdAt: string;
 }
+
+// =========================================================================
+// RIDES (Auto rickshaw drivers, transport stops & month-end payments)
+// =========================================================================
+
+export interface RideStop {
+  transportId: string;
+  transportName: string;
+  parcels: number; // whole number >= 1
+}
+
+export type RideStatus = 'pending' | 'approved' | 'rejected';
+
+export interface Ride {
+  id: string;
+  driverUid: string;
+  driverName: string;
+  rideDate: string; // YYYY-MM-DD (Asia/Kolkata)
+  rideDateTs: any; // Firestore Timestamp of 00:00 IST on rideDate
+  month: string; // YYYY-MM
+  stops: RideStop[];
+  totalParcels: number;
+  charge: number; // whole rupees > 0
+  status: RideStatus;
+  addedByUid: string;
+  addedByName: string;
+  addedAt: any; // Firestore serverTimestamp
+  decidedByUid?: string;
+  decidedByName?: string;
+  decidedAt?: any; // Firestore serverTimestamp
+}
+
+export interface RideTransport {
+  id: string;
+  name: string;
+  nameLower: string;
+  createdByUid: string;
+  createdByName: string;
+  createdAt: any; // Firestore serverTimestamp
+}
+
+export type DriverPaymentType = 'payment' | 'advance';
+export type DriverPaymentMode = 'cash' | 'upi' | 'bank';
+
+export interface DriverPayment {
+  id: string;
+  driverUid: string;
+  driverName: string;
+  type: DriverPaymentType;
+  amount: number;
+  mode: DriverPaymentMode;
+  date: string; // YYYY-MM-DD (Asia/Kolkata)
+  month: string; // YYYY-MM (the month this payment is for)
+  note?: string;
+  createdByUid: string;
+  createdByName: string;
+  createdAt: any; // Firestore serverTimestamp
+}
+

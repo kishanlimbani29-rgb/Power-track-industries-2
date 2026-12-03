@@ -16,6 +16,7 @@ import {
   ChevronRight,
   BatteryCharging,
   Receipt,
+  UserPlus,
   X,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
@@ -36,9 +37,9 @@ import { downloadExcelFile } from '../../utils/fileDownload';
 import { formatShortDate, formatTime12h } from '../../utils/numberFormat';
 import { canChangeEntry, formatLockReason } from '../../utils/changeWindow';
 import { NewSalePage } from './NewSalePage';
-import { buildCustomerAccounts, CustomerAccount } from './customerKhata';
+import { buildCustomerAccounts, CustomerAccount, customerNameKey, customerPhoneKey, getCustomerKey } from './customerKhata';
 import { CustomerAccountPage, getInitials } from './CustomerAccountPage';
-import { ReceivePaymentSheet } from './ReceivePaymentSheet';
+import { ReceivePaymentsPage } from './ReceivePaymentsPage';
 import { BatteryCheckView } from './BatteryCheckView';
 import {
   Chip,
@@ -129,7 +130,7 @@ const fmtMoney = (n: number): string => {
   return formatINR(v, v % 1 !== 0);
 };
 
-export const SalesView: React.FC = () => {
+export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) => {
   const { permissions, role, realUserUid } = useAuth();
   const { showActionToast } = useInventory();
   const trade = useTrade();
@@ -138,7 +139,8 @@ export const SalesView: React.FC = () => {
 
   // Top-level state
   const [search, setSearch] = useState('');
-  const [activeTab, setActiveTab] = useState<SalesTab>('invoices');
+  // Sales page shows invoices; the Customers page (side menu) shows the customer khata list
+  const activeTab: SalesTab = mode;
   const [menuOpen, setMenuOpen] = useState(false);
 
   // Invoices tab filters & pagination (50 at a time)
@@ -163,6 +165,7 @@ export const SalesView: React.FC = () => {
   const [receivePayOpen, setReceivePayOpen] = useState<{ customerKey?: string | null } | null>(null);
   const [batteryCheckOpen, setBatteryCheckOpen] = useState(false);
   const [fabMenuOpen, setFabMenuOpen] = useState(false);
+  const [addCustomerOpen, setAddCustomerOpen] = useState(false);
   const [returnFor, setReturnFor] = useState<Sale | null>(null);
   const [cancelFor, setCancelFor] = useState<Sale | null>(null);
   const [deleteFor, setDeleteFor] = useState<Sale | null>(null);
@@ -235,6 +238,23 @@ export const SalesView: React.FC = () => {
     }
   }, []);
 
+  const handleOpenReceivePayments = useCallback(
+    (opts?: { customerKey?: string | null }) => {
+      if (!permissions.canRecordPayments) return;
+      setReceivePayOpen({ customerKey: opts?.customerKey ?? null });
+      window.history.pushState({ view: 'receive_payments' }, '');
+    },
+    [permissions.canRecordPayments]
+  );
+
+  const handleCloseReceivePayments = useCallback(() => {
+    setReceivePayOpen(null);
+    if (window.history.state?.view === 'receive_payments') {
+      ignoreNextPopRef.current = true;
+      window.history.back();
+    }
+  }, []);
+
   useEffect(() => {
     const handlePopState = () => {
       if (ignoreNextPopRef.current) {
@@ -259,13 +279,17 @@ export const SalesView: React.FC = () => {
         }
         return;
       }
+      if (receivePayOpen && window.history.state?.view !== 'receive_payments') {
+        setReceivePayOpen(null);
+        return;
+      }
       if (selectedCustomerKey && window.history.state?.view !== 'customer_account') {
         setSelectedCustomerKey(null);
       }
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, [newSalePage, batteryCheckOpen, selectedCustomerKey]);
+  }, [newSalePage, batteryCheckOpen, receivePayOpen, selectedCustomerKey]);
 
   // Reset pagination slice when filter/period/search changes
   useEffect(() => {
@@ -305,11 +329,12 @@ export const SalesView: React.FC = () => {
   // Period-filtered & search-filtered sales and returns (used for tab badge, list, and dark summary bar)
   const matchingSales = useMemo(() => {
     return sales.filter((s) => {
-      const dayKey = toLocalDayKey(s.createdAt);
+      const dayKey = saleDayKey(s);
       if (!inPeriod(dayKey)) return false;
       if (q) {
         const hit =
           s.invoiceNumber.toLowerCase().includes(q) ||
+          saleBillNo(s).toLowerCase().includes(q) ||
           s.customer.name.toLowerCase().includes(q) ||
           (s.customer.phone || '').toLowerCase().includes(q) ||
           s.lines.some((l) => l.itemName.toLowerCase().includes(q));
@@ -344,7 +369,7 @@ export const SalesView: React.FC = () => {
       type: 'sale',
       data: s,
       timestamp: s.createdAt,
-      dayKey: toLocalDayKey(s.createdAt),
+      dayKey: saleDayKey(s),
     }));
     const retEntries: SaleFeedEntry[] = matchingReturns.map((r) => ({
       type: 'return',
@@ -353,6 +378,8 @@ export const SalesView: React.FC = () => {
       dayKey: toLocalDayKey(r.date || r.createdAt),
     }));
     return [...saleEntries, ...retEntries].sort((a, b) => {
+      // Newest bill date first; same day → newest entry first.
+      if (a.dayKey !== b.dayKey) return a.dayKey < b.dayKey ? 1 : -1;
       const ta = new Date(a.timestamp).getTime() || 0;
       const tb = new Date(b.timestamp).getTime() || 0;
       return tb - ta;
@@ -442,8 +469,8 @@ export const SalesView: React.FC = () => {
 
   // Customer Accounts (Khata) derived from all sales, payments, refunds, returns & advances
   const allCustomers = useMemo(
-    () => buildCustomerAccounts(sales, salesReturns, customerAdvances),
-    [sales, salesReturns, customerAdvances]
+    () => buildCustomerAccounts(sales, salesReturns, customerAdvances, trade.savedCustomers),
+    [sales, salesReturns, customerAdvances, trade.savedCustomers]
   );
 
   const filteredSortedCustomers = useMemo(() => {
@@ -471,6 +498,11 @@ export const SalesView: React.FC = () => {
 
   const totalToCollect = useMemo(
     () => round2(allCustomers.reduce((acc, c) => acc + Math.max(0, c.balanceDue), 0)),
+    [allCustomers]
+  );
+
+  const totalAdvanceHeld = useMemo(
+    () => round2(allCustomers.reduce((acc, c) => acc + Math.max(0, -c.balanceDue), 0)),
     [allCustomers]
   );
 
@@ -510,7 +542,7 @@ export const SalesView: React.FC = () => {
             return {
               'Document Type': 'Sale Invoice',
               'Doc No.': s.invoiceNumber,
-              Date: fmtDate(s.createdAt),
+              Date: fmtDate(saleBillDay(s) || s.createdAt),
               Customer: s.customer.name,
               Phone: s.customer.phone || '',
               Items: s.lines.map((l) => `${l.itemName} x ${l.quantity}`).join(', '),
@@ -551,7 +583,7 @@ export const SalesView: React.FC = () => {
         const pos = moneyPosition(s);
         return {
           'Invoice No.': s.invoiceNumber,
-          Date: fmtDate(s.createdAt),
+          Date: fmtDate(saleBillDay(s) || s.createdAt),
           Customer: s.customer.name,
           Phone: s.customer.phone || '',
           Items: s.lines.map((l) => `${l.itemName} x ${l.quantity}`).join(', '),
@@ -652,6 +684,39 @@ export const SalesView: React.FC = () => {
     );
   };
 
+  // Menu items for the full-page bill (same permission rules as the old buttons)
+  const billMenu = (s: Sale): { items: SaleMenuItem[]; note: string } => {
+    const canEditThis = permissions.canEditSales && s.status !== 'cancelled';
+    const canCancelThis =
+      permissions.canCreateSales && s.status !== 'cancelled' && !(s.amountPaid > 0) && !(s.returnsTotal > 0);
+    const canDeleteThis = permissions.canDeleteSales;
+    const hasBillChangePerm = canEditThis || canCancelThis || canDeleteThis;
+    const changeCheck = hasBillChangePerm
+      ? canChangeEntry(
+          { createdByUid: s.createdBy, createdByName: s.createdByName, createdAt: s.createdAt },
+          realUserUid,
+          permissions,
+          role
+        )
+      : null;
+    const billAllowed = changeCheck ? changeCheck.allowed : true;
+    const items: SaleMenuItem[] = [];
+    if (canEditThis && billAllowed)
+      items.push({ label: '✎ Edit bill', tone: 'indigo', onClick: () => { setDetailId(null); handleOpenNewSale({ editingSale: s }); } });
+    if (permissions.canCreateSalesReturn && s.status !== 'cancelled' && s.returnStatus !== 'fully_returned')
+      items.push({ label: '↺ Return items', tone: 'amber', onClick: () => { setDetailId(null); setReturnFor(s); } });
+    if (canCancelThis && billAllowed)
+      items.push({ label: '⊗ Cancel bill', tone: 'rose', onClick: () => { setDetailId(null); setCancelFor(s); } });
+    if (canDeleteThis && billAllowed)
+      items.push({ label: '🗑 Delete bill', tone: 'rose', onClick: () => { setDetailId(null); setDeleteFor(s); } });
+    let note = '';
+    if (changeCheck && !changeCheck.allowed) note = formatLockReason(changeCheck.reason);
+    else if (changeCheck && changeCheck.allowed && role !== 'admin' && changeCheck.timeLeftLabel)
+      note = `Can change for ${changeCheck.timeLeftLabel} more`;
+    return { items, note };
+  };
+
+
   const hasMoreToShow =
     visibleCount < feedEntries.length || (statusFilter !== 'returns' && trade.hasMoreSales);
 
@@ -669,16 +734,39 @@ export const SalesView: React.FC = () => {
   const sharedModals = (
     <>
 
-      {detail && (
-        <SaleDetailSheet
-          sale={detail}
-          onClose={() => setDetailId(null)}
-          returns={salesReturns.filter((r) => r.saleId === detail.id)}
-          actions={actions(detail, true)}
-          showProfit={permissions.canViewFinances}
-          onError={(m) => toast.show('PDF failed', m, true)}
-        />
-      )}
+      {detail && (() => {
+        const acct = allCustomers.find((c) => c.sales.some((x) => x.id === detail.id)) || null;
+        const menu = billMenu(detail);
+        const canReceive =
+          permissions.canRecordPayments && detail.status !== 'cancelled' && moneyPosition(detail).balance > 0;
+        return (
+          <SaleDetailPage
+            sale={detail}
+            returns={salesReturns.filter((r) => r.saleId === detail.id)}
+            billNo={saleBillNo(detail)}
+            billDay={saleBillDay(detail)}
+            showProfit={permissions.canViewFinances}
+            customerDue={acct ? acct.balanceDue : null}
+            onOpenKhata={acct ? () => { setDetailId(null); handleOpenCustomer(acct.key); } : undefined}
+            onReceive={
+              canReceive
+                ? () => { setDetailId(null); handleOpenReceivePayments({ customerKey: acct ? acct.key : null }); }
+                : undefined
+            }
+            pdf={
+              <PdfButtons
+                build={() => saleInvoicePdf(detail)}
+                fileName={`${detail.invoiceNumber}.pdf`}
+                title={`Invoice ${detail.invoiceNumber}`}
+                onError={(m) => toast.show('PDF failed', m, true)}
+              />
+            }
+            menuItems={menu.items}
+            menuNote={menu.note}
+            onClose={() => setDetailId(null)}
+          />
+        );
+      })()}
 
       {returnDetail && (
         <ReturnDetailSheet
@@ -705,13 +793,6 @@ export const SalesView: React.FC = () => {
           onError={(m) => toast.show('PDF failed', m, true)}
         />
       )}
-
-      <ReceivePaymentSheet
-        open={Boolean(receivePayOpen)}
-        initialCustomerKey={receivePayOpen?.customerKey || null}
-        customerAccounts={allCustomers}
-        onClose={() => setReceivePayOpen(null)}
-      />
 
       {returnFor && (
         <SalesReturnSheet
@@ -861,6 +942,22 @@ export const SalesView: React.FC = () => {
   }
 
   // ============================================================================
+  // FULL-PAGE RECEIVE PAYMENTS (Many parties, one save)
+  // ============================================================================
+  if (receivePayOpen && permissions.canRecordPayments) {
+    return (
+      <>
+        <ReceivePaymentsPage
+          initialCustomerKey={receivePayOpen.customerKey || null}
+          customerAccounts={allCustomers}
+          onBack={handleCloseReceivePayments}
+        />
+        {sharedModals}
+      </>
+    );
+  }
+
+  // ============================================================================
   // CUSTOMER ACCOUNT PAGE
   // ============================================================================
   if (selectedCustomerAccount) {
@@ -872,9 +969,15 @@ export const SalesView: React.FC = () => {
           canCreateSales={permissions.canCreateSales}
           canEditPayments={permissions.canEditPayments}
           canDeletePayments={permissions.canDeletePayments}
+          canEditCustomer={permissions.canEditSales}
+          otherCustomerNames={allCustomers.filter((c) => c.key !== selectedCustomerAccount.key).map((c) => c.name)}
+          otherCustomerPhones={allCustomers
+            .filter((c) => c.key !== selectedCustomerAccount.key && c.phone)
+            .map((c) => ({ name: c.name, phone: c.phone }))}
+          onCustomerKeyChange={(k) => setSelectedCustomerKey(k)}
           onBack={handleCloseCustomer}
           onOpenInvoice={(saleId) => setDetailId(saleId)}
-          onReceivePayment={() => setReceivePayOpen({ customerKey: selectedCustomerAccount.key })}
+          onReceivePayment={() => handleOpenReceivePayments({ customerKey: selectedCustomerAccount.key })}
           onNewSaleForCustomer={(party) => handleOpenNewSale({ initialCustomer: party })}
           onError={(m) => toast.show('Statement PDF failed', m, true)}
         />
@@ -898,7 +1001,7 @@ export const SalesView: React.FC = () => {
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Invoice, customer, phone…"
+            placeholder={activeTab === 'customers' ? 'Customer name or phone…' : 'Invoice, customer, phone…'}
             className="w-full pl-9 pr-8 py-2.5 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900 placeholder:text-slate-400"
           />
           {search && (
@@ -913,7 +1016,7 @@ export const SalesView: React.FC = () => {
           )}
         </div>
 
-        {showMenuButton && (
+        {showMenuButton && activeTab === 'invoices' && (
           <div className="relative shrink-0" ref={menuRef}>
             <button
               type="button"
@@ -943,32 +1046,6 @@ export const SalesView: React.FC = () => {
             )}
           </div>
         )}
-      </div>
-
-      {/* Two Tabs: Invoices (n) | Customers (n) */}
-      <div className="grid grid-cols-2 gap-1 p-1 bg-slate-200/70 rounded-xl">
-        <button
-          type="button"
-          onClick={() => setActiveTab('invoices')}
-          className={`py-2 px-3 rounded-lg text-xs sm:text-sm font-bold transition cursor-pointer ${
-            activeTab === 'invoices'
-              ? 'bg-white text-slate-900 shadow-2xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          Invoices ({feedEntries.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('customers')}
-          className={`py-2 px-3 rounded-lg text-xs sm:text-sm font-bold transition cursor-pointer ${
-            activeTab === 'customers'
-              ? 'bg-white text-slate-900 shadow-2xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          Customers ({filteredSortedCustomers.length})
-        </button>
       </div>
 
       {/* ====================================================================
@@ -1135,8 +1212,15 @@ export const SalesView: React.FC = () => {
                             className="w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
                           >
                             <div className="min-w-0 flex-1">
-                              <div className="text-sm font-bold text-slate-900 truncate">
-                                {s.customer.name}
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                {saleBillNo(s) && (
+                                  <span className="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200 text-[11px] font-bold font-mono tabular-nums">
+                                    #{saleBillNo(s)}
+                                  </span>
+                                )}
+                                <div className="text-sm font-bold text-slate-900 truncate">
+                                  {s.customer.name}
+                                </div>
                               </div>
                               <div className="text-[11px] text-slate-500 truncate mt-0.5">
                                 {[s.invoiceNumber, timeStr, itemPreview].filter(Boolean).join(' · ')}
@@ -1219,7 +1303,23 @@ export const SalesView: React.FC = () => {
       ==================================================================== */}
       {activeTab === 'customers' && (
         <div className="space-y-3">
-          {/* Sort + To collect red chip */}
+          {/* Summary: Customers · To collect · Advance held */}
+          <div className="grid grid-cols-3 gap-2">
+            <div className="bg-white rounded-xl border border-slate-200 px-3 py-2 shadow-2xs">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Customers</div>
+              <div className="text-base font-bold font-mono tabular-nums text-slate-900 mt-0.5">{allCustomers.length}</div>
+            </div>
+            <div className="bg-white rounded-xl border border-slate-200 px-3 py-2 shadow-2xs">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">To collect</div>
+              <div className="text-base font-bold font-mono tabular-nums text-rose-600 mt-0.5 truncate">{fmtMoney(totalToCollect)}</div>
+            </div>
+            <div className="bg-white rounded-xl border border-slate-200 px-3 py-2 shadow-2xs">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Advance held</div>
+              <div className="text-base font-bold font-mono tabular-nums text-emerald-700 mt-0.5 truncate">{fmtMoney(totalAdvanceHeld)}</div>
+            </div>
+          </div>
+
+          {/* Sort */}
           <div className="flex items-center justify-between gap-2">
             <select
               value={customerSort}
@@ -1232,10 +1332,6 @@ export const SalesView: React.FC = () => {
               <option value="total_bought">Sort: Total bought</option>
               <option value="last_sale">Sort: Last sale</option>
             </select>
-
-            <span className="inline-flex items-center px-3 py-1.5 rounded-full bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold font-mono tabular-nums shrink-0">
-              To collect {fmtMoney(totalToCollect)}
-            </span>
           </div>
 
           {filteredSortedCustomers.length === 0 ? (
@@ -1278,7 +1374,8 @@ export const SalesView: React.FC = () => {
                     <div className="min-w-0 flex-1">
                       <div className="text-sm font-bold text-slate-900 truncate">{c.name}</div>
                       <div className="text-xs text-slate-500 truncate mt-0.5">
-                        {c.city ? `${c.city} · ` : ''}bought {fmtMoney(c.totalBought)}
+                        {c.city ? `${c.city} · ` : ''}
+                        {c.billsCount === 0 && c.advances.length === 0 ? 'No bills yet' : `bought ${fmtMoney(c.totalBought)}`}
                       </div>
                     </div>
 
@@ -1297,6 +1394,10 @@ export const SalesView: React.FC = () => {
                             Advance {fmtMoney(-c.balanceDue)}
                           </div>
                         </div>
+                      ) : c.billsCount === 0 && c.advances.length === 0 ? (
+                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700 text-[11px] font-bold">
+                          New
+                        </span>
                       ) : (
                         <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-bold">
                           Settled
@@ -1312,8 +1413,91 @@ export const SalesView: React.FC = () => {
         </div>
       )}
 
-      {/* Floating "+" Action Button & Menu Bottom-Right on Both Tabs */}
-      {(permissions.canCreateSales || permissions.canRecordPayments || permissions.canCreateSalesReturn) && (
+      {/* Customers page: ＋ button → Add customer / Receive payment */}
+      {activeTab === 'customers' && (permissions.canCreateSales || permissions.canRecordPayments) && (
+        <>
+          {fabMenuOpen && (
+            <div
+              onClick={() => setFabMenuOpen(false)}
+              className="fixed inset-0 z-40 bg-slate-950/35 backdrop-blur-[1px]"
+            />
+          )}
+          <div
+            style={{ bottom: 'calc(1.25rem + env(safe-area-inset-bottom))' }}
+            className="fixed right-4 z-50 flex flex-col items-end gap-2.5"
+          >
+            {fabMenuOpen && (
+              <div className="w-56 bg-white rounded-2xl shadow-2xl border border-slate-200 p-1.5 space-y-1">
+                {permissions.canCreateSales && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFabMenuOpen(false);
+                      setAddCustomerOpen(true);
+                    }}
+                    className="w-full px-3 py-2.5 rounded-xl text-left text-xs font-bold text-slate-800 hover:bg-indigo-50 active:bg-indigo-100 flex items-center gap-2.5 transition cursor-pointer"
+                  >
+                    <span className="w-7 h-7 rounded-lg bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
+                      <UserPlus className="w-4 h-4" />
+                    </span>
+                    <span>Add customer</span>
+                  </button>
+                )}
+                {permissions.canRecordPayments && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFabMenuOpen(false);
+                      handleOpenReceivePayments();
+                    }}
+                    className="w-full px-3 py-2.5 rounded-xl text-left text-xs font-bold text-slate-800 hover:bg-emerald-50 active:bg-emerald-100 flex items-center gap-2.5 transition cursor-pointer"
+                  >
+                    <span className="w-7 h-7 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                      <Wallet className="w-4 h-4" />
+                    </span>
+                    <span>₹ Receive payment</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setFabMenuOpen(false)}
+                  className="w-full px-3 py-2 rounded-xl text-center text-xs font-bold text-slate-500 hover:bg-slate-100 flex items-center justify-center gap-1.5 border-t border-slate-100 mt-1 pt-2 transition cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>Close</span>
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => setFabMenuOpen((prev) => !prev)}
+              aria-label={fabMenuOpen ? 'Close menu' : 'Customer actions'}
+              className={`w-14 h-14 rounded-full text-white shadow-xl flex items-center justify-center cursor-pointer active:scale-95 transition ${
+                fabMenuOpen ? 'bg-slate-800 hover:bg-slate-900' : 'bg-emerald-600 hover:bg-emerald-700'
+              }`}
+            >
+              {fabMenuOpen ? <X className="w-6 h-6" /> : <Plus className="w-7 h-7" />}
+            </button>
+          </div>
+        </>
+      )}
+
+      {addCustomerOpen && (
+        <AddCustomerSheet
+          existingNames={allCustomers.map((c) => c.name)}
+          existingPhones={allCustomers.filter((c) => c.phone).map((c) => ({ name: c.name, phone: c.phone }))}
+          onClose={() => setAddCustomerOpen(false)}
+          onSave={async (details, openingDue) => {
+            const created = await trade.createCustomer(details, openingDue);
+            showActionToast('Customer added', created.name, 'success');
+            setSearch('');
+            setSelectedCustomerKey(getCustomerKey({ name: created.name, phone: created.phone }));
+          }}
+        />
+      )}
+
+      {/* Sales page: floating "+" Action Button & Menu */}
+      {activeTab === 'invoices' && (permissions.canCreateSales || permissions.canRecordPayments || permissions.canCreateSalesReturn) && (
         <>
           {fabMenuOpen && (
             <div
@@ -1362,7 +1546,7 @@ export const SalesView: React.FC = () => {
                     type="button"
                     onClick={() => {
                       setFabMenuOpen(false);
-                      setReceivePayOpen({});
+                      handleOpenReceivePayments();
                     }}
                     className="w-full px-3 py-2.5 rounded-xl text-left text-xs font-bold text-slate-800 hover:bg-emerald-50 active:bg-emerald-100 flex items-center gap-2.5 transition cursor-pointer"
                   >
@@ -1414,6 +1598,116 @@ export const SalesView: React.FC = () => {
 
       {sharedModals}
     </div>
+  );
+};
+
+// Add customer sheet (Customers page). Same name is not allowed.
+const AddCustomerSheet: React.FC<{
+  existingNames: string[];
+  existingPhones: { name: string; phone: string }[];
+  onClose: () => void;
+  onSave: (details: PartyInfo, openingDue: number) => Promise<void>;
+}> = ({ existingNames, existingPhones, onClose, onSave }) => {
+  const [name, setName] = useState('');
+  const [oldDue, setOldDue] = useState('');
+  const [phone, setPhone] = useState('');
+  const [address, setAddress] = useState('');
+  const [gstin, setGstin] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const clash = useMemo(() => {
+    const nk = customerNameKey(name);
+    if (!nk) return '';
+    return existingNames.find((n) => customerNameKey(n) === nk) || '';
+  }, [name, existingNames]);
+
+  const phoneOwner = useMemo(() => {
+    const pk = customerPhoneKey(phone);
+    if (!pk) return '';
+    return existingPhones.find((p) => customerPhoneKey(p.phone) === pk)?.name || '';
+  }, [phone, existingPhones]);
+
+  const submit = async () => {
+    if (!name.trim()) {
+      setError('Customer name is required.');
+      return;
+    }
+    if (clash) {
+      setError(`A customer named "${clash}" already exists.`);
+      return;
+    }
+    if (phoneOwner) {
+      setError(`This phone number belongs to "${phoneOwner}".`);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const due = Number(oldDue) || 0;
+      if (due < 0) {
+        setError('Old due cannot be negative.');
+        setBusy(false);
+        return;
+      }
+      await onSave({ name: name.trim(), phone: phone.trim(), address: address.trim(), gstin: gstin.trim() }, due);
+      onClose();
+    } catch (e: any) {
+      setError(e?.message || 'Could not add customer.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Sheet
+      open
+      onClose={onClose}
+      tone="indigo"
+      icon={UserPlus}
+      title="Add customer"
+      footer={
+        <PrimaryButton tone="indigo" busy={busy} disabled={Boolean(clash || phoneOwner)} onClick={submit}>
+          Add customer
+        </PrimaryButton>
+      }
+    >
+      <Field label="Name *">
+        <input
+          className={inputCls}
+          value={name}
+          onChange={(e) => {
+            setName(e.target.value);
+            setError(null);
+          }}
+          placeholder="Customer name"
+          autoFocus
+        />
+      </Field>
+      {clash && (
+        <div className="text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
+          "{clash}" already exists. Use a different name.
+        </div>
+      )}
+      <Field label="Phone">
+        <input className={inputCls} inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="Optional" />
+      </Field>
+      {phoneOwner && (
+        <div className="text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
+          This phone number belongs to "{phoneOwner}".
+        </div>
+      )}
+      <Field label="Address">
+        <input className={inputCls} value={address} onChange={(e) => setAddress(e.target.value)} placeholder="Address, city" />
+      </Field>
+      <Field label="GSTIN">
+        <input className={inputCls} value={gstin} onChange={(e) => setGstin(e.target.value.toUpperCase())} placeholder="Optional" />
+      </Field>
+      <Field label="Old due (opening balance)" hint="Money this customer already owes you from before. Optional.">
+        <input className={inputCls} type="number" inputMode="decimal" min="0" step="any" value={oldDue} onChange={(e) => setOldDue(e.target.value)} placeholder="₹ 0" />
+      </Field>
+      <ErrorBox message={error} />
+    </Sheet>
   );
 };
 
@@ -1503,6 +1797,295 @@ const ReturnDetailSheet: React.FC<{
 // ---------------------------------------------------------------------------
 // Sale details
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Sale bill — full page (design C)
+// ---------------------------------------------------------------------------
+type SaleMenuItem = { label: string; tone: 'indigo' | 'amber' | 'rose'; onClick: () => void };
+
+const fmtBillDay = (day: string): string => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day || '');
+  return m ? `${m[3]}-${m[2]}-${m[1].slice(2)}` : '';
+};
+
+const SaleDetailPage: React.FC<{
+  sale: Sale;
+  returns: SalesReturn[];
+  billNo: string;
+  billDay: string;
+  showProfit: boolean;
+  customerDue: number | null;
+  onOpenKhata?: () => void;
+  onReceive?: () => void;
+  pdf: React.ReactNode;
+  menuItems: SaleMenuItem[];
+  menuNote: string;
+  onClose: () => void;
+}> = ({ sale, returns, billNo, billDay, showProfit, customerDue, onOpenKhata, onReceive, pdf, menuItems, menuNote, onClose }) => {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const pos = moneyPosition(sale);
+  const cancelled = sale.status === 'cancelled';
+  const cost = sale.lines.reduce((a, l) => a + (l.costPrice || 0) * l.quantity, 0);
+  const costMissing = sale.lines.some((l) => l.rate !== 0 && !(l.costPrice > 0));
+  const profit = round2(sale.subtotal - cost);
+  const dateLabel = fmtBillDay(billDay || toLocalDayKey(sale.createdAt));
+  const payments = [
+    ...(sale.payments || []).map((p) => ({ ...p, refund: false })),
+    ...(sale.refunds || []).map((p) => ({ ...p, refund: true })),
+  ];
+  const toneCls: Record<SaleMenuItem['tone'], string> = {
+    indigo: 'text-indigo-700',
+    amber: 'text-amber-700',
+    rose: 'text-rose-600',
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-100 flex flex-col">
+      {/* Top bar */}
+      <div className="bg-white border-b border-slate-200 px-3 py-2.5 flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={onClose}
+          className="w-9 h-9 rounded-full hover:bg-slate-100 flex items-center justify-center text-lg text-slate-700"
+          aria-label="Back"
+        >
+          ←
+        </button>
+        <div className="flex-1 min-w-0">
+          <div className="text-[15px] font-extrabold text-slate-900 truncate">
+            {billNo ? `Bill #${billNo}` : sale.invoiceNumber}
+          </div>
+          <div className="text-[11px] text-slate-500 truncate">{sale.customer.name}</div>
+        </div>
+        {(menuItems.length > 0 || menuNote) && (
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setMenuOpen((v) => !v)}
+              className="w-9 h-9 rounded-full bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-700"
+              aria-label="More actions"
+            >
+              <MoreVertical className="w-4 h-4" />
+            </button>
+            {menuOpen && (
+              <>
+                <div className="fixed inset-0 z-10" onClick={() => setMenuOpen(false)} />
+                <div className="absolute right-0 top-11 z-20 w-52 bg-white rounded-xl shadow-xl border border-slate-200 overflow-hidden">
+                  {menuItems.map((it) => (
+                    <button
+                      key={it.label}
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        it.onClick();
+                      }}
+                      className={`w-full text-left px-3.5 py-2.5 text-sm font-semibold border-b border-slate-100 hover:bg-slate-50 ${toneCls[it.tone]}`}
+                    >
+                      {it.label}
+                    </button>
+                  ))}
+                  {menuNote && <div className="px-3.5 py-2 text-[11px] text-slate-400">{menuNote}</div>}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Body */}
+      <div className="flex-1 overflow-y-auto">
+        <div className="max-w-xl mx-auto p-3 space-y-3 pb-6">
+          {/* Bill card */}
+          <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+            <div className="px-4 py-3 border-b-2 border-dashed border-slate-200">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[13px] font-extrabold tracking-wide text-slate-900">POWER TRACK INDUSTRIES</div>
+                <div className="flex gap-1.5 flex-wrap justify-end">
+                  {cancelled ? (
+                    <Chip tone="slate">Cancelled</Chip>
+                  ) : (
+                    <Chip tone={PAY[pos.status].tone}>{PAY[pos.status].label}</Chip>
+                  )}
+                  {sale.returnStatus && sale.returnStatus !== 'none' && (
+                    <Chip tone="amber">{sale.returnStatus === 'fully_returned' ? 'Returned' : 'Partly returned'}</Chip>
+                  )}
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-x-3 gap-y-2.5 mt-3 text-[11px]">
+                <div className="min-w-0">
+                  <div className="text-slate-400">Bill to</div>
+                  {onOpenKhata ? (
+                    <button
+                      type="button"
+                      onClick={onOpenKhata}
+                      className="font-bold text-indigo-700 text-[13px] text-left truncate max-w-full"
+                    >
+                      {sale.customer.name} ›
+                    </button>
+                  ) : (
+                    <div className="font-bold text-slate-900 text-[13px] truncate">{sale.customer.name}</div>
+                  )}
+                  {sale.customer.phone && <div className="text-slate-500">{sale.customer.phone}</div>}
+                  {customerDue !== null && customerDue > 0 && (
+                    <div className="text-rose-600 font-semibold">Total due {formatINR(customerDue)}</div>
+                  )}
+                </div>
+                <div className="text-right">
+                  <div className="text-slate-400">Bill no. / date</div>
+                  <div className="font-bold font-mono text-slate-900 text-[13px]">
+                    {billNo ? `#${billNo}` : '—'} · {dateLabel}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-400">App no.</div>
+                  <div className="font-mono text-slate-700">{sale.invoiceNumber}</div>
+                </div>
+                <div className="text-right">
+                  <div className="text-slate-400">Vehicle / LR</div>
+                  <div className="text-slate-700">
+                    {[sale.vehicleNumber, sale.trackingNumber].filter(Boolean).join(' · ') || '—'}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Items */}
+            <div className="px-4 pt-2 pb-1">
+              <div className="flex justify-between text-[10.5px] font-bold uppercase tracking-wider text-slate-400 pb-1.5">
+                <span>Item</span>
+                <span>Amount</span>
+              </div>
+              {sale.lines.map((l) => (
+                <div key={l.itemId} className="flex justify-between gap-2 py-2 border-t border-slate-100 text-xs">
+                  <div className="min-w-0">
+                    <div className="font-bold text-slate-800 flex items-center gap-1.5 min-w-0">
+                      <span className="truncate">{l.itemName}</span>
+                      {l.rate === 0 && (
+                        <span className="shrink-0 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9px] font-bold">
+                          FREE
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-slate-500 font-mono">
+                      {l.quantity} {l.unit} × {l.rate === 0 ? 'FREE' : formatINR(l.rate)}
+                      {l.discountPct ? ` − ${l.discountPct}%` : ''}
+                      {(sale.returnedQty || {})[l.itemId] ? (
+                        <span className="text-amber-600"> · returned {(sale.returnedQty || {})[l.itemId]}</span>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="font-bold font-mono text-slate-900 shrink-0">
+                    {l.rate === 0 ? 'FREE' : formatINR(l.amount)}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Totals */}
+            <div className="px-4 py-3 bg-slate-50 border-t border-slate-200 text-xs space-y-1.5">
+              <div className="flex justify-between">
+                <span className="text-slate-500">Total</span>
+                <span className="font-mono">{formatINR(sale.grandTotal)}</span>
+              </div>
+              {sale.returnsTotal ? (
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Returns</span>
+                  <span className="font-mono text-amber-700">− {formatINR(sale.returnsTotal)}</span>
+                </div>
+              ) : null}
+              <div className="flex justify-between">
+                <span className="text-slate-500">Received</span>
+                <span className="font-mono">{formatINR(pos.netPaid)}</span>
+              </div>
+              <div className="flex justify-between items-baseline pt-1.5 border-t border-slate-200">
+                <b className="text-slate-900">{pos.balance < 0 ? 'Refund due' : 'Due'}</b>
+                <b className={`font-mono text-base ${pos.balance > 0 ? 'text-rose-600' : 'text-emerald-700'}`}>
+                  {formatINR(Math.abs(pos.balance))}
+                </b>
+              </div>
+              {showProfit && (
+                <div className="flex justify-between pt-1">
+                  <span className="text-slate-500">Profit (before returns)</span>
+                  {costMissing ? (
+                    <span className="text-amber-700 font-semibold">Cost price not set</span>
+                  ) : (
+                    <span className="font-mono">
+                      {formatINR(profit)} ({sale.subtotal ? round2((profit / sale.subtotal) * 100) : 0}%)
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* History */}
+          <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3 text-xs">
+            <div className="font-bold text-slate-900 mb-2">History</div>
+            <div className="space-y-2">
+              <div className="flex gap-2">
+                <span className="text-indigo-600">●</span>
+                <span className="text-slate-700">
+                  Created by {sale.createdByName || '—'} · {fmtDateTime(sale.createdAt)}
+                </span>
+              </div>
+              {payments.map((p) => (
+                <div key={p.id} className="flex gap-2">
+                  <span className={p.refund ? 'text-amber-500' : 'text-emerald-600'}>●</span>
+                  <span className="text-slate-700 flex-1">
+                    {p.refund ? 'Refund' : 'Received'} · {fmtDate(p.date)} · {p.mode.toUpperCase()}
+                    {p.note ? ` · ${p.note}` : ''}
+                  </span>
+                  <b className={`font-mono ${p.refund ? 'text-amber-600' : 'text-emerald-700'}`}>
+                    {p.refund ? '−' : '+'}
+                    {formatINR(p.amount)}
+                  </b>
+                </div>
+              ))}
+              {returns.map((r) => (
+                <div key={r.id} className="flex gap-2">
+                  <span className="text-amber-500">●</span>
+                  <span className="text-slate-700 flex-1 min-w-0 truncate">
+                    Return {r.returnNumber} · {r.lines.map((l) => `${l.itemName} × ${l.quantity}`).join(', ')}
+                  </span>
+                  <b className="font-mono text-amber-700">{formatINR(r.total)}</b>
+                </div>
+              ))}
+              {cancelled && (
+                <div className="flex gap-2">
+                  <span className="text-slate-400">●</span>
+                  <span className="text-slate-600">Cancelled{sale.cancelReason ? `: ${sale.cancelReason}` : ''}</span>
+                </div>
+              )}
+              {payments.length === 0 && !cancelled && (
+                <div className="flex gap-2 text-slate-400">
+                  <span>○</span>
+                  <span>No payments yet</span>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Bottom action bar */}
+      <div className="bg-white border-t border-slate-200 px-3 pt-2.5 pb-3 shrink-0">
+        <div className="max-w-xl mx-auto flex items-center gap-2">
+          <div className="flex-1 flex flex-wrap gap-2 items-center">{pdf}</div>
+          {onReceive && (
+            <button
+              type="button"
+              onClick={onReceive}
+              className="h-11 px-5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold shrink-0"
+            >
+              ₹ Receive
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
 const SaleDetailSheet: React.FC<{
   sale: Sale;
   returns: SalesReturn[];
@@ -2041,3 +2624,31 @@ const EditSalesReturnSheet: React.FC<{
   );
 };
 
+
+// Customer's own bill number, typed in the "Memo / Bill No" box on a sale (stored in notes).
+function saleBillNo(s: { notes?: string | null }): string {
+  const parts = String(s.notes || '').split(' • ');
+  for (const p of parts) {
+    const x = p.trim();
+    if (x.startsWith('Memo / Bill No:')) return x.slice('Memo / Bill No:'.length).trim();
+  }
+  return '';
+}
+
+// Bill date typed on the sale ("Bill Date: YYYY-MM-DD" in notes), or '' if none.
+function saleBillDay(s: { notes?: string | null }): string {
+  for (const p of String(s.notes || '').split(' • ')) {
+    const x = p.trim();
+    if (x.startsWith('Bill Date:')) {
+      const d = x.slice('Bill Date:'.length).trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(d)) return d;
+    }
+  }
+  return '';
+}
+
+// Day a sale belongs to in the list: its bill date, else the day it was entered.
+function saleDayKey(s: { notes?: string | null; createdAt: string }): string {
+  const bd = saleBillDay(s);
+  return bd ? toLocalDayKey(`${bd}T12:00:00`) : toLocalDayKey(s.createdAt);
+}

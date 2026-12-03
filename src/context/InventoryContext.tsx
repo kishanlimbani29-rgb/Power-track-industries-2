@@ -513,7 +513,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, []);
 
   const isProfileActiveUser = Boolean(
-    currentUser && profile && profile.status === 'active'
+    currentUser && profile && profile.status === 'active' && profile.role !== 'driver'
   );
 
   const handleListenerError = useCallback((error: any, collectionName: string) => {
@@ -532,7 +532,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   // 1. Items listener
   useEffect(() => {
     if (!isProfileActiveUser) {
-      if (profile && profile.status !== 'active') {
+      if (profile && (profile.status !== 'active' || profile.role === 'driver')) {
         setIsLoading(false);
       }
       return;

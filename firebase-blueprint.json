@@ -8,7 +8,7 @@
         "uid": { "type": "string", "description": "Unique user ID" },
         "email": { "type": "string", "description": "User email address" },
         "displayName": { "type": "string", "description": "User display name" },
-        "role": { "type": "string", "enum": ["admin", "manager", "staff", "viewer"], "description": "User role permissions" },
+        "role": { "type": "string", "enum": ["admin", "manager", "staff", "viewer", "driver"], "description": "User role permissions" },
         "status": { "type": "string", "enum": ["active", "suspended", "pending"], "description": "Account status" },
         "photoURL": { "type": "string", "description": "Profile photo URL" },
         "createdAt": { "type": "string", "description": "ISO timestamp of account creation" },
@@ -200,6 +200,61 @@
         "createdByName": { "type": "string", "description": "Display name of creator" }
       },
       "required": ["id", "partyKey", "partyName", "amount", "remaining", "mode", "date", "uses", "createdAt", "createdBy"]
+    },
+    "Ride": {
+      "title": "Ride",
+      "description": "Auto rickshaw parcel trip entered by a driver and approved or rejected by the owner",
+      "type": "object",
+      "properties": {
+        "driverUid": { "type": "string", "description": "Firebase Auth UID of the driver" },
+        "driverName": { "type": "string", "maxLength": 120, "description": "Display name of the driver" },
+        "rideDate": { "type": "string", "description": "Ride date in YYYY-MM-DD (India time)" },
+        "rideDateTs": { "type": "string", "format": "date-time", "description": "Timestamp of 00:00 IST on rideDate" },
+        "month": { "type": "string", "description": "Month key YYYY-MM derived from rideDate" },
+        "stops": { "type": "array", "description": "List of { transportId, transportName, parcels } stops" },
+        "totalParcels": { "type": "integer", "description": "Total parcels across all stops" },
+        "charge": { "type": "number", "description": "Ride charge in whole rupees (> 0)" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"], "description": "Owner approval status" },
+        "addedByUid": { "type": "string", "description": "UID of user who added the ride" },
+        "addedByName": { "type": "string", "maxLength": 120, "description": "Name of user who added the ride" },
+        "addedAt": { "type": "string", "format": "date-time", "description": "Server timestamp when ride was added" },
+        "decidedByUid": { "type": "string", "description": "UID of owner/manager who approved or rejected" },
+        "decidedByName": { "type": "string", "maxLength": 120, "description": "Name of approver/rejecter" },
+        "decidedAt": { "type": "string", "format": "date-time", "description": "Server timestamp when approved or rejected" }
+      },
+      "required": ["driverUid", "driverName", "rideDate", "rideDateTs", "month", "stops", "totalParcels", "charge", "status", "addedByUid", "addedByName", "addedAt"]
+    },
+    "RideTransport": {
+      "title": "RideTransport",
+      "description": "Shared directory of transport company names used for auto rides (unique case-insensitively)",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 100, "description": "Transport company name" },
+        "nameLower": { "type": "string", "maxLength": 100, "description": "Lowercase transport name for case-insensitive uniqueness" },
+        "createdByUid": { "type": "string", "description": "UID of creator" },
+        "createdByName": { "type": "string", "maxLength": 120, "description": "Name of creator" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp of creation" }
+      },
+      "required": ["name", "nameLower", "createdByUid", "createdByName", "createdAt"]
+    },
+    "DriverPayment": {
+      "title": "DriverPayment",
+      "description": "Month-end payment or advance recorded by the owner for an auto rickshaw driver",
+      "type": "object",
+      "properties": {
+        "driverUid": { "type": "string", "description": "Firebase Auth UID of the driver" },
+        "driverName": { "type": "string", "maxLength": 120, "description": "Display name of the driver" },
+        "type": { "type": "string", "enum": ["payment", "advance"], "description": "Payment or advance" },
+        "amount": { "type": "number", "description": "Amount paid in rupees (> 0)" },
+        "mode": { "type": "string", "enum": ["cash", "upi", "bank"], "description": "Payment mode" },
+        "date": { "type": "string", "description": "Actual date paid (YYYY-MM-DD)" },
+        "month": { "type": "string", "description": "Statement month the payment is for (YYYY-MM)" },
+        "note": { "type": "string", "maxLength": 300, "description": "Optional payment note" },
+        "createdByUid": { "type": "string", "description": "UID of owner/manager who recorded payment" },
+        "createdByName": { "type": "string", "maxLength": 120, "description": "Name of recorder" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp of creation" }
+      },
+      "required": ["driverUid", "driverName", "type", "amount", "mode", "date", "month", "note", "createdByUid", "createdByName", "createdAt"]
     }
   },
   "firestore": {
@@ -246,6 +301,18 @@
     "/customer_advances/{advanceId}": {
       "schema": { "$ref": "#/entities/CustomerAdvance" },
       "description": "Customer advance payments and invoice usage records"
+    },
+    "/rides/{rideId}": {
+      "schema": { "$ref": "#/entities/Ride" },
+      "description": "Auto rickshaw parcel rides submitted by drivers and approved by owner"
+    },
+    "/ride_transports/{transportId}": {
+      "schema": { "$ref": "#/entities/RideTransport" },
+      "description": "Shared directory of transport company names for auto rides"
+    },
+    "/driver_payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/DriverPayment" },
+      "description": "Month-end payments and advances given to auto rickshaw drivers"
     }
   }
 }

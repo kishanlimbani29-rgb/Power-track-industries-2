@@ -25,6 +25,7 @@ import { calcLine, formatINR, formatINRShort, GST_RATES, moneyPosition, round2, 
 import { purchaseOrderPdf, purchaseReturnPdf } from '../../utils/tradeDocuments';
 import { downloadExcelFile } from '../../utils/fileDownload';
 import { formatShortDate } from '../../utils/numberFormat';
+import { canChangeEntry, formatLockReason } from '../../utils/changeWindow';
 import {
   Chip,
   ConfirmDialog,
@@ -68,6 +69,7 @@ type PurchaseFeedEntry =
 
 interface SupplierSummary {
   key: string;
+  purchaseIds: string[];
   name: string;
   phone: string;
   poCount: number;
@@ -110,15 +112,18 @@ const normPhoneDigits = (phone?: string): string => {
   return digits.length > 10 ? digits.slice(-10) : digits;
 };
 
-export const PurchaseView: React.FC = () => {
-  const { permissions } = useAuth();
+export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode = 'bills' }) => {
+  const { permissions, realUserUid, role } = useAuth();
   const { showActionToast } = useInventory();
   const trade = useTrade();
   const { purchases, purchaseReturns } = trade;
   const toast = useToast();
   const showPrices = permissions.canViewCostPerUnit;
 
-  const [activeTab, setActiveTab] = useState<PurchaseTab>('orders');
+  // Purchase page shows bills; the Suppliers page (side menu) shows suppliers
+  const activeTab: PurchaseTab = mode === 'suppliers' ? 'suppliers' : 'orders';
+  const [supplierKey, setSupplierKey] = useState<string | null>(null);
+  const [paySupplierOpen, setPaySupplierOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
   const [newOpen, setNewOpen] = useState<null | 'blank' | 'lowstock'>(null);
@@ -310,6 +315,7 @@ export const PurchaseView: React.FC = () => {
           key,
           name: p.supplier.name.trim() || 'Supplier',
           phone: p.supplier.phone?.trim() || '',
+          purchaseIds: [],
           poCount: 0,
           totalBought: 0,
           balanceToPay: 0,
@@ -321,6 +327,7 @@ export const PurchaseView: React.FC = () => {
         }
       }
       entry.poCount += 1;
+      entry.purchaseIds.push(p.id);
       entry.totalBought = round2(entry.totalBought + (p.grandTotal || 0));
       entry.balanceToPay = round2(entry.balanceToPay + Math.max(0, pos.balance));
     }
@@ -359,6 +366,49 @@ export const PurchaseView: React.FC = () => {
     );
   };
 
+  // Edit / delete a saved purchase: say why up front instead of failing after the tap
+  const hasReceived = (p: Purchase) => Object.values(p.receivedQty || {}).some((x) => Number(x) > 0);
+  const lockReason = (p: Purchase): string | null => {
+    if (!(p.receipts || []).length && !hasReceived(p)) return null;
+    const c = canChangeEntry(
+      { createdByUid: p.createdBy, createdByName: p.createdByName, createdAt: p.createdAt },
+      realUserUid,
+      permissions,
+      role
+    );
+    return c.allowed ? null : formatLockReason(c.reason);
+  };
+  const openEdit = (p: Purchase) => {
+    const locked = lockReason(p);
+    if (locked) return toast.show('Cannot edit', locked, true);
+    setEditFor(p);
+  };
+  const openDelete = (p: Purchase) => {
+    const locked = lockReason(p);
+    if (locked) return toast.show('Cannot delete', locked, true);
+    if (
+      (p.returnsTotal || 0) > 0 ||
+      Object.values(p.returnedQty || {}).some((x) => Number(x) > 0) ||
+      purchaseReturns.some((r) => r.purchaseId === p.id)
+    ) {
+      return toast.show('Delete the return first', `${p.poNumber} has a purchase return. Delete the return, then delete the purchase.`, true);
+    }
+    if ((p.amountPaid || 0) > 0) {
+      return toast.show('Cannot delete', `${formatINR(p.amountPaid)} is paid on ${p.poNumber}, so it can't be deleted. You can edit it instead.`, true);
+    }
+    setDeleteFor(p);
+  };
+  const deleteMessage = (p: Purchase | null): string => {
+    if (!p) return '';
+    const back = p.lines
+      .map((l) => ({ l, q: Number((p.receivedQty || {})[l.itemId]) || 0 }))
+      .filter((x) => x.q > 0)
+      .map((x) => `${x.l.itemName} −${x.q} ${x.l.unit}`);
+    return back.length
+      ? `This removes the purchase and takes its goods back out of stock: ${back.join(', ')}. This can't be undone.`
+      : "This removes the order. Nothing was received, so stock doesn't change. This can't be undone.";
+  };
+
   const actions = (p: Purchase, inDetail = false) => {
     const pos = moneyPosition(p);
     const open = p.status === 'ordered' || p.status === 'partly_received';
@@ -385,8 +435,8 @@ export const PurchaseView: React.FC = () => {
             Refund Received
           </SmallButton>
         )}
-        {permissions.canEditPurchase && p.status === 'ordered' && (p.receipts || []).length === 0 && (
-          <SmallButton tone="indigo" icon={Pencil} onClick={() => setEditFor(p)}>
+        {permissions.canEditPurchase && ((p.status === 'ordered' && (p.receipts || []).length === 0) || p.status === 'received') && (
+          <SmallButton tone="indigo" icon={Pencil} onClick={() => openEdit(p)}>
             Edit
           </SmallButton>
         )}
@@ -401,7 +451,7 @@ export const PurchaseView: React.FC = () => {
           </SmallButton>
         )}
         {permissions.canDeletePurchase && (
-          <SmallButton tone="rose" icon={Trash2} onClick={() => setDeleteFor(p)}>
+          <SmallButton tone="rose" icon={Trash2} onClick={() => openDelete(p)}>
             Delete
           </SmallButton>
         )}
@@ -409,8 +459,38 @@ export const PurchaseView: React.FC = () => {
     );
   };
 
+  const selectedSupplier = activeTab === 'suppliers' && supplierKey ? supplierList.find((s) => s.key === supplierKey) || null : null;
+
+  if (newOpen) {
+    return (
+      <NewPurchasePage
+        lowStock={newOpen === 'lowstock'}
+        initialSupplier={selectedSupplier ? { name: selectedSupplier.name, phone: selectedSupplier.phone, gstin: '', address: '' } : undefined}
+        supplierList={supplierList}
+        purchases={purchases}
+        showPrices={showPrices}
+        onClose={() => setNewOpen(null)}
+      />
+    );
+  }
+
   return (
     <div className="space-y-3.5 max-w-[900px] mx-auto pb-36 overflow-x-clip">
+      {selectedSupplier ? (
+        <SupplierAccountPage
+          supplier={selectedSupplier}
+          purchases={purchases.filter((p) => selectedSupplier.purchaseIds.includes(p.id))}
+          returns={purchaseReturns.filter((r) => selectedSupplier.purchaseIds.includes(r.purchaseId))}
+          showPrices={showPrices}
+          canPay={permissions.canRecordPurchasePayments}
+          canCreate={permissions.canCreatePurchase}
+          onBack={() => setSupplierKey(null)}
+          onOpenBill={(id) => setDetailId(id)}
+          onPay={() => setPaySupplierOpen(true)}
+          onNewPurchase={() => setNewOpen('blank')}
+        />
+      ) : (
+      <>
       {/* 1. HEADER: One compact row */}
       <div className="flex items-center justify-end sm:justify-between gap-2">
         <div className="hidden sm:flex items-center gap-2.5 min-w-0">
@@ -452,32 +532,6 @@ export const PurchaseView: React.FC = () => {
       </div>
 
       {trade.tradeError && <ErrorBox message={trade.tradeError} />}
-
-      {/* 2. TABS under header: Orders (N) | Suppliers (N) */}
-      <div className="grid grid-cols-2 gap-1 p-1 bg-slate-200/70 rounded-xl">
-        <button
-          type="button"
-          onClick={() => setActiveTab('orders')}
-          className={`py-2 px-3 rounded-lg text-xs sm:text-sm font-bold transition cursor-pointer ${
-            activeTab === 'orders'
-              ? 'bg-white text-slate-900 shadow-2xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          Orders ({feedItems.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('suppliers')}
-          className={`py-2 px-3 rounded-lg text-xs sm:text-sm font-bold transition cursor-pointer ${
-            activeTab === 'suppliers'
-              ? 'bg-white text-slate-900 shadow-2xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          Suppliers ({supplierList.length})
-        </button>
-      </div>
 
       {/* ====================================================================
           3. ORDERS TAB (DAILY PURCHASE REGISTER)
@@ -756,18 +810,14 @@ export const PurchaseView: React.FC = () => {
       {activeTab === 'suppliers' && (
         <div className="space-y-2">
           {supplierList.length === 0 ? (
-            <Empty text="No suppliers yet. Create a purchase order to see suppliers here." />
+            <Empty text="No suppliers yet. Save a purchase to see suppliers here." />
           ) : (
             <div className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 overflow-hidden shadow-2xs">
               {supplierList.map((s) => (
                 <button
                   key={s.key}
                   type="button"
-                  onClick={() => {
-                    setFilter('all');
-                    setSearch(s.name);
-                    setActiveTab('orders');
-                  }}
+                  onClick={() => setSupplierKey(s.key)}
                   className="w-full text-left px-3.5 py-3 flex items-center justify-between gap-2.5 hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
                 >
                   <div className="min-w-0 flex-1">
@@ -801,8 +851,11 @@ export const PurchaseView: React.FC = () => {
         </div>
       )}
 
+      </>
+      )}
+
       {/* 5. FLOATING "+ New PO" BUTTON (bottom-right, above summary bar) */}
-      {permissions.canCreatePurchase && (
+      {permissions.canCreatePurchase && activeTab === 'orders' && (
         <button
           type="button"
           onClick={() => setNewOpen('blank')}
@@ -810,7 +863,7 @@ export const PurchaseView: React.FC = () => {
           className="fixed right-4 z-30 inline-flex items-center gap-1.5 px-4 py-2.5 rounded-full text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-lg cursor-pointer active:scale-95 transition"
         >
           <Plus className="w-4 h-4" />
-          <span>New PO</span>
+          <span>New purchase</span>
         </button>
       )}
 
@@ -849,7 +902,14 @@ export const PurchaseView: React.FC = () => {
       </div>
 
       {/* Existing Modals / Sheets */}
-      {newOpen && <NewPurchaseSheet lowStock={newOpen === 'lowstock'} onClose={() => setNewOpen(null)} onSaved={() => {}} />}
+      {paySupplierOpen && selectedSupplier && (
+        <PaySupplierSheet
+          supplier={selectedSupplier}
+          purchases={purchases.filter((p) => selectedSupplier.purchaseIds.includes(p.id))}
+          onClose={() => setPaySupplierOpen(false)}
+          onPaid={(amt) => showActionToast('Payment saved', `${formatINR(amt, false)} to ${selectedSupplier.name}`, 'success')}
+        />
+      )}
       {receiveFor && <ReceiveSheet po={receiveFor} showPrices={showPrices} onClose={() => setReceiveFor(null)} onSaved={() => {}} />}
       {returnFor && <PurchaseReturnSheet po={returnFor} showPrices={showPrices} onClose={() => setReturnFor(null)} onSaved={() => {}} />}
       {detail && <PurchaseDetailSheet po={detail} showPrices={showPrices} returns={purchaseReturns.filter((r) => r.purchaseId === detail.id)} actions={actions(detail, true)} onClose={() => setDetailId(null)} />}
@@ -927,9 +987,9 @@ export const PurchaseView: React.FC = () => {
 
       <ConfirmDialog
         open={!!deleteFor}
-        title={`Delete Purchase Order ${deleteFor?.poNumber || ''}?`}
-        message="Permanently delete this purchase order. Any goods received under this order will be automatically deducted out of inventory."
-        confirmLabel="Delete PO & Reverse Stock"
+        title={`Delete purchase ${deleteFor?.poNumber || ''}?`}
+        message={deleteMessage(deleteFor)}
+        confirmLabel={deleteFor && hasReceived(deleteFor) ? 'Delete & take out of stock' : 'Delete'}
         withReason
         onCancel={() => setDeleteFor(null)}
         onConfirm={async (reason) => {
@@ -944,7 +1004,7 @@ export const PurchaseView: React.FC = () => {
           trade
             .deletePurchase(target.id, reason)
             .then(() => {
-              showActionToast(`${target.poNumber} deleted`, 'Received stock reversed if applicable.', 'success');
+              showActionToast(`${target.poNumber} deleted`, hasReceived(target) ? 'Its goods were taken back out of stock.' : 'Order removed.', 'success');
             })
             .catch((e: any) => {
               showActionToast('Could not delete', e?.message || 'The purchase order could not be deleted.', 'error');
@@ -1103,10 +1163,13 @@ interface Row {
 }
 const rowKey = () => Math.random().toString(36).slice(2);
 
-const NewPurchaseSheet: React.FC<{ lowStock: boolean; onClose: () => void; onSaved: (p: Purchase) => void }> = ({ lowStock, onClose }) => {
+const NewPurchaseSheet: React.FC<{ lowStock: boolean; initialSupplier?: PartyInfo; onClose: () => void; onSaved: (p: Purchase) => void }> = ({ lowStock, initialSupplier, onClose }) => {
   const { items, showActionToast } = useInventory();
-  const { suppliers, createPurchase } = useTrade();
-  const [supplier, setSupplier] = useState<PartyInfo>({ name: '', phone: '', gstin: '', address: '' });
+  const { suppliers, createPurchase, receivePurchase } = useTrade();
+  const { permissions } = useAuth();
+  const [supplier, setSupplier] = useState<PartyInfo>(initialSupplier || { name: '', phone: '', gstin: '', address: '' });
+  const [billNo, setBillNo] = useState('');
+  const [billDate, setBillDate] = useState(todayISODate());
   const [rows, setRows] = useState<Row[]>(() => {
     if (lowStock) {
       const low = items.filter((i) => getItemQuantity(i) <= (i.minStock || 0) && i.type !== 'finished_good');
@@ -1144,14 +1207,28 @@ const NewPurchaseSheet: React.FC<{ lowStock: boolean; onClose: () => void; onSav
     }
     const lines: PurchaseLineInput[] = filled.map((r) => ({ itemId: r.itemId, quantity: Number(r.quantity), rate: Number(r.rate) || 0, gstPct: 0 }));
     setBusy(false);
-    showActionToast('Saving…', `PO for ${supplier.name.trim()}`, 'saving');
+    showActionToast('Saving…', `Purchase from ${supplier.name.trim()}`, 'saving');
     onClose();
-    createPurchase({ supplier, lines, expectedDate: expected, notes })
-      .then((po) => {
-        showActionToast(`${po.poNumber} created`, `${po.lines.length} item(s) ordered from ${po.supplier.name}`, 'success');
+    // Direct receive: save the bill, then add all goods to stock right away
+    createPurchase({ supplier, lines, expectedDate: expected || undefined, notes })
+      .then(async (po) => {
+        if (!permissions.canReceivePurchase) {
+          showActionToast(`${po.poNumber} saved`, 'Your role cannot add stock — ask someone with Receive rights.', 'success');
+          return;
+        }
+        try {
+          await receivePurchase(po.id, {
+            lines: po.lines.map((l) => ({ itemId: l.itemId, quantity: l.quantity })),
+            billNumber: billNo.trim() || undefined,
+            billDate: billDate || undefined,
+          });
+          showActionToast(`${po.poNumber} saved`, `Stock added · ${po.lines.length} item(s) from ${po.supplier.name}`, 'success');
+        } catch (e: any) {
+          showActionToast(`${po.poNumber} saved, stock not added`, e?.message || 'Open the bill and tap Receive.', 'error');
+        }
       })
       .catch((e: any) => {
-        showActionToast('Could not save PO', e?.message || 'The order could not be saved.', 'error');
+        showActionToast('Could not save purchase', e?.message || 'The purchase could not be saved.', 'error');
       });
   };
 
@@ -1161,12 +1238,12 @@ const NewPurchaseSheet: React.FC<{ lowStock: boolean; onClose: () => void; onSav
       onClose={onClose}
       tone="sky"
       icon={ShoppingBag}
-      title={lowStock ? 'New PO from Low Stock' : 'New Purchase Order'}
-      subtitle="Stock goes up only when goods are received"
+      title={lowStock ? 'New Purchase from Low Stock' : 'New Purchase'}
+      subtitle="Stock is added as soon as you save"
       wide
       footer={
         <PrimaryButton tone="indigo" busy={busy} onClick={submit}>
-          Create Purchase Order
+          Save Purchase
         </PrimaryButton>
       }
     >
@@ -1225,17 +1302,20 @@ const NewPurchaseSheet: React.FC<{ lowStock: boolean; onClose: () => void; onSav
       <Totals
         rows={[
           { label: 'Subtotal', value: formatINR(totals.subtotal) },
-          { label: 'Order total', value: formatINR(totals.grandTotal), bold: true },
+          { label: 'Bill total', value: formatINR(totals.grandTotal), bold: true },
         ]}
       />
       <div className="grid grid-cols-2 gap-2">
-        <Field label="Expected delivery">
-          <input className={inputCls} type="date" value={expected} onChange={(e) => setExpected(e.target.value)} />
+        <Field label="Supplier bill no.">
+          <input className={inputCls} value={billNo} onChange={(e) => setBillNo(e.target.value)} placeholder="Optional" />
         </Field>
-        <Field label="Notes">
-          <input className={inputCls} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Optional" />
+        <Field label="Bill date">
+          <input className={inputCls} type="date" value={billDate} onChange={(e) => setBillDate(e.target.value)} />
         </Field>
       </div>
+      <Field label="Notes">
+        <input className={inputCls} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Optional" />
+      </Field>
       <ErrorBox message={error} />
     </Sheet>
   );
@@ -1788,7 +1868,10 @@ const PurchaseDetailSheet: React.FC<{ po: Purchase; showPrices: boolean; returns
 // ---------------------------------------------------------------------------
 const EditPurchaseSheet: React.FC<{ po: Purchase; onClose: () => void; onSaved: (p: Purchase) => void }> = ({ po, onClose }) => {
   const { items, showActionToast } = useInventory();
-  const { suppliers, editPurchase } = useTrade();
+  const { suppliers, editPurchase, editPurchaseBill } = useTrade();
+  // A saved purchase whose goods are already in stock: stock moves by the difference when you save
+  const isBill = po.status === 'received';
+  const firstReceipt = (po.receipts || [])[0];
 
   const [supplier, setSupplier] = useState<PartyInfo>(() => ({
     name: po.supplier.name,
@@ -1807,6 +1890,8 @@ const EditPurchaseSheet: React.FC<{ po: Purchase; onClose: () => void; onSaved: 
   );
 
   const [expected, setExpected] = useState(po.expectedDate || '');
+  const [billNo, setBillNo] = useState(firstReceipt?.billNumber || '');
+  const [billDate, setBillDate] = useState(firstReceipt?.billDate || '');
   const [notes, setNotes] = useState(po.notes || '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1824,12 +1909,44 @@ const EditPurchaseSheet: React.FC<{ po: Purchase; onClose: () => void; onSaved: 
   const totals = sumLines(computed.filter((c) => c.item));
   const update = (key: string, patch: Partial<Row>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...patch } : r)));
 
+  const returnedOf = (itemId: string) => Number((po.returnedQty || {})[itemId]) || 0;
+  const stockChanges = isBill
+    ? Array.from(new Set([...po.lines.map((l) => l.itemId), ...rows.filter((r) => r.itemId).map((r) => r.itemId)]))
+        .map((id) => {
+          const row = rows.find((r) => r.itemId === id);
+          const it = items.find((i) => i.id === id);
+          const delta = round2((row ? Number(row.quantity) || 0 : 0) - (Number((po.receivedQty || {})[id]) || 0));
+          return { id, it, name: it?.name || po.lines.find((l) => l.itemId === id)?.itemName || 'Item', delta };
+        })
+        .filter((c) => Math.abs(c.delta) > 1e-9)
+    : [];
+  const paid = moneyPosition(po).netPaid;
+  const balanceAfter = round2(totals.grandTotal - (po.returnsTotal || 0) - paid);
+
   const submit = async () => {
     setError(null);
     if (!supplier.name.trim()) return setError('Enter the supplier name.');
     const filled = rows.filter((r) => r.itemId);
     if (!filled.length) return setError('Add at least one item.');
     if (filled.some((r) => !(Number(r.quantity) > 0))) return setError('Enter a quantity on every item row.');
+    if (isBill) {
+      for (const l of po.lines) {
+        const ret = returnedOf(l.itemId);
+        if (ret <= 0) continue;
+        const row = filled.find((r) => r.itemId === l.itemId);
+        if (!row) return setError(`${l.itemName} has a return, so it can't be removed from this purchase.`);
+        if (Number(row.quantity) < ret - 1e-9) {
+          return setError(`${l.itemName}: ${ret} ${l.unit} was returned, so the quantity can't be less than ${ret}.`);
+        }
+      }
+      for (const c of stockChanges) {
+        if (c.delta < 0 && c.it && getItemQuantity(c.it) < -c.delta - 1e-9) {
+          return setError(
+            `Only ${getItemQuantity(c.it)} ${c.it.unit} of ${c.name} is in stock, so ${-c.delta} can't be taken out. Some may already be used or sold.`
+          );
+        }
+      }
+    }
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       return setError('No internet connection — nothing was saved. Please try again.');
     }
@@ -1837,17 +1954,20 @@ const EditPurchaseSheet: React.FC<{ po: Purchase; onClose: () => void; onSaved: 
       itemId: r.itemId,
       quantity: Number(r.quantity),
       rate: Number(r.rate) || 0,
-      gstPct: 0,
+      gstPct: po.lines.find((l) => l.itemId === r.itemId)?.gstPct || 0,
     }));
     setBusy(false);
     showActionToast('Saving…', `Updating ${po.poNumber}`, 'saving');
     onClose();
-    editPurchase(po.id, { supplier, lines, expectedDate: expected, notes })
+    const job = isBill
+      ? editPurchaseBill(po.id, { supplier, lines, billNumber: billNo, billDate, notes })
+      : editPurchase(po.id, { supplier, lines, expectedDate: expected, notes });
+    job
       .then((updated) => {
-        showActionToast(`PO ${updated.poNumber} updated`, 'Changes saved.', 'success');
+        showActionToast(`${updated.poNumber} updated`, isBill && stockChanges.length ? 'Changes saved. Stock updated.' : 'Changes saved.', 'success');
       })
       .catch((e: any) => {
-        showActionToast('Could not update PO', e?.message || 'The purchase order could not be updated.', 'error');
+        showActionToast(`Could not update ${po.poNumber}`, e?.message || 'The changes could not be saved.', 'error');
       });
   };
 
@@ -1857,12 +1977,12 @@ const EditPurchaseSheet: React.FC<{ po: Purchase; onClose: () => void; onSaved: 
       onClose={onClose}
       tone="indigo"
       icon={Pencil}
-      title={`Edit PO · ${po.poNumber}`}
-      subtitle="Modify order details before receiving items"
+      title={isBill ? `Edit purchase · ${po.poNumber}` : `Edit PO · ${po.poNumber}`}
+      subtitle={isBill ? 'Stock changes by the difference when you save' : 'Modify order details before receiving items'}
       wide
       footer={
         <PrimaryButton tone="indigo" busy={busy} onClick={submit}>
-          Save Purchase Order
+          {isBill ? 'Save changes' : 'Save Purchase Order'}
         </PrimaryButton>
       }
     >
@@ -1875,6 +1995,7 @@ const EditPurchaseSheet: React.FC<{ po: Purchase; onClose: () => void; onSaved: 
       </div>
       {computed.map(({ r, item, amount }) => {
         const usedElsewhere = new Set(rows.filter((x) => x.key !== r.key).map((x) => x.itemId));
+        const returned = isBill ? returnedOf(r.itemId) : 0;
         return (
           <div key={r.key} className="rounded-xl border border-slate-200 p-3 space-y-2">
             <div className="flex gap-2 items-start">
@@ -1895,7 +2016,7 @@ const EditPurchaseSheet: React.FC<{ po: Purchase; onClose: () => void; onSaved: 
                     </option>
                   ))}
               </select>
-              {rows.length > 1 && (
+              {rows.length > 1 && returned <= 0 && (
                 <button type="button" onClick={() => setRows((rs) => rs.filter((x) => x.key !== r.key))} className="p-2 text-slate-400 hover:text-rose-600 cursor-pointer" aria-label="Remove row">
                   <Trash2 className="w-4 h-4" />
                 </button>
@@ -1909,30 +2030,806 @@ const EditPurchaseSheet: React.FC<{ po: Purchase; onClose: () => void; onSaved: 
                 <input className={inputCls} type="number" inputMode="decimal" min="0" step="any" value={r.rate} onChange={(e) => update(r.key, { rate: e.target.value })} />
               </Field>
             </div>
-            <div className="text-right text-xs font-mono text-slate-600">
-              Line total: <b className="text-slate-900">{formatINR(amount)}</b>
+            <div className="flex justify-between items-center gap-2 text-xs text-slate-600">
+              <span className="text-[11px] font-semibold text-amber-700">{returned > 0 ? `Returned ${returned}` : ''}</span>
+              <span className="font-mono">
+                Line total: <b className="text-slate-900">{formatINR(amount)}</b>
+              </span>
             </div>
           </div>
         );
       })}
 
-      <div className="grid grid-cols-2 gap-2">
-        <Field label="Expected by">
-          <input className={inputCls} type="date" value={expected} onChange={(e) => setExpected(e.target.value)} />
-        </Field>
+      {isBill ? (
+        <div className="grid grid-cols-2 gap-2">
+          <Field label="Supplier bill no.">
+            <input className={inputCls} value={billNo} onChange={(e) => setBillNo(e.target.value)} placeholder="Optional" />
+          </Field>
+          <Field label="Bill date">
+            <input className={inputCls} type="date" value={billDate} onChange={(e) => setBillDate(e.target.value)} />
+          </Field>
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 gap-2">
+          <Field label="Expected by">
+            <input className={inputCls} type="date" value={expected} onChange={(e) => setExpected(e.target.value)} />
+          </Field>
+          <Field label="Notes">
+            <input className={inputCls} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Optional" />
+          </Field>
+        </div>
+      )}
+      {isBill && (
         <Field label="Notes">
           <input className={inputCls} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Optional" />
         </Field>
-      </div>
+      )}
 
       <Totals
         rows={[
           { label: 'Subtotal', value: formatINR(totals.subtotal) },
-          { label: 'Grand total', value: formatINR(totals.grandTotal), bold: true },
+          { label: isBill ? 'Bill total' : 'Grand total', value: formatINR(totals.grandTotal), bold: true },
         ]}
       />
+      {stockChanges.length > 0 && (
+        <InfoBox>
+          Stock when you save:{' '}
+          {stockChanges.map((c, i) => (
+            <span key={c.id}>
+              {i > 0 ? ', ' : ''}
+              <b>{c.name}</b> {c.delta > 0 ? '+' : '−'}
+              {Math.abs(c.delta)}
+              {c.it ? ` ${c.it.unit}` : ''}
+            </span>
+          ))}
+        </InfoBox>
+      )}
+      {isBill && paid > 0.009 && (
+        <InfoBox>
+          {formatINR(paid)} is already paid on this purchase.{' '}
+          {balanceAfter < -0.009
+            ? `After this change the supplier owes you ${formatINR(-balanceAfter)} back.`
+            : balanceAfter > 0.009
+            ? `${formatINR(balanceAfter)} will be left to pay.`
+            : 'It stays fully paid.'}
+        </InfoBox>
+      )}
       <ErrorBox message={error} />
     </Sheet>
   );
 };
 
+
+// ---------------------------------------------------------------------------
+// Supplier account page (khata) — like the customer page
+// ---------------------------------------------------------------------------
+const ddmmyySup = (iso?: string) => {
+  if (!iso) return '';
+  const d = /^\d{4}-\d{2}-\d{2}$/.test(iso) ? new Date(`${iso}T12:00:00`) : new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  return `${String(d.getDate()).padStart(2, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getFullYear()).slice(-2)}`;
+};
+const plainSup = (n: number) => Math.round(n).toLocaleString('en-IN');
+const billDateOf = (p: Purchase) => (p.receipts || []).find((r) => r.billDate)?.billDate || p.createdAt;
+
+type SupRow = {
+  id: string;
+  ts: string;
+  date: string;
+  detail: string;
+  sub?: string;
+  bill: number | null;
+  paid: number | null;
+  purchaseId?: string;
+  bal: number;
+};
+
+const SupplierAccountPage: React.FC<{
+  supplier: SupplierSummary;
+  purchases: Purchase[];
+  returns: PurchaseReturn[];
+  showPrices: boolean;
+  canPay: boolean;
+  canCreate: boolean;
+  onBack: () => void;
+  onOpenBill: (id: string) => void;
+  onPay: () => void;
+  onNewPurchase: () => void;
+}> = ({ supplier, purchases, returns, showPrices, canPay, canCreate, onBack, onOpenBill, onPay, onNewPurchase }) => {
+  const live = purchases.filter((p) => p.status !== 'cancelled');
+  const rows = useMemo(() => {
+    const ev: Omit<SupRow, 'bal'>[] = [];
+    for (const p of live) {
+      const bd = billDateOf(p);
+      const billNo = (p.receipts || []).find((r) => r.billNumber)?.billNumber;
+      ev.push({
+        id: `bill-${p.id}`,
+        ts: /^\d{4}-\d{2}-\d{2}$/.test(bd) ? `${bd}T00:00:00` : bd,
+        date: bd,
+        detail: p.poNumber + (billNo ? ` · Bill ${billNo}` : ''),
+        sub: p.lines.map((l) => `${l.itemName} × ${l.quantity}`).join(', '),
+        bill: p.grandTotal || 0,
+        paid: null,
+        purchaseId: p.id,
+      });
+      for (const pay of p.payments || []) {
+        ev.push({
+          id: `pay-${p.id}-${pay.id}`,
+          ts: pay.date && pay.date.length === 10 ? `${pay.date}T12:00:00` : pay.date || p.createdAt,
+          date: pay.date || p.createdAt,
+          detail: `Payment · ${(pay.mode || 'cash').toUpperCase()}`,
+          sub: p.poNumber + (pay.note ? ` · ${pay.note}` : ''),
+          bill: null,
+          paid: pay.amount || 0,
+        });
+      }
+      for (const rf of p.refunds || []) {
+        ev.push({
+          id: `ref-${p.id}-${rf.id}`,
+          ts: rf.date && rf.date.length === 10 ? `${rf.date}T12:00:00` : rf.date || p.createdAt,
+          date: rf.date || p.createdAt,
+          detail: `Refund received · ${(rf.mode || 'cash').toUpperCase()}`,
+          sub: p.poNumber,
+          bill: rf.amount || 0,
+          paid: null,
+        });
+      }
+    }
+    for (const r of returns) {
+      ev.push({
+        id: `ret-${r.id}`,
+        ts: r.date && r.date.length === 10 ? `${r.date}T18:00:00` : r.date || r.createdAt,
+        date: r.date || r.createdAt,
+        detail: `Return · ${r.returnNumber}`,
+        sub: r.lines.map((l: any) => `${l.itemName} × ${l.quantity}`).join(', '),
+        bill: null,
+        paid: r.total || 0,
+      });
+    }
+    ev.sort((a, b) => new Date(a.ts).getTime() - new Date(b.ts).getTime());
+    let bal = 0;
+    return ev.map((e) => {
+      bal += (e.bill || 0) - (e.paid || 0);
+      return { ...e, bal: Math.round(bal * 100) / 100 };
+    });
+  }, [live, returns]);
+
+  const totalBought = live.reduce((a, p) => a + (p.grandTotal || 0), 0);
+  const toPay = Math.round(live.reduce((a, p) => a + moneyPosition(p).balance, 0) * 100) / 100;
+  const totalPaid = live.reduce((a, p) => a + moneyPosition(p).netPaid, 0);
+  const hasPhone = (supplier.phone || '').replace(/\D/g, '').length >= 6;
+
+  return (
+    <div className="space-y-3">
+      <button type="button" onClick={onBack} className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-600 hover:text-sky-700 cursor-pointer py-1">
+        <ChevronRight className="w-4 h-4 rotate-180" />
+        <span>Suppliers</span>
+      </button>
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs space-y-3">
+        <div className="flex items-center gap-3">
+          <div className="w-11 h-11 rounded-full bg-sky-50 border border-sky-200 text-sky-700 font-bold text-sm flex items-center justify-center shrink-0">
+            {(supplier.name.trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join('') || '?').toUpperCase()}
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-base font-black text-slate-900 truncate">{supplier.name}</div>
+            {supplier.phone && <div className="text-xs text-slate-500">{supplier.phone}</div>}
+          </div>
+          {showPrices && (
+            <div className="text-right shrink-0">
+              <div className={`text-[10px] font-bold uppercase tracking-wider ${toPay > 0.009 ? 'text-amber-700' : 'text-emerald-700'}`}>
+                {toPay > 0.009 ? 'To pay' : toPay < -0.009 ? 'Refund due' : 'Settled'}
+              </div>
+              {Math.abs(toPay) > 0.009 && (
+                <div className={`text-base font-black font-mono tabular-nums ${toPay > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>{formatINR(Math.abs(toPay), false)}</div>
+              )}
+            </div>
+          )}
+        </div>
+        <div className="flex gap-2">
+          {hasPhone && (
+            <a href={`tel:${supplier.phone.replace(/\s+/g, '')}`} className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-50">
+              📞 Call
+            </a>
+          )}
+          {canPay && showPrices && toPay > 0.009 && (
+            <button type="button" onClick={onPay} className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer active:scale-95 whitespace-nowrap">
+              ₹ Pay supplier
+            </button>
+          )}
+          {canCreate && (
+            <button type="button" onClick={onNewPurchase} className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-700 text-white cursor-pointer active:scale-95 whitespace-nowrap">
+              <Plus className="w-3.5 h-3.5" /> Purchase
+            </button>
+          )}
+        </div>
+        {showPrices && (
+          <div className="grid grid-cols-3 gap-2 pt-1 text-center">
+            <div className="bg-slate-50 rounded-xl px-2 py-2 border border-slate-100">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Bought</div>
+              <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-slate-900 truncate">{formatINR(totalBought, false)}</div>
+            </div>
+            <div className="bg-slate-50 rounded-xl px-2 py-2 border border-slate-100">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Paid</div>
+              <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-emerald-700 truncate">{formatINR(totalPaid, false)}</div>
+            </div>
+            <div className="bg-slate-50 rounded-xl px-2 py-2 border border-slate-100">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Bills</div>
+              <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-slate-900">{live.length}</div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
+        <div className="grid grid-cols-[46px_minmax(0,1fr)_56px_56px_60px] gap-1 px-2 py-2.5 bg-slate-50 border-b border-slate-200 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+          <div>Date</div>
+          <div>Detail</div>
+          <div className="text-right">Bill</div>
+          <div className="text-right">Paid</div>
+          <div className="text-right">Bal</div>
+        </div>
+        {rows.length === 0 ? (
+          <div className="py-8 text-center text-xs text-slate-400">No purchases yet.</div>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {rows.map((r) => (
+              <div
+                key={r.id}
+                onClick={() => r.purchaseId && onOpenBill(r.purchaseId)}
+                className={`grid grid-cols-[46px_minmax(0,1fr)_56px_56px_60px] gap-1 px-2 py-2.5 text-[11px] sm:text-xs ${r.purchaseId ? 'cursor-pointer hover:bg-sky-50/50' : ''}`}
+              >
+                <div className="text-slate-500 text-[9.5px] sm:text-xs whitespace-nowrap">{ddmmyySup(r.date)}</div>
+                <div className="min-w-0">
+                  <div className="font-semibold leading-snug text-slate-800">{r.detail}</div>
+                  {r.sub && <div className="text-[10px] text-slate-400 leading-tight mt-0.5 truncate">{r.sub}</div>}
+                </div>
+                <div className="text-right font-mono tabular-nums text-[10px] sm:text-xs text-amber-700">{showPrices && r.bill ? plainSup(r.bill) : '—'}</div>
+                <div className="text-right font-mono tabular-nums text-[10px] sm:text-xs text-emerald-700">{showPrices && r.paid ? plainSup(r.paid) : '—'}</div>
+                <div className="text-right font-mono tabular-nums font-bold text-[10px] sm:text-xs text-slate-900">{showPrices ? plainSup(r.bal) : ''}</div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// Pay supplier — one amount, clears oldest bills first
+// ---------------------------------------------------------------------------
+const PaySupplierSheet: React.FC<{
+  supplier: SupplierSummary;
+  purchases: Purchase[];
+  onClose: () => void;
+  onPaid: (amount: number) => void;
+}> = ({ supplier, purchases, onClose, onPaid }) => {
+  const { recordPurchasePayment } = useTrade();
+  const unpaid = purchases
+    .filter((p) => p.status !== 'cancelled' && moneyPosition(p).balance > 0.009)
+    .sort((a, b) => new Date(billDateOf(a)).getTime() - new Date(billDateOf(b)).getTime());
+  const due = Math.round(unpaid.reduce((a, p) => a + moneyPosition(p).balance, 0) * 100) / 100;
+  const [amount, setAmount] = useState(String(due));
+  const [date, setDate] = useState(todayISODate());
+  const [mode, setMode] = useState<string>('cash');
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const amt = Number(amount) || 0;
+  const plan: { po: Purchase; pay: number }[] = [];
+  let left = amt;
+  for (const po of unpaid) {
+    if (left <= 0.009) break;
+    const pay = Math.min(left, moneyPosition(po).balance);
+    plan.push({ po, pay: Math.round(pay * 100) / 100 });
+    left -= pay;
+  }
+
+  const submit = async () => {
+    if (!(amt > 0)) return setError('Enter the amount.');
+    if (amt > due + 0.009) return setError(`Only ${formatINR(due, false)} is due to this supplier.`);
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return setError('No internet connection — nothing was saved.');
+    setBusy(true);
+    setError(null);
+    try {
+      for (const step of plan) {
+        await recordPurchasePayment(step.po.id, { amount: step.pay, date, mode: mode as any, note: note.trim() || undefined });
+      }
+      onPaid(amt);
+      onClose();
+    } catch (e: any) {
+      setError(e?.message || 'Could not save payment.');
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Sheet
+      open
+      onClose={onClose}
+      tone="emerald"
+      icon={Wallet}
+      title="Pay supplier"
+      subtitle={`${supplier.name} · Due ${formatINR(due, false)}`}
+      footer={
+        <PrimaryButton tone="emerald" busy={busy} onClick={submit}>
+          Save Payment
+        </PrimaryButton>
+      }
+    >
+      <div className="grid grid-cols-2 gap-2">
+        <Field label="Amount (₹) *">
+          <input className={inputCls} type="number" inputMode="decimal" min="0" step="any" value={amount} onChange={(e) => { setAmount(e.target.value); setError(null); }} autoFocus />
+        </Field>
+        <Field label="Date">
+          <input className={inputCls} type="date" value={date} onChange={(e) => setDate(e.target.value)} />
+        </Field>
+      </div>
+      <Field label="Paid by">
+        <div className="grid grid-cols-4 gap-1.5">
+          {[
+            ['cash', 'Cash'],
+            ['upi', 'UPI'],
+            ['bank', 'Bank'],
+            ['cheque', 'Cheque'],
+          ].map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setMode(id)}
+              className={`py-2 rounded-lg text-xs font-bold border cursor-pointer transition ${mode === id ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </Field>
+      <Field label="Note">
+        <input className={inputCls} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Optional" />
+      </Field>
+      {plan.length > 0 && (
+        <InfoBox>
+          Clears oldest bills first:{' '}
+          {plan.map((s, i) => (
+            <span key={s.po.id}>
+              {i > 0 ? ', ' : ''}
+              <b>{s.po.poNumber}</b> {formatINR(s.pay, false)}
+            </span>
+          ))}
+        </InfoBox>
+      )}
+      <ErrorBox message={error} />
+    </Sheet>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// New Purchase — full page (like New Sale). Saves, adds stock, optional paid now
+// ---------------------------------------------------------------------------
+type NPRow = { key: string; itemId: string; qty: string; rate: string };
+
+const NewPurchasePage: React.FC<{
+  lowStock: boolean;
+  initialSupplier?: PartyInfo;
+  supplierList: SupplierSummary[];
+  purchases: Purchase[];
+  showPrices: boolean;
+  onClose: () => void;
+}> = ({ lowStock, initialSupplier, supplierList, purchases, showPrices, onClose }) => {
+  const { items, showActionToast } = useInventory();
+  const { suppliers, createPurchase, receivePurchase, recordPurchasePayment } = useTrade();
+  const { permissions } = useAuth();
+
+  const lastRate = useMemo(() => {
+    const map = new Map<string, number>();
+    const sorted = [...purchases].filter((p) => p.status !== 'cancelled').sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+    for (const p of sorted) for (const l of p.lines) if (!map.has(l.itemId) && l.rate > 0) map.set(l.itemId, l.rate);
+    return map;
+  }, [purchases]);
+  const rateFor = (id: string) => {
+    const it = items.find((i) => i.id === id);
+    return lastRate.get(id) ?? (it?.unitCost || 0);
+  };
+
+  const [supplier, setSupplier] = useState<PartyInfo>(initialSupplier || { name: '', phone: '', gstin: '', address: '' });
+  const [showSupList, setShowSupList] = useState(false);
+  const [billNo, setBillNo] = useState('');
+  const [billDate, setBillDate] = useState(todayISODate());
+  const [notes, setNotes] = useState('');
+  const [rows, setRows] = useState<NPRow[]>(() => {
+    if (!lowStock) return [];
+    return items
+      .filter((i) => getItemQuantity(i) <= (i.minStock || 0) && i.type !== 'finished_good')
+      .map((i) => ({
+        key: rowKey(),
+        itemId: i.id,
+        qty: String(Math.max(1, round2((i.minStock || 0) * 2 - getItemQuantity(i)))),
+        rate: String(rateFor(i.id) || ''),
+      }));
+  });
+  const [adding, setAdding] = useState(false);
+  const [payOpen, setPayOpen] = useState(false);
+  const [payType, setPayType] = useState<'none' | 'full' | 'part'>('none');
+  const [payAmt, setPayAmt] = useState('');
+  const [payMode, setPayMode] = useState<string>('cash');
+  const [error, setError] = useState<string | null>(null);
+
+  const computed = rows.map((r) => {
+    const item = items.find((i) => i.id === r.itemId);
+    return { r, item, ...calcLine({ quantity: Number(r.qty) || 0, rate: Number(r.rate) || 0 }) };
+  });
+  const totals = sumLines(computed.filter((c) => c.item));
+  const total = totals.grandTotal;
+  const paidNow = payType === 'full' ? total : payType === 'part' ? Math.min(total, Number(payAmt) || 0) : 0;
+  const update = (key: string, patch: Partial<NPRow>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...patch } : r)));
+
+  const supQ = supplier.name.trim().toLowerCase();
+  const supMatches = (suppliers || [])
+    .filter((s) => !supQ || s.name.toLowerCase().includes(supQ))
+    .slice(0, 8);
+  const dueFor = (name: string) => supplierList.find((s) => s.name.trim().toLowerCase() === name.trim().toLowerCase())?.balanceToPay || 0;
+  const currentDue = supplier.name.trim() ? dueFor(supplier.name) : 0;
+
+  const submit = () => {
+    setError(null);
+    if (!supplier.name.trim()) return setError('Enter the supplier name.');
+    const filled = rows.filter((r) => r.itemId);
+    if (!filled.length) return setError('Add at least one item.');
+    if (filled.some((r) => !(Number(r.qty) > 0))) return setError('Enter a quantity on every item.');
+    if (payType === 'part' && !(Number(payAmt) > 0)) return setError('Enter the amount paid now.');
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return setError('No internet connection — nothing was saved. Please try again.');
+    const lines: PurchaseLineInput[] = filled.map((r) => ({ itemId: r.itemId, quantity: Number(r.qty), rate: Number(r.rate) || 0, gstPct: 0 }));
+    const pay = paidNow;
+    const mode = payMode;
+    const date = billDate || todayISODate();
+    showActionToast('Saving…', `Purchase from ${supplier.name.trim()}`, 'saving');
+    onClose();
+    createPurchase({ supplier, lines, notes })
+      .then(async (po) => {
+        let stockMsg = 'Stock added';
+        if (permissions.canReceivePurchase) {
+          try {
+            await receivePurchase(po.id, {
+              lines: po.lines.map((l) => ({ itemId: l.itemId, quantity: l.quantity })),
+              billNumber: billNo.trim() || undefined,
+              billDate: date,
+            });
+          } catch (e: any) {
+            stockMsg = 'Stock NOT added — open the bill and tap Receive';
+          }
+        } else {
+          stockMsg = 'Your role cannot add stock';
+        }
+        if (pay > 0.009 && permissions.canRecordPurchasePayments) {
+          try {
+            await recordPurchasePayment(po.id, { amount: round2(pay), date, mode: mode as any, note: 'Paid at purchase' });
+          } catch (e: any) {
+            showActionToast('Payment not saved', e?.message || 'Add it from the supplier page.', 'error');
+          }
+        }
+        showActionToast(`${po.poNumber} saved`, `${stockMsg} · ${po.lines.length} item(s)`, 'success');
+      })
+      .catch((e: any) => showActionToast('Could not save purchase', e?.message || 'The purchase could not be saved.', 'error'));
+  };
+
+  return (
+    <div className="max-w-3xl mx-auto pb-40 space-y-3">
+      <div className="flex items-center gap-2">
+        <button type="button" onClick={onClose} className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-600 hover:text-sky-700 cursor-pointer py-1">
+          <ChevronRight className="w-4 h-4 rotate-180" />
+          <span>Cancel</span>
+        </button>
+        <div className="flex-1 text-center font-black text-slate-900">{lowStock ? 'New Purchase (Low stock)' : 'New Purchase'}</div>
+        <div className="w-16" />
+      </div>
+
+      <div className="bg-white rounded-2xl border border-slate-200 p-3 space-y-2 shadow-2xs">
+        <Field label="Supplier *">
+          <div className="relative">
+            <input
+              className={inputCls}
+              value={supplier.name}
+              placeholder="Search or type supplier name"
+              onFocus={() => setShowSupList(true)}
+              onBlur={() => setTimeout(() => setShowSupList(false), 150)}
+              onChange={(e) => {
+                setSupplier({ ...supplier, name: e.target.value });
+                setShowSupList(true);
+                setError(null);
+              }}
+            />
+            {showSupList && supMatches.length > 0 && (
+              <div className="absolute left-0 right-0 mt-1 bg-white rounded-xl shadow-xl border border-slate-200 z-30 max-h-56 overflow-y-auto divide-y divide-slate-100">
+                {supMatches.map((s) => {
+                  const due = dueFor(s.name);
+                  return (
+                    <button
+                      key={s.key}
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        setSupplier({ name: s.name, phone: s.phone || '', gstin: s.gstin || '', address: s.address || '' });
+                        setShowSupList(false);
+                      }}
+                      className="w-full text-left px-3 py-2.5 flex items-center gap-2 hover:bg-slate-50 cursor-pointer"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm font-bold text-slate-800 truncate">{s.name}</div>
+                        {s.phone && <div className="text-[10px] text-slate-400">{s.phone}</div>}
+                      </div>
+                      {showPrices && due > 0.009 && <span className="text-[11px] font-bold text-amber-700 shrink-0">To pay {formatINR(due, false)}</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </Field>
+        {showPrices && currentDue > 0.009 && (
+          <div className="text-[11px] font-semibold text-amber-700">Already to pay: {formatINR(currentDue, false)}</div>
+        )}
+        <div className="grid grid-cols-2 gap-2">
+          <Field label="Phone">
+            <input className={inputCls} inputMode="tel" value={supplier.phone || ''} onChange={(e) => setSupplier({ ...supplier, phone: e.target.value })} placeholder="Optional" />
+          </Field>
+          <Field label="Supplier bill no.">
+            <input className={inputCls} value={billNo} onChange={(e) => setBillNo(e.target.value)} placeholder="Optional" />
+          </Field>
+        </div>
+        <Field label="Bill date">
+          <input className={inputCls} type="date" value={billDate} onChange={(e) => setBillDate(e.target.value)} />
+        </Field>
+      </div>
+
+      <div className="flex items-center justify-between px-1">
+        <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Items ({rows.length})</div>
+        <button type="button" onClick={() => setAdding(true)} className="inline-flex items-center gap-1.5 text-xs font-bold text-sky-700 cursor-pointer py-1">
+          <Search className="w-4 h-4" />
+          <span>Add item</span>
+        </button>
+      </div>
+
+      {rows.length === 0 ? (
+        <button
+          type="button"
+          onClick={() => setAdding(true)}
+          className="w-full bg-white rounded-2xl border border-dashed border-slate-300 p-6 text-center text-sm text-slate-500 cursor-pointer hover:bg-slate-50"
+        >
+          Tap to add items
+        </button>
+      ) : (
+        <div className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 shadow-2xs">
+          <div className="grid grid-cols-3 gap-2 px-3 py-2 bg-slate-50 rounded-t-2xl text-[10px] font-bold uppercase tracking-wider text-slate-500">
+            <div>Qty</div>
+            <div>Rate</div>
+            <div className="text-right">Amount</div>
+          </div>
+          {computed.map(({ r, item, amount }) => (
+            <div key={r.key} className="p-3">
+              <div className="flex items-start gap-2">
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-bold text-slate-900 truncate">{item?.name || 'Item'}</div>
+                  {item && (
+                    <div className="text-[11px] text-slate-400">
+                      Stock {getItemQuantity(item)} {item.unit}
+                      {getItemQuantity(item) <= (item.minStock || 0) ? ' · ⚠ low' : ''}
+                    </div>
+                  )}
+                </div>
+                <button type="button" onClick={() => setRows((rs) => rs.filter((x) => x.key !== r.key))} className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer" aria-label="Remove item">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="grid grid-cols-3 gap-2 mt-2 items-center">
+                <div className="relative">
+                  <input className={inputCls + ' pr-9'} type="number" inputMode="decimal" min="0" step="any" value={r.qty} placeholder="0" onChange={(e) => update(r.key, { qty: e.target.value })} />
+                  <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-slate-400">{item?.unit}</span>
+                </div>
+                <input className={inputCls} type="number" inputMode="decimal" min="0" step="any" value={r.rate} placeholder="₹" onChange={(e) => update(r.key, { rate: e.target.value })} />
+                <div className="text-right font-mono font-bold text-sm tabular-nums text-slate-900">{formatINR(amount, false)}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <Field label="Notes">
+        <input className={inputCls} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Optional" />
+      </Field>
+      <ErrorBox message={error} />
+
+      <div className="fixed left-0 right-0 lg:left-64 bottom-0 z-30 bg-white border-t border-slate-200 shadow-[0_-6px_16px_rgba(0,0,0,0.06)]" style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
+        <div className="max-w-3xl mx-auto px-4 pt-2 pb-3">
+          <div className="flex justify-between text-xs text-slate-500">
+            <span>{rows.length} item{rows.length === 1 ? '' : 's'}</span>
+            {permissions.canRecordPurchasePayments && (
+              <button type="button" onClick={() => setPayOpen(true)} className="font-semibold text-slate-600 cursor-pointer">
+                Paid now: <b className="text-emerald-700">{formatINR(paidNow, false)}</b> ▸
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-3 mt-1">
+            <div>
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Bill total</div>
+              <div className="text-xl font-black font-mono tabular-nums text-slate-900">{formatINR(total, false)}</div>
+            </div>
+            <button type="button" onClick={submit} className="ml-auto px-6 py-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-black text-sm cursor-pointer active:scale-95">
+              Save purchase
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {adding && (
+        <PurchaseItemPicker
+          exclude={rows.map((r) => r.itemId)}
+          rateFor={rateFor}
+          lastRate={lastRate}
+          onClose={() => setAdding(false)}
+          onPick={(id) => setRows((rs) => [...rs, { key: rowKey(), itemId: id, qty: '', rate: String(rateFor(id) || '') }])}
+        />
+      )}
+
+      {payOpen && (
+        <Sheet
+          open
+          onClose={() => setPayOpen(false)}
+          tone="emerald"
+          icon={Wallet}
+          title="Paid now"
+          subtitle={`Bill total ${formatINR(total, false)}`}
+          footer={
+            <PrimaryButton tone="emerald" onClick={() => setPayOpen(false)}>
+              Done
+            </PrimaryButton>
+          }
+        >
+          <div className="grid grid-cols-3 gap-1.5">
+            {(
+              [
+                ['none', 'Not paid'],
+                ['full', 'Full'],
+                ['part', 'Part'],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setPayType(id)}
+                className={`py-2.5 rounded-lg text-xs font-bold border cursor-pointer ${payType === id ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600 border-slate-200'}`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {payType === 'part' && (
+            <Field label="Amount (₹)">
+              <input className={inputCls} type="number" inputMode="decimal" min="0" step="any" value={payAmt} onChange={(e) => setPayAmt(e.target.value)} autoFocus />
+            </Field>
+          )}
+          {payType !== 'none' && (
+            <Field label="Paid by">
+              <div className="grid grid-cols-4 gap-1.5">
+                {[
+                  ['cash', 'Cash'],
+                  ['upi', 'UPI'],
+                  ['bank', 'Bank'],
+                  ['cheque', 'Cheque'],
+                ].map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setPayMode(id)}
+                    className={`py-2 rounded-lg text-xs font-bold border cursor-pointer ${payMode === id ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600 border-slate-200'}`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </Field>
+          )}
+          {payType !== 'none' && total - paidNow > 0.009 && (
+            <InfoBox>
+              Remaining <b>{formatINR(total - paidNow, false)}</b> goes to {supplier.name.trim() || 'the supplier'}'s account (to pay).
+            </InfoBox>
+          )}
+        </Sheet>
+      )}
+    </div>
+  );
+};
+
+const PurchaseItemPicker: React.FC<{
+  exclude: string[];
+  rateFor: (id: string) => number;
+  lastRate: Map<string, number>;
+  onClose: () => void;
+  onPick: (id: string) => void;
+}> = ({ exclude, rateFor, lastRate, onClose, onPick }) => {
+  const { items } = useInventory();
+  const [q, setQ] = useState('');
+  const [filter, setFilter] = useState<'all' | 'raw' | 'low'>('all');
+  const [added, setAdded] = useState<string[]>([]);
+  const list = items
+    .filter((i) => {
+      if (filter === 'raw' && i.type !== 'raw_material') return false;
+      if (filter === 'low' && !(getItemQuantity(i) <= (i.minStock || 0))) return false;
+      const s = q.trim().toLowerCase();
+      return !s || i.name.toLowerCase().includes(s) || (i.sku || '').toLowerCase().includes(s);
+    })
+    .sort((a, b) => (a.type === 'raw_material' ? 0 : 1) - (b.type === 'raw_material' ? 0 : 1) || a.name.localeCompare(b.name))
+    .slice(0, 60);
+  return (
+    <Sheet
+      open
+      onClose={onClose}
+      tone="sky"
+      icon={Search}
+      title="Add item"
+      footer={
+        <PrimaryButton tone="indigo" onClick={onClose}>
+          Done{added.length ? ` (${added.length} added)` : ''}
+        </PrimaryButton>
+      }
+    >
+      <div className="relative">
+        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <input className={inputCls + ' pl-9'} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search items…" autoFocus />
+      </div>
+      <div className="flex gap-1.5">
+        {(
+          [
+            ['all', 'All'],
+            ['raw', 'Raw Material'],
+            ['low', '⚠ Low stock'],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setFilter(id)}
+            className={`px-3 py-1.5 rounded-full text-[11px] font-bold border cursor-pointer ${filter === id ? 'bg-slate-900 text-white border-slate-900' : id === 'low' ? 'bg-white text-rose-700 border-rose-200' : 'bg-white text-slate-600 border-slate-300'}`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl max-h-[50vh] overflow-y-auto">
+        {list.length === 0 ? (
+          <div className="p-4 text-center text-xs text-slate-400">No items found.</div>
+        ) : (
+          list.map((i) => {
+            const isAdded = exclude.includes(i.id) || added.includes(i.id);
+            const low = getItemQuantity(i) <= (i.minStock || 0);
+            const lr = lastRate.get(i.id);
+            return (
+              <button
+                key={i.id}
+                type="button"
+                disabled={isAdded}
+                onClick={() => {
+                  onPick(i.id);
+                  setAdded((a) => [...a, i.id]);
+                }}
+                className="w-full text-left px-3 py-2.5 flex items-center gap-2 hover:bg-slate-50 cursor-pointer disabled:cursor-default"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-bold text-slate-800 truncate">{i.name}</div>
+                  <div className="text-[10px] text-slate-400 truncate">
+                    {i.category ? `${i.category} · ` : ''}Stock {getItemQuantity(i)} {i.unit}
+                    {low ? ' · ⚠ low' : ''}
+                  </div>
+                </div>
+                <div className="text-right shrink-0">
+                  <div className="text-[11px] text-slate-500">{lr !== undefined ? `₹${lr} last` : rateFor(i.id) ? `₹${rateFor(i.id)}` : ''}</div>
+                  <div className={`text-[11px] font-bold ${isAdded ? 'text-slate-400' : 'text-sky-700'}`}>{isAdded ? '✓ Added' : '＋ Add'}</div>
+                </div>
+              </button>
+            );
+          })
+        )}
+      </div>
+    </Sheet>
+  );
+};

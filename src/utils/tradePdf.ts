@@ -42,6 +42,10 @@ const MARGIN = 40;
 const HELV = [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584];
 const HELVB = [278,333,474,556,556,889,722,238,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,333,333,584,584,584,611,975,722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,667,778,722,667,611,722,667,944,667,667,611,333,278,333,584,556,333,556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,611,611,389,556,333,611,556,778,556,556,500,389,280,389,584];
 
+// The middle dot "·" (used in "INV-0016 · JB.30 × 50") is in the built-in font's WinAnsi set,
+// so it is kept instead of being dropped (dropping it left double spaces in the PDF).
+const MIDDOT = 0xb7;
+
 /** Keep only characters the built-in font can print. */
 export function pdfSafe(s: string): string {
   return String(s ?? '')
@@ -51,7 +55,8 @@ export function pdfSafe(s: string): string {
     .replace(/[“”]/g, '"')
     .replace(/×/g, 'x')
     .replace(/→/g, '->')
-    .replace(/[^\x20-\x7E]/g, '');
+    .replace(/[•∙]/g, '·')
+    .replace(/[^\x20-\x7E·]/g, '');
 }
 
 export function textWidth(text: string, size: number, bold = false): number {
@@ -59,7 +64,7 @@ export function textWidth(text: string, size: number, bold = false): number {
   let sum = 0;
   for (const ch of pdfSafe(text)) {
     const c = ch.charCodeAt(0);
-    sum += w[c - 32] ?? 556;
+    sum += c === MIDDOT ? 278 : w[c - 32] ?? 556;
   }
   return (sum * size) / 1000;
 }
@@ -89,6 +94,10 @@ export class PdfDoc {
   readonly left = MARGIN;
   readonly right = PAGE_W - MARGIN;
   readonly width = PAGE_W - 2 * MARGIN;
+  /** Lowest y that content may use on a page. */
+  readonly bottom = PAGE_H - MARGIN;
+  /** Print "Page X of Y" at the bottom of each page. */
+  pageNumbers = true;
 
   private get ops() {
     return this.pages[this.pages.length - 1];
@@ -132,9 +141,10 @@ export class PdfDoc {
 
   /**
    * Table with header row. cols: width fractions + alignment.
-   * Rows wrap their first column if needed and break across pages (header repeated).
+   * The first column, and any column with wrap: true, wraps onto more lines if needed.
+   * Rows break across pages (header repeated).
    */
-  table(cols: { title: string; frac: number; align?: Align }[], rows: string[][], size = 9) {
+  table(cols: { title: string; frac: number; align?: Align; wrap?: boolean }[], rows: string[][], size = 9) {
     const xs: number[] = [];
     let acc = this.left;
     for (const c of cols) {
@@ -153,20 +163,18 @@ export class PdfDoc {
     };
     drawHeader();
     for (const r of rows) {
-      const firstLines = wrap(r[0] ?? '', size, cols[0].frac * this.width - 8);
-      const h = Math.max(1, firstLines.length) * (size + 3) + 6;
+      const cellLines = cols.map((c, i) =>
+        i === 0 || c.wrap ? wrap(r[i] ?? '', size, c.frac * this.width - 8) : [r[i] ?? '']
+      );
+      const h = Math.max(1, ...cellLines.map((l) => l.length)) * (size + 3) + 6;
       if (this.y + h > PAGE_H - MARGIN) {
         this.newPage();
         drawHeader();
       }
       cols.forEach((c, i) => {
         const w = c.frac * this.width;
-        if (i === 0) {
-          firstLines.forEach((l, k) => this.text(xs[0] + 4, this.y + size + 3 + k * (size + 3), l, size));
-        } else {
-          const x = c.align === 'right' ? xs[i] + w - 4 : c.align === 'center' ? xs[i] + w / 2 : xs[i] + 4;
-          this.text(x, this.y + size + 3, r[i] ?? '', size, { align: c.align });
-        }
+        const x = c.align === 'right' ? xs[i] + w - 4 : c.align === 'center' ? xs[i] + w / 2 : xs[i] + 4;
+        cellLines[i].forEach((l, k) => this.text(x, this.y + size + 3 + k * (size + 3), l, size, { align: c.align }));
       });
       this.y += h;
       this.line(this.left, this.y, this.right, this.y, 0.4);
@@ -212,8 +220,10 @@ export class PdfDoc {
         }
       }
       // page number footer
-      const footer = `Page ${pi + 1} of ${this.pages.length}`;
-      content += `BT 0.5 g /F1 8 Tf ${(PAGE_W - MARGIN - textWidth(footer, 8)).toFixed(2)} 20 Td (${footer}) Tj 0 g ET\n`;
+      if (this.pageNumbers) {
+        const footer = `Page ${pi + 1} of ${this.pages.length}`;
+        content += `BT 0.5 g /F1 8 Tf ${(PAGE_W - MARGIN - textWidth(footer, 8)).toFixed(2)} 20 Td (${footer}) Tj 0 g ET\n`;
+      }
       const contentObj = add(`<< /Length ${content.length} >>\nstream\n${content}endstream`);
       const pageObj = add(
         `<< /Type /Page /Parent ${pagesObjIndex} 0 R /MediaBox [0 0 ${PAGE_W} ${PAGE_H}] /Resources << /Font << /F1 ${fontReg} 0 R /F2 ${fontBold} 0 R >> >> /Contents ${contentObj} 0 R >>`
@@ -233,7 +243,7 @@ export class PdfDoc {
     out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
     for (const off of offsets) out += `${String(off).padStart(10, '0')} 00000 n \n`;
     out += `trailer\n<< /Size ${objects.length + 1} /Root ${catalog} 0 R >>\nstartxref\n${xref}\n%%EOF`;
-    // All characters are ASCII, so string length == byte length.
+    // Every character is one byte (ASCII, or "·" in WinAnsi), so string length == byte length.
     const bytes = new Uint8Array(out.length);
     for (let i = 0; i < out.length; i++) bytes[i] = out.charCodeAt(i) & 0xff;
     return new Blob([bytes], { type: 'application/pdf' });

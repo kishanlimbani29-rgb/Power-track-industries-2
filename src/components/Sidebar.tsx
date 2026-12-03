@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  UserCheck,
   Boxes,
   ClipboardList,
   Sparkles,
@@ -13,13 +14,19 @@ import {
   ClipboardCheck,
   LogOut,
   ShoppingCart,
+  FileText,
   ShoppingBag,
   Smartphone,
+  Truck,
 } from 'lucide-react';
 import { useInventory } from '../context/InventoryContext';
 import { useAuth } from '../context/AuthContext';
 import { useTrade } from '../context/TradeContext';
 import { ActiveTab } from './Navigation';
+import { buildCustomerAccounts } from './trade/customerKhata';
+import { formatINR } from '../utils/tradeMath';
+import { useOpenQuotationCount } from './trade/QuotationsView';
+import { useTotalDriverDue } from '../hooks/useRides';
 
 interface SidebarProps {
   activeTab: ActiveTab;
@@ -37,8 +44,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenShareModal,
 }) => {
   const { items, recipes, pendingAuditCount } = useInventory();
-  const { openSalesCount, openPurchaseCount } = useTrade();
+  const { openSalesCount, openPurchaseCount, sales, salesReturns, customerAdvances } = useTrade();
   const { currentUser, role, allRoles, realUserName, permissions, signOut } = useAuth();
+
+  // Total still to collect from all customers (shown on the Customers menu item)
+  const customersToCollect = React.useMemo(() => {
+    if (!permissions.canViewSalesOption) return 0;
+    const accounts = buildCustomerAccounts(sales, salesReturns, customerAdvances);
+    return Math.round(accounts.reduce((acc, c) => acc + Math.max(0, c.balanceDue), 0));
+  }, [permissions.canViewSalesOption, sales, salesReturns, customerAdvances]);
+  const openQuotationCount = useOpenQuotationCount(permissions.canViewSalesOption);
+  const driversToPay = useTotalDriverDue(permissions.canManageRides);
 
   const roleLabel =
     role === 'admin'
@@ -49,6 +65,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
       ? 'Staff'
       : role === 'viewer'
       ? 'Viewer'
+      : role === 'driver'
+      ? 'Driver'
       : allRoles.find((r) => r.id === role)?.title || role;
 
   const lowStockCount = items.filter((i) => i.quantity <= i.minStock).length;
@@ -59,6 +77,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     description: string;
     icon: React.ElementType;
     badge?: number;
+    badgeText?: string;
     alert?: boolean;
     alertCount?: number;
     alertTitle?: string;
@@ -97,18 +116,44 @@ export const Sidebar: React.FC<SidebarProps> = ({
     {
       id: 'sales',
       label: 'Sales',
-      description: 'Invoices, payments & returns',
+      description: 'Invoices & returns',
       icon: ShoppingCart,
       badge: openSalesCount > 0 ? openSalesCount : undefined,
       color: 'text-emerald-600',
       visible: permissions.canViewSalesOption,
     },
     {
+      id: 'quotations',
+      label: 'Quotations',
+      description: 'Price quotes for customers',
+      icon: FileText,
+      badge: openQuotationCount > 0 ? openQuotationCount : undefined,
+      color: 'text-violet-600',
+      visible: permissions.canViewSalesOption,
+    },
+    {
+      id: 'customers',
+      label: 'Customers',
+      description: 'Khata, payments & advances',
+      icon: Users,
+      badgeText: customersToCollect > 0 ? formatINR(customersToCollect, false) : undefined,
+      color: 'text-indigo-600',
+      visible: permissions.canViewSalesOption,
+    },
+    {
       id: 'purchase',
       label: 'Purchase',
-      description: 'Orders, receiving & returns',
+      description: 'Bills & returns',
       icon: ShoppingBag,
       badge: openPurchaseCount > 0 ? openPurchaseCount : undefined,
+      color: 'text-sky-600',
+      visible: permissions.canViewPurchaseOption || permissions.canReceivePurchase,
+    },
+    {
+      id: 'suppliers',
+      label: 'Suppliers',
+      description: 'Khata & payments',
+      icon: Users,
       color: 'text-sky-600',
       visible: permissions.canViewPurchaseOption || permissions.canReceivePurchase,
     },
@@ -140,9 +185,45 @@ export const Sidebar: React.FC<SidebarProps> = ({
       color: 'text-purple-600',
       visible: permissions.canViewStockMovementsOption,
     },
+    {
+      id: 'staff',
+      label: 'Staff',
+      description: 'Salary, advances & payments',
+      icon: UserCheck,
+      color: 'text-indigo-600',
+      visible: permissions.canViewStaffOption,
+    },
+    {
+      id: 'rides',
+      label: 'Rides',
+      description: 'Auto trips & payments',
+      icon: Truck,
+      badgeText: driversToPay > 0 ? formatINR(driversToPay, false) : undefined,
+      color: 'text-amber-600',
+      visible: permissions.canManageRides,
+    },
   ];
 
   const navItems = allNavItems.filter((item) => item.visible !== false);
+
+  // Side menu grouped by work: each heading shows above the first visible item of its group
+  const NAV_GROUPS: [string, string[]][] = [
+    ['Stock & Production', ['inventory', 'recipes', 'production', 'movements']],
+    ['Sales', ['quotations', 'sales', 'customers']],
+    ['Purchase', ['purchase', 'suppliers']],
+    ['People', ['staff', 'rides']],
+    ['Reports', ['audit', 'analytics']],
+  ];
+  const orderedNavItems: typeof navItems = [];
+  const groupStart: Record<string, string> = {};
+  for (const [label, ids] of NAV_GROUPS) {
+    const its = ids.map((id) => navItems.find((n) => n.id === id)).filter(Boolean) as typeof navItems;
+    if (its.length) {
+      groupStart[its[0].id] = label;
+      orderedNavItems.push(...its);
+    }
+  }
+  for (const n of navItems) if (!orderedNavItems.includes(n)) orderedNavItems.push(n);
   const showSettingsSection = permissions.canViewRolesAccessOption || Boolean(onOpenShareModal);
 
   const handleNavClick = (tabId: ActiveTab) => {
@@ -201,16 +282,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="flex-1 overflow-y-auto overscroll-contain px-2.5 py-2 space-y-2.5">
           {/* Navigation Section */}
           <div>
-            <div className="px-3 pb-1 pt-0.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
-              Operations & Catalog
-            </div>
+            
 
             <nav className="space-y-0.5">
-              {navItems.map((item) => {
+              {orderedNavItems.map((item) => {
                 const Icon = item.icon;
                 const isActive = activeTab === item.id;
 
                 return (
+                  <React.Fragment key={item.id}>
+                  {groupStart[item.id] && (
+                    <div className="px-3 pb-1 pt-3 first:pt-0.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      {groupStart[item.id]}
+                    </div>
+                  )}
                   <button
                     key={item.id}
                     onClick={() => handleNavClick(item.id)}
@@ -261,8 +346,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           {item.badge}
                         </span>
                       )}
+
+                      {item.badgeText && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded-full font-bold font-mono tabular-nums bg-rose-50 text-rose-600 border border-rose-200">
+                          {item.badgeText}
+                        </span>
+                      )}
                     </div>
                   </button>
+                  </React.Fragment>
                 );
               })}
             </nav>

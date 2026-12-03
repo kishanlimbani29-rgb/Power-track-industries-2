@@ -193,11 +193,23 @@ Strict Rules:
   });
 
   if (!isProd) {
+    // Prevent stale cached pages or dev SW registrations from calling import.meta.hot.send when HMR is disabled
+    app.get('/@vite-plugin-pwa/pwa-entry-point-loaded', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.type('application/javascript').send('export default function registerDevSW() {}\n');
+    });
+    app.get('/dev-sw.js', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.type('application/javascript').send(
+        'self.addEventListener("install", () => self.skipWaiting());\n' +
+        'self.addEventListener("activate", (e) => e.waitUntil(self.registration.unregister()));\n'
+      );
+    });
+
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
         hmr: false,
-        ws: { server: httpServer },
       },
       appType: 'spa',
     });
