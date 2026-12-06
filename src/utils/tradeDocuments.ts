@@ -388,6 +388,40 @@ export function customerStatementPdf(params: {
   // Customers see their own bill no. ("1196"), not the app's number (INV-2026-0044).
   const ref = billRefMapper(params.rows.map((r) => r.sale).filter((s): s is Pick<Sale, 'invoiceNumber' | 'lines' | 'notes'> => Boolean(s)));
   const rows = params.rows.map((r) => toLedgerRow(r, (t) => ref(t, 'words'))).filter((r): r is LedgerRow => r !== null);
+  return ledgerStatementPdf(params.customerName, rows);
+}
+
+/** One line of a supplier statement. Purchases are Credit (you owe more), payments and returns are Debit. */
+export interface SupplierStatementRow {
+  date: string; // YYYY-MM-DD or ISO; empty for the opening balance
+  docNo: string; // supplier's own bill no.
+  type: string; // Purc, Pymt, PRet, Rcpt
+  account: string;
+  notes: string[];
+  items: { name: string; quantity: number; rate: number; amount: number }[];
+  credit: number;
+  debit: number;
+  /** Running balance, + = you owe the supplier */
+  owed: number;
+}
+
+export function supplierStatementPdf(params: { supplierName: string; rows: SupplierStatementRow[] }): Blob {
+  const rows: LedgerRow[] = params.rows.map((r) => ({
+    date: r.date,
+    docNo: r.docNo,
+    type: r.type,
+    account: r.account,
+    notes: r.notes,
+    items: r.items.map((i) => ({ ...i, discountPct: 0 })),
+    credit: r.credit,
+    debit: r.debit,
+    balanceAfter: -r.owed, // shown as CR when you owe the supplier
+  }));
+  return ledgerStatementPdf(params.supplierName, rows);
+}
+
+function ledgerStatementPdf(customerName: string, rows: LedgerRow[]): Blob {
+  const params = { customerName };
   const pdf = new PdfDoc();
   pdf.pageNumbers = false; // "Page : n" is printed at the top of each page instead
 

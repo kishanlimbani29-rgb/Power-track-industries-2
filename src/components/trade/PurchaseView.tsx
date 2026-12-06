@@ -14,6 +14,7 @@ import {
   PackageCheck,
   Pencil,
   ChevronRight,
+  FileText,
   MoreVertical,
   X,
 } from 'lucide-react';
@@ -24,7 +25,8 @@ import { customerNameKey } from './customerKhata';
 import { PartyInfo, Purchase, PurchaseReturn } from '../../types/inventory';
 import { getItemQuantity } from '../../utils/itemResolver';
 import { calcLine, formatINR, formatINRShort, GST_RATES, moneyPosition, round2, sumLines, todayISODate, weightedAverageCost } from '../../utils/tradeMath';
-import { purchaseOrderPdf, purchaseReturnPdf } from '../../utils/tradeDocuments';
+import { purchaseOrderPdf, purchaseReturnPdf, supplierStatementPdf, SupplierStatementRow } from '../../utils/tradeDocuments';
+import { shareOrDownloadPdf } from '../../utils/tradePdf';
 import { downloadExcelFile } from '../../utils/fileDownload';
 import { formatShortDate } from '../../utils/numberFormat';
 import { canChangeEntry, formatLockReason } from '../../utils/changeWindow';
@@ -2385,6 +2387,7 @@ type SupRow = {
   paid: number | null;
   purchaseId?: string;
   bal: number;
+  stmt: Omit<SupplierStatementRow, 'date' | 'credit' | 'debit' | 'owed'>;
 };
 
 const SupplierAccountPage: React.FC<{
@@ -2410,11 +2413,18 @@ const SupplierAccountPage: React.FC<{
         id: `bill-${p.id}`,
         ts: /^\d{4}-\d{2}-\d{2}$/.test(bd) ? `${bd}T00:00:00` : bd,
         date: bd,
-        detail: p.poNumber + (billNo ? ` · Bill ${billNo}` : ''),
+        detail: billNo ? `Bill ${billNo}` : p.poNumber,
         sub: p.lines.map((l) => `${l.itemName} × ${l.quantity}`).join(', '),
         bill: p.grandTotal || 0,
         paid: null,
         purchaseId: p.id,
+        stmt: {
+          docNo: billNo || '',
+          type: 'Purc',
+          account: 'Purchase A/c.',
+          notes: [],
+          items: p.lines.map((l) => ({ name: l.itemName, quantity: l.quantity, rate: l.rate, amount: l.amount })),
+        },
       });
       for (const pay of p.payments || []) {
         ev.push({
@@ -2422,9 +2432,16 @@ const SupplierAccountPage: React.FC<{
           ts: pay.date && pay.date.length === 10 ? `${pay.date}T12:00:00` : pay.date || p.createdAt,
           date: pay.date || p.createdAt,
           detail: `Payment · ${(pay.mode || 'cash').toUpperCase()}`,
-          sub: p.poNumber + (pay.note ? ` · ${pay.note}` : ''),
+          sub: (billNo ? `Bill ${billNo}` : p.poNumber) + (pay.note ? ` · ${pay.note}` : ''),
           bill: null,
           paid: pay.amount || 0,
+          stmt: {
+            docNo: '',
+            type: 'Pymt',
+            account: `${({ cash: 'Cash', upi: 'UPI', bank: 'Bank', cheque: 'Cheque' } as Record<string, string>)[pay.mode || 'cash'] || 'Cash'} Account`,
+            notes: billNo ? [`Against Bill ${billNo}${pay.note ? ` · ${pay.note}` : ''}`] : pay.note ? [pay.note] : [],
+            items: [],
+          },
         });
       }
       for (const rf of p.refunds || []) {
@@ -2433,9 +2450,10 @@ const SupplierAccountPage: React.FC<{
           ts: rf.date && rf.date.length === 10 ? `${rf.date}T12:00:00` : rf.date || p.createdAt,
           date: rf.date || p.createdAt,
           detail: `Refund received · ${(rf.mode || 'cash').toUpperCase()}`,
-          sub: p.poNumber,
+          sub: billNo ? `Bill ${billNo}` : p.poNumber,
           bill: rf.amount || 0,
           paid: null,
+          stmt: { docNo: '', type: 'Rcpt', account: 'Refund received', notes: billNo ? [`Against Bill ${billNo}`] : [], items: [] },
         });
       }
     }
@@ -2448,6 +2466,13 @@ const SupplierAccountPage: React.FC<{
         sub: r.lines.map((l: any) => `${l.itemName} × ${l.quantity}`).join(', '),
         bill: null,
         paid: r.total || 0,
+        stmt: {
+          docNo: r.returnNumber,
+          type: 'PRet',
+          account: 'Purchase Return',
+          notes: [],
+          items: r.lines.map((l: any) => ({ name: l.itemName, quantity: l.quantity, rate: l.rate || 0, amount: l.amount || (l.rate || 0) * l.quantity })),
+        },
       });
     }
     if (Math.abs(supplier.openingDue) > 0.009) {
@@ -2459,6 +2484,7 @@ const SupplierAccountPage: React.FC<{
         sub: supplier.openingDue < 0 ? 'Cr · you owe' : 'Db · supplier owes you',
         bill: supplier.openingDue < 0 ? -supplier.openingDue : null,
         paid: supplier.openingDue > 0 ? supplier.openingDue : null,
+        stmt: { docNo: '', type: '', account: 'Opening Balance', notes: [], items: [] },
       });
     }
     ev.sort((a, b) => new Date(a.ts).getTime() - new Date(b.ts).getTime());
@@ -2473,6 +2499,28 @@ const SupplierAccountPage: React.FC<{
   const toPay = Math.round((live.reduce((a, p) => a + moneyPosition(p).balance, 0) - supplier.openingDue) * 100) / 100;
   const totalPaid = live.reduce((a, p) => a + moneyPosition(p).netPaid, 0);
   const hasPhone = (supplier.phone || '').replace(/\D/g, '').length >= 6;
+  const [sharing, setSharing] = useState(false);
+  const shareStatement = async () => {
+    if (sharing) return;
+    setSharing(true);
+    try {
+      const blob = supplierStatementPdf({
+        supplierName: supplier.name,
+        rows: rows.map((r) => ({
+          ...r.stmt,
+          date: r.date,
+          credit: r.bill || 0,
+          debit: r.paid || 0,
+          owed: r.bal,
+        })),
+      });
+      await shareOrDownloadPdf(blob, `Statement_${supplier.name.replace(/\s+/g, '_') || 'Supplier'}.pdf`, `${supplier.name} — Statement`, 'share');
+    } catch {
+      /* cancelled or failed share: nothing to do */
+    } finally {
+      setSharing(false);
+    }
+  };
 
   return (
     <div className="space-y-3">
@@ -2571,6 +2619,20 @@ const SupplierAccountPage: React.FC<{
           </div>
         )}
       </div>
+
+      {rows.length > 0 && (
+        <div className="flex justify-center pt-1">
+          <button
+            type="button"
+            onClick={shareStatement}
+            disabled={sharing}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold text-sky-700 bg-sky-50 hover:bg-sky-100 border border-sky-200 transition cursor-pointer active:scale-95 disabled:opacity-50"
+          >
+            <FileText className="w-4 h-4" />
+            <span>{sharing ? 'Creating PDF…' : 'Share statement'}</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 };
