@@ -4,6 +4,67 @@ import { moneyPosition } from './tradeMath';
 
 const BUSINESS = 'Power Track Industries (PTI)';
 
+// ---------------------------------------------------------------------------
+// The bill no. customers see is the one typed in the "Memo / Bill No" box (kept in the sale's notes,
+// e.g. "Memo / Bill No: 1269 • Bill Date: 2026-12-02"). The app's own number (INV-2026-0001) stays
+// inside the app and is not printed on bills or statements.
+// ---------------------------------------------------------------------------
+const noteParts = (notes?: string | null) =>
+  String(notes || '').split(' • ').map((p) => p.trim()).filter(Boolean);
+
+/** The customer's bill no. ("1269"), or '' if none was typed. */
+export function saleBillNumber(s: { notes?: string | null }): string {
+  for (const p of noteParts(s.notes)) if (p.startsWith('Memo / Bill No:')) return p.slice('Memo / Bill No:'.length).trim();
+  return '';
+}
+
+/** Bill date typed on the sale (YYYY-MM-DD), or ''. */
+function saleBillDate(s: { notes?: string | null }): string {
+  for (const p of noteParts(s.notes)) {
+    if (p.startsWith('Bill Date:')) {
+      const d = p.slice('Bill Date:'.length).trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(d)) return d;
+    }
+  }
+  return '';
+}
+
+/** The sale's notes without the bill no. and bill date (those are printed at the top of the bill). */
+function saleOtherNotes(s: { notes?: string | null }): string {
+  return noteParts(s.notes)
+    .filter((p) => !p.startsWith('Memo / Bill No:') && !p.startsWith('Bill Date:'))
+    .join(' • ');
+}
+
+/** File name of the bill PDF, e.g. "Bill 1269 - Dineshbhai Shalby.pdf". */
+export function saleInvoiceFileName(s: Pick<Sale, 'notes' | 'createdAt' | 'customer'>): string {
+  const no = saleBillNumber(s);
+  const name = (s.customer?.name || 'Customer').trim();
+  return no ? `Bill ${no} - ${name}.pdf` : `Bill - ${name} - ${pdfDate(saleBillDate(s) || s.createdAt)}.pdf`;
+}
+
+/** Share title of the bill PDF, e.g. "Bill 1269". */
+export function saleInvoiceTitle(s: Pick<Sale, 'notes' | 'customer'>): string {
+  const no = saleBillNumber(s);
+  return no ? `Bill ${no}` : `Bill for ${s.customer?.name || 'customer'}`;
+}
+
+/**
+ * Swaps app numbers (INV-2026-0044) in a text for the customer's bill no.
+ * 'hash' (app screens): "#1196", or the app number if the bill has no bill no.
+ * 'words' (PDFs): "Bill No. 1196", or "bill" if the bill has no bill no.
+ */
+export function billRefMapper(sales: { invoiceNumber: string; notes?: string | null }[]) {
+  const nos = new Map<string, string>();
+  for (const s of sales) if (s && s.invoiceNumber) nos.set(s.invoiceNumber, saleBillNumber(s));
+  return (text: string | null | undefined, style: 'hash' | 'words' = 'hash'): string =>
+    String(text ?? '').replace(/INV-\d{4}-\d{4,}/g, (inv) => {
+      const no = nos.get(inv);
+      if (no) return style === 'hash' ? `#${no}` : `Bill No. ${no}`;
+      return style === 'hash' ? inv : 'bill';
+    });
+}
+
 function header(pdf: PdfDoc, title: string, number: string, date: string, refLine = `No. ${number}`) {
   pdf.text(pdf.left, pdf.y + 20, BUSINESS, 20, { bold: true });
   pdf.text(pdf.right, pdf.y + 14, title, 13, { bold: true, align: 'right' });
@@ -43,7 +104,20 @@ function footer(pdf: PdfDoc, lines: string[]) {
 
 export function saleInvoicePdf(sale: Sale): Blob {
   const pdf = new PdfDoc();
-  header(pdf, 'SALE INVOICE', sale.invoiceNumber, pdfDate(sale.createdAt));
+  // Customers see their own bill no. and bill date. The app's number (INV-...) is not printed.
+  const billNo = saleBillNumber(sale);
+  const billDate = pdfDate(saleBillDate(sale) || sale.createdAt);
+  pdf.text(pdf.left, pdf.y + 20, BUSINESS, 20, { bold: true });
+  pdf.text(pdf.right, pdf.y + 14, 'SALE INVOICE', 13, { bold: true, align: 'right' });
+  if (billNo) {
+    pdf.text(pdf.right, pdf.y + 30, `Bill No. ${billNo}`, 10, { align: 'right' });
+    pdf.text(pdf.right, pdf.y + 44, `Date: ${billDate}`, 10, { align: 'right', gray: true });
+  } else {
+    pdf.text(pdf.right, pdf.y + 30, `Date: ${billDate}`, 10, { align: 'right', gray: true });
+  }
+  pdf.y += 56;
+  pdf.line(pdf.left, pdf.y, pdf.right, pdf.y, 1.2, false);
+  pdf.gap(14);
   const extra: string[] = [];
   if (sale.vehicleNumber) extra.push(`Vehicle: ${sale.vehicleNumber}`);
   if (sale.trackingNumber) extra.push(`LR / Tracking: ${sale.trackingNumber}`);
@@ -76,7 +150,7 @@ export function saleInvoicePdf(sale: Sale): Blob {
   rows.push({ label: pos.balance >= 0 ? 'Balance due' : 'Refund due', value: pdfMoney(Math.abs(pos.balance)), bold: true });
   pdf.totals(rows);
   footer(pdf, [
-    sale.notes ? `Notes: ${sale.notes}` : '',
+    saleOtherNotes(sale) ? `Notes: ${saleOtherNotes(sale)}` : '',
     'Goods once sold are subject to the terms agreed with the customer. This is a computer-generated invoice.',
   ].filter(Boolean));
   return pdf.toBlob();
@@ -185,7 +259,7 @@ export interface StatementSourceRow {
   billAmount: number | null;
   paidAmount: number | null;
   balanceAfter: number;
-  sale?: Pick<Sale, 'invoiceNumber' | 'lines'>;
+  sale?: Pick<Sale, 'invoiceNumber' | 'lines' | 'notes'>;
   salesReturn?: Pick<SalesReturn, 'returnNumber' | 'invoiceNumber' | 'lines' | 'reason'>;
   paymentEntry?: { mode?: string; note?: string };
   advance?: { mode?: string; note?: string };
@@ -234,7 +308,7 @@ function ledgerItems(lines?: { itemName: string; quantity: number; rate: number;
   });
 }
 
-function toLedgerRow(r: StatementSourceRow): LedgerRow | null {
+function toLedgerRow(r: StatementSourceRow, ref: (text: string) => string): LedgerRow | null {
   const base: LedgerRow = {
     date: r.date,
     docNo: '',
@@ -251,7 +325,7 @@ function toLedgerRow(r: StatementSourceRow): LedgerRow | null {
     case 'advance_use':
       return null; // no money moves here: the advance was credited when it was received
     case 'bill':
-      return { ...base, docNo: r.sale?.invoiceNumber || '', type: 'Sale', account: 'Sales A/c.', items: ledgerItems(r.sale?.lines) };
+      return { ...base, docNo: r.sale ? saleBillNumber(r.sale) : '', type: 'Sale', account: 'Sales A/c.', items: ledgerItems(r.sale?.lines) };
     case 'return': {
       const ret = r.salesReturn;
       return {
@@ -259,18 +333,18 @@ function toLedgerRow(r: StatementSourceRow): LedgerRow | null {
         docNo: ret?.returnNumber || '',
         type: 'SRet',
         account: 'Sales Return',
-        notes: ret ? [`Against ${ret.invoiceNumber}${ret.reason ? ` · ${ret.reason}` : ''}`] : r.subDetail ? [r.subDetail] : [],
+        notes: ret ? [ref(`Against ${ret.invoiceNumber}${ret.reason ? ` · ${ret.reason}` : ''}`)] : r.subDetail ? [ref(r.subDetail)] : [],
         items: ledgerItems(ret?.lines),
       };
     }
     case 'payment':
-      return { ...base, type: pay.type, account: pay.account, notes: r.subDetail ? [`Against ${r.subDetail}`] : [] };
+      return { ...base, type: pay.type, account: pay.account, notes: r.subDetail ? [ref(`Against ${r.subDetail}`)] : [] };
     case 'advance':
       return { ...base, type: pay.type, account: pay.account, notes: [`Advance${r.advance?.note ? ` · ${r.advance.note}` : ''}`] };
     case 'refund':
-      return { ...base, type: 'Pymt', account: pay.account, notes: [`Refund${r.subDetail ? ` against ${r.subDetail}` : ''}`] };
+      return { ...base, type: 'Pymt', account: pay.account, notes: [ref(`Refund${r.subDetail ? ` against ${r.subDetail}` : ''}`)] };
     default:
-      return { ...base, notes: r.subDetail ? [r.subDetail] : [] };
+      return { ...base, account: ref(r.detail), notes: r.subDetail ? [ref(r.subDetail)] : [] };
   }
 }
 
@@ -309,7 +383,9 @@ export function customerStatementPdf(params: {
   /** Khata rows in the same order as on screen: oldest first. */
   rows: StatementSourceRow[];
 }): Blob {
-  const rows = params.rows.map(toLedgerRow).filter((r): r is LedgerRow => r !== null);
+  // Customers see their own bill no. ("1196"), not the app's number (INV-2026-0044).
+  const ref = billRefMapper(params.rows.map((r) => r.sale).filter((s): s is Pick<Sale, 'invoiceNumber' | 'lines' | 'notes'> => Boolean(s)));
+  const rows = params.rows.map((r) => toLedgerRow(r, (t) => ref(t, 'words'))).filter((r): r is LedgerRow => r !== null);
   const pdf = new PdfDoc();
   pdf.pageNumbers = false; // "Page : n" is printed at the top of each page instead
 

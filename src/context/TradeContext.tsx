@@ -288,7 +288,7 @@ function friendly(err: any, fallback: string): Error {
   if (/offline|network|unavailable/i.test(msg)) {
     return new Error('No internet connection — nothing was saved. Please try again.');
   }
-  if (/permission|insufficient/i.test(msg)) {
+  if (/permission|insufficient/i.test(msg) && !/\(step \d/.test(msg)) {
     return new Error('You do not have permission to do this. Ask the Admin to check your role switches.');
   }
   return new Error(msg || fallback);
@@ -1093,10 +1093,16 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       } catch (firstErr: any) {
         // A big bill can go over Firestore's limit of 20 rule look-ups per save for non-owner roles.
         // Then save in small steps: the bill first, then take stock out one item at a time.
-        if (firstErr?.code !== 'permission-denied' || input.lines.length < 2) throw firstErr;
-        const saved = await runSaleTx(false);
+        if (firstErr?.code !== 'permission-denied') throw firstErr;
+        let saved: Sale;
+        try {
+          saved = await runSaleTx(false);
+        } catch (e2: any) {
+          throw new Error(`Blocked by database rules (step 2: saving the bill itself). Code: ${e2?.code || e2?.message || 'unknown'}`);
+        }
         savedSale = saved;
         for (const line of saved.lines) {
+          try {
           await runTransaction(db, async (tx) => {
             const ref = doc(db, 'items', line.itemId);
             const snap = await tx.get(ref);
@@ -1114,6 +1120,9 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             });
             movement(tx, item, 'out', line.quantity, prev, next, reason, saleRef.id, now, movRefs.get(line.itemId));
           });
+          } catch (e3: any) {
+            throw new Error(`Bill ${saved.invoiceNumber} saved, but stock for ${line.itemName} was blocked (step 3). Code: ${e3?.code || e3?.message || 'unknown'}`);
+          }
         }
       }
       confirmTradeOp(opId, { addedSales: [savedSale] });

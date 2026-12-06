@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { InventoryItem, StockMovement, StockMovementType } from '../types/inventory';
 import { useInventory } from '../context/InventoryContext';
+import { useTrade } from '../context/TradeContext';
 import { useAuth } from '../context/AuthContext';
 import { downloadExcelFile, downloadCSVFile } from '../utils/fileDownload';
 import { resizeProductPhoto } from '../utils/photoResizer';
@@ -71,6 +72,7 @@ export const ProductDetailHistoryView: React.FC<ProductDetailHistoryViewProps> =
   const { permissions, role, realUserUid } = useAuth();
   const { deleteItem, getFullItemPhoto, saveItemPhoto, removeItemPhoto, recipes, pendingMovements } = useInventory();
   const { removeManualMovement, showActionToast } = useInventory();
+  const { sales, purchases, salesReturns, purchaseReturns } = useTrade();
   const [removeTarget, setRemoveTarget] = useState<StockMovement | null>(null);
   const [isRemoving, setIsRemoving] = useState(false);
   const [removeError, setRemoveError] = useState<string | null>(null);
@@ -206,7 +208,7 @@ export const ProductDetailHistoryView: React.FC<ProductDetailHistoryViewProps> =
   }, [item.id, recipes]);
 
   // Merge optimistic pending movements for this item with Firestore snapshot movements (dedupe by id)
-  const mergedItemMovements = useMemo(() => {
+  const mergedItemMovementsEntryOrder = useMemo(() => {
     const pendingForItem = pendingMovements.filter((m) => m.itemId === item.id);
     if (pendingForItem.length === 0) return rawItemMovements;
     const byId = new Map<string, StockMovement>();
@@ -220,6 +222,62 @@ export const ProductDetailHistoryView: React.FC<ProductDetailHistoryViewProps> =
     }
     return Array.from(byId.values());
   }, [rawItemMovements, pendingMovements, item.id]);
+
+  // Ledger dates follow the business date, not the day the entry was typed:
+  // sales -> bill date, purchases -> bill date, returns -> return date.
+  // Production, adjustments and everything else keep the entry date.
+  // Running balances are recalculated in the new date order; the entry day is kept in enteredAt.
+  const mergedItemMovements = useMemo(() => {
+    const base = mergedItemMovementsEntryOrder;
+    if (base.length === 0) return base;
+    const toMap = (arr: any[] | undefined) => {
+      const mp = new Map<string, any>();
+      (arr || []).forEach((x) => mp.set(x.id, x));
+      return mp;
+    };
+    const saleById = toMap(sales as any[]);
+    const purchaseById = toMap(purchases as any[]);
+    const salesReturnById = toMap(salesReturns as any[]);
+    const purchaseReturnById = toMap(purchaseReturns as any[]);
+    const validDay = (v: any): string | null =>
+      typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : null;
+    const billDay = (notes?: string): string | null => {
+      const mt = /Bill Date:\s*(\d{4}-\d{2}-\d{2})/.exec(notes || '');
+      return mt ? mt[1] : null;
+    };
+    let changed = false;
+    const withDate = base.map((mv) => {
+      const ref = mv.referenceId;
+      const why = mv.reason || '';
+      let day: string | null = null;
+      if (ref) {
+        if (/^(Sales return |Edited sales return )/.test(why)) day = validDay(salesReturnById.get(ref)?.date);
+        else if (/^(Purchase return |Edited purchase return )/.test(why)) day = validDay(purchaseReturnById.get(ref)?.date);
+        else if (/^(Sale |Edited sale )/.test(why)) day = billDay(saleById.get(ref)?.notes);
+        else if (/^(Purchase |Edited purchase )/.test(why)) day = validDay(purchaseById.get(ref)?.receipts?.[0]?.billDate);
+      }
+      if (!day) return mv;
+      const o = new Date(mv.timestamp);
+      if (isNaN(o.getTime())) return mv;
+      const [y, mo, d] = day.split('-').map(Number);
+      const eff = new Date(y, mo - 1, d, o.getHours(), o.getMinutes(), o.getSeconds(), o.getMilliseconds());
+      if (eff.toDateString() === o.toDateString()) return mv;
+      changed = true;
+      return { ...mv, timestamp: eff.toISOString(), enteredAt: mv.timestamp } as StockMovement;
+    });
+    if (!changed) return base;
+    const byTime = (a: StockMovement, b: StockMovement) =>
+      new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime();
+    const deltaById = new Map<string, number>();
+    base.forEach((mv) => deltaById.set(mv.id, Number(mv.newQuantity) - Number(mv.previousQuantity)));
+    const firstByEntry = [...base].sort(byTime)[0];
+    let running = Number(firstByEntry.previousQuantity);
+    return [...withDate].sort(byTime).map((mv) => {
+      const prev = running;
+      running = Math.round((running + (deltaById.get(mv.id) || 0)) * 1000) / 1000;
+      return { ...mv, previousQuantity: prev, newQuantity: running } as StockMovement;
+    });
+  }, [mergedItemMovementsEntryOrder, sales, purchases, salesReturns, purchaseReturns]);
 
   // Sort chronologically (oldest first) to compute opening balances accurately
   const sortedMovementsAsc = useMemo(() => {
@@ -1215,6 +1273,11 @@ export const ProductDetailHistoryView: React.FC<ProductDetailHistoryViewProps> =
                             <div className="text-[10px] text-slate-500 leading-snug mt-0.5 line-clamp-2 break-words">
                               {detail.line2}
                             </div>
+                            {(m as any).enteredAt && (
+                              <div className="text-[10px] text-amber-600 leading-snug mt-0.5">
+                                Entered {formatShortDate(new Date((m as any).enteredAt))}
+                              </div>
+                            )}
                           </div>
 
                           {/* Mobile merged QTY column */}

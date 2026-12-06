@@ -13,7 +13,6 @@ import {
   Camera,
   Pencil,
   MoreVertical,
-  ChevronRight,
   BatteryCharging,
   Receipt,
   UserPlus,
@@ -32,13 +31,13 @@ import {
   sumLines,
   todayISODate,
 } from '../../utils/tradeMath';
-import { saleInvoicePdf, salesReturnPdf } from '../../utils/tradeDocuments';
+import { saleInvoiceFileName, saleInvoicePdf, saleInvoiceTitle, salesReturnPdf } from '../../utils/tradeDocuments';
 import { downloadExcelFile } from '../../utils/fileDownload';
-import { formatShortDate, formatTime12h } from '../../utils/numberFormat';
+import { formatShortDate } from '../../utils/numberFormat';
 import { canChangeEntry, formatLockReason } from '../../utils/changeWindow';
 import { NewSalePage } from './NewSalePage';
 import { buildCustomerAccounts, CustomerAccount, customerNameKey, customerPhoneKey, getCustomerKey } from './customerKhata';
-import { CustomerAccountPage, getInitials } from './CustomerAccountPage';
+import { CustomerAccountPage } from './CustomerAccountPage';
 import { ReceivePaymentsPage } from './ReceivePaymentsPage';
 import { BatteryCheckView } from './BatteryCheckView';
 import {
@@ -71,6 +70,18 @@ type SalesTab = 'invoices' | 'customers';
 type StatusFilter = 'all' | 'unpaid' | 'part_paid' | 'paid' | 'cancelled' | 'returns';
 type PeriodFilter = 'today' | '7d' | '30d' | 'this_month' | 'last_month' | 'all' | 'custom';
 type CustomerSort = 'balance_due' | 'name' | 'total_bought' | 'last_sale';
+
+// Customers page: remember the last sort the user picked on this device.
+const CUSTOMER_SORT_KEY = 'pt_customers_sort';
+const CUSTOMER_SORTS: CustomerSort[] = ['balance_due', 'name', 'total_bought', 'last_sale'];
+const readSavedCustomerSort = (): CustomerSort => {
+  try {
+    const v = localStorage.getItem(CUSTOMER_SORT_KEY);
+    return v && (CUSTOMER_SORTS as string[]).includes(v) ? (v as CustomerSort) : 'balance_due';
+  } catch {
+    return 'balance_due';
+  }
+};
 
 type SaleFeedEntry =
   | { type: 'sale'; data: Sale; timestamp: string; dayKey: string }
@@ -113,18 +124,6 @@ const formatDayHeading = (dayKey: string, todayKey: string, yesterdayKey: string
   return formatShortDate(d, true).toUpperCase();
 };
 
-const formatTimeShort = (iso?: string): string => {
-  if (!iso || iso.length === 10) return '';
-  return formatTime12h(iso);
-};
-
-const formatItemPreview = (lines: { itemName: string; quantity: number }[]): string => {
-  if (!lines || lines.length === 0) return '';
-  const head = lines.slice(0, 2).map((l) => `${l.itemName} × ${l.quantity}`).join(', ');
-  const more = lines.length > 2 ? ` +${lines.length - 2}` : '';
-  return head + more;
-};
-
 const fmtMoney = (n: number): string => {
   const v = round2(n);
   return formatINR(v, v % 1 !== 0);
@@ -151,7 +150,7 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
   const [visibleCount, setVisibleCount] = useState(50);
 
   // Customers tab sort & active Customer Account view
-  const [customerSort, setCustomerSort] = useState<CustomerSort>('balance_due');
+  const [customerSort, setCustomerSort] = useState<CustomerSort>(readSavedCustomerSort);
   const [selectedCustomerKey, setSelectedCustomerKey] = useState<string | null>(null);
 
   // Full-page New/Edit Sale, Battery Check & Modals / Sheets
@@ -459,9 +458,13 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
         })
         .reduce((acc, r) => acc + (r.total || 0), 0)
     );
+    const collected = round2(
+      liveSales.reduce((acc, s) => acc + Math.max(0, (s.amountPaid || 0) - (s.refundedTotal || 0)), 0)
+    );
     return {
       total,
       invoices: liveSales.length,
+      collected,
       unpaid,
       returns: returnsSum,
     };
@@ -634,8 +637,8 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
           )}
           <PdfButtons
             build={() => saleInvoicePdf(s)}
-            fileName={`${s.invoiceNumber}.pdf`}
-            title={`Invoice ${s.invoiceNumber}`}
+            fileName={saleInvoiceFileName(s)}
+            title={saleInvoiceTitle(s)}
             onError={(m) => toast.show('PDF failed', m, true)}
           />
           {canEditThis && billAllowed && (
@@ -755,9 +758,10 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
             }
             pdf={
               <PdfButtons
+                iconOnly
                 build={() => saleInvoicePdf(detail)}
-                fileName={`${detail.invoiceNumber}.pdf`}
-                title={`Invoice ${detail.invoiceNumber}`}
+                fileName={saleInvoiceFileName(detail)}
+                title={saleInvoiceTitle(detail)}
                 onError={(m) => toast.show('PDF failed', m, true)}
               />
             }
@@ -1107,7 +1111,7 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
             </div>
           )}
 
-          {/* Day-Grouped Invoice Rows */}
+          {/* Compact bill list: Bill · Party · Amount, grouped by day */}
           {dayGroups.length === 0 ? (
             <Empty
               text={
@@ -1119,124 +1123,99 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
               }
             />
           ) : (
-            <div className="space-y-3">
+            <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
+              {/* Column headings */}
+              <div
+                className="grid gap-2 items-center px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-bold tracking-wider text-slate-500"
+                style={BILL_ROW_GRID}
+              >
+                <span>BILL</span>
+                <span>PARTY</span>
+                <span className="text-right">AMOUNT</span>
+              </div>
+
               {dayGroups.map((grp) => {
                 const countParts: string[] = [];
                 if (grp.invoiceCount > 0) {
-                  countParts.push(`${grp.invoiceCount} ${grp.invoiceCount === 1 ? 'INVOICE' : 'INVOICES'}`);
+                  countParts.push(grp.invoiceCount + ' ' + (grp.invoiceCount === 1 ? 'bill' : 'bills'));
                 }
                 if (grp.returnCount > 0) {
-                  countParts.push(`${grp.returnCount} ${grp.returnCount === 1 ? 'RETURN' : 'RETURNS'}`);
+                  countParts.push(grp.returnCount + ' ' + (grp.returnCount === 1 ? 'return' : 'returns'));
                 }
 
                 return (
-                  <div
-                    key={grp.dayKey}
-                    className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs"
-                  >
-                    {/* Grey Day Header */}
-                    <div className="px-3.5 py-2 bg-slate-100/90 border-b border-slate-200 flex items-center justify-between gap-2 text-[11px] font-bold tracking-wide text-slate-600">
-                      <span className="truncate">
-                        {grp.label} · {countParts.join(' · ') || '0 INVOICES'}
+                  <div key={grp.dayKey}>
+                    {/* Day header: date · count on the left, total · due on the right (wraps instead of cutting off) */}
+                    <div className="px-3.5 py-1.5 bg-indigo-50 border-b border-indigo-100 flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-xs">
+                      <span className="font-bold text-indigo-800">
+                        {grp.label} · {countParts.join(' · ') || '0 bills'}
                       </span>
-                      <span className="shrink-0 font-mono tabular-nums text-slate-800">
-                        {fmtMoney(grp.total)}
+                      <span className="tabular-nums text-slate-700">
+                        <span className="font-bold">{fmtMoney(grp.total)}</span>
                         {grp.due > 0.009 && (
-                          <span className="text-rose-600"> · DUE {fmtMoney(grp.due)}</span>
+                          <span className="text-rose-700 font-semibold"> · due {fmtMoney(grp.due)}</span>
                         )}
                       </span>
                     </div>
 
-                    {/* Compact Rows */}
+                    {/* One line per bill */}
                     <div className="divide-y divide-slate-100">
                       {grp.entries.map((entry) => {
                         if (entry.type === 'return') {
                           const r = entry.data;
-                          const itemPreview = formatItemPreview(r.lines);
-                          const timeStr = formatTimeShort(r.createdAt);
                           return (
                             <button
-                              key={`ret-${r.id}`}
+                              key={'ret-' + r.id}
                               type="button"
                               onClick={() => setReturnDetail(r)}
-                              className="w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
+                              className="w-full text-left grid gap-2 items-center px-3.5 py-1.5 min-h-[44px] hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
+                              style={BILL_ROW_GRID}
                             >
-                              <div className="min-w-0 flex-1">
-                                <div className="text-sm font-bold text-slate-900 truncate">
-                                  {r.customerName}
-                                </div>
-                                <div className="text-[11px] text-slate-500 truncate mt-0.5">
-                                  {[r.returnNumber, timeStr || `vs ${r.invoiceNumber}`, itemPreview]
-                                    .filter(Boolean)
-                                    .join(' · ')}
-                                </div>
-                              </div>
-                              <div className="text-right shrink-0 flex flex-col items-end gap-1">
-                                <div className="text-sm font-bold font-mono tabular-nums text-slate-900">
-                                  {fmtMoney(r.total)}
-                                </div>
-                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-50 text-purple-700 border border-purple-200">
-                                  Return
-                                </span>
-                              </div>
+                              <span className="text-[11px] font-bold text-purple-700">Return</span>
+                              <span className="text-sm font-semibold text-slate-900 leading-snug" style={CLAMP_2_LINES}>
+                                {r.customerName}
+                              </span>
+                              <span className="text-sm font-bold font-mono tabular-nums text-purple-700 text-right whitespace-nowrap">
+                                −{fmtMoney(r.total)}
+                              </span>
                             </button>
                           );
                         }
 
                         const s = entry.data;
-                        const pos = moneyPosition(s);
-                        const timeStr = formatTimeShort(s.createdAt);
-                        const itemPreview = formatItemPreview(s.lines);
-
-                        let chipLabel = 'Paid';
-                        let chipClass = 'bg-emerald-50 text-emerald-700 border-emerald-200';
-                        if (s.status === 'cancelled') {
-                          chipLabel = 'Cancelled';
-                          chipClass = 'bg-slate-100 text-slate-600 border-slate-200';
-                        } else if (pos.status === 'unpaid') {
-                          chipLabel = 'Unpaid';
-                          chipClass = 'bg-rose-50 text-rose-700 border-rose-200';
-                        } else if (pos.status === 'partly_paid') {
-                          chipLabel = 'Part paid';
-                          chipClass = 'bg-amber-50 text-amber-700 border-amber-200';
-                        } else if (pos.status === 'refund_due') {
-                          chipLabel = 'Refund due';
-                          chipClass = 'bg-amber-50 text-amber-700 border-amber-200';
-                        }
-
+                        const billNo = saleBillNo(s);
+                        const cancelled = s.status === 'cancelled';
                         return (
                           <button
                             key={s.id}
                             type="button"
                             onClick={() => setDetailId(s.id)}
-                            className="w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
+                            title={cancelled ? 'Cancelled' : undefined}
+                            className="w-full text-left grid gap-2 items-center px-3.5 py-1.5 min-h-[44px] hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
+                            style={BILL_ROW_GRID}
                           >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5 min-w-0">
-                                {saleBillNo(s) && (
-                                  <span className="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200 text-[11px] font-bold font-mono tabular-nums">
-                                    #{saleBillNo(s)}
-                                  </span>
-                                )}
-                                <div className="text-sm font-bold text-slate-900 truncate">
-                                  {s.customer.name}
-                                </div>
-                              </div>
-                              <div className="text-[11px] text-slate-500 truncate mt-0.5">
-                                {[s.invoiceNumber, timeStr, itemPreview].filter(Boolean).join(' · ')}
-                              </div>
-                            </div>
-
-                            <div className="text-right shrink-0 flex flex-col items-end gap-1">
-                              <div className="text-sm font-bold font-mono tabular-nums text-slate-900">
-                                {fmtMoney(s.grandTotal)}
-                              </div>
-                              <span
-                                className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border ${chipClass}`}
-                              >
-                                {chipLabel}
-                              </span>
-                            </div>
+                            <span
+                              className={
+                                'text-[13px] font-extrabold font-mono tabular-nums leading-tight break-all ' +
+                                (billNo && !cancelled ? 'text-slate-800' : 'text-slate-400')
+                              }
+                            >
+                              {billNo || '—'}
+                            </span>
+                            <span
+                              className={'text-sm font-semibold leading-snug ' + (cancelled ? 'text-slate-400' : 'text-slate-900')}
+                              style={CLAMP_2_LINES}
+                            >
+                              {s.customer.name}
+                            </span>
+                            <span
+                              className={
+                                'text-sm font-bold font-mono tabular-nums text-right whitespace-nowrap ' +
+                                (cancelled ? 'text-slate-400 line-through' : 'text-slate-900')
+                              }
+                            >
+                              {fmtMoney(s.grandTotal)}
+                            </span>
                           </button>
                         );
                       })}
@@ -1260,40 +1239,43 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
             </div>
           )}
 
-          {/* Dark Summary Bar at End for Selected Period */}
-          <div className="bg-slate-900 text-white rounded-2xl p-3.5 grid grid-cols-4 gap-2 text-center shadow-sm">
-            <div className="min-w-0">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Total
+          {/* Totals for the selected period */}
+          <div className="bg-slate-900 text-white rounded-2xl p-3.5 shadow-sm">
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="min-w-0">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Sales
+                </div>
+                <div className="text-xs sm:text-sm font-bold font-mono tabular-nums mt-0.5 truncate">
+                  {fmtMoney(periodSummary.total)}
+                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5">
+                  {periodSummary.invoices} {periodSummary.invoices === 1 ? 'bill' : 'bills'}
+                </div>
               </div>
-              <div className="text-xs sm:text-sm font-bold font-mono tabular-nums mt-0.5 truncate">
-                {fmtMoney(periodSummary.total)}
+              <div className="min-w-0">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Collected
+                </div>
+                <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-emerald-400 mt-0.5 truncate">
+                  {fmtMoney(periodSummary.collected)}
+                </div>
               </div>
-            </div>
-            <div className="min-w-0">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Invoices
-              </div>
-              <div className="text-xs sm:text-sm font-bold font-mono tabular-nums mt-0.5">
-                {periodSummary.invoices}
-              </div>
-            </div>
-            <div className="min-w-0">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Unpaid
-              </div>
-              <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-rose-400 mt-0.5 truncate">
-                {fmtMoney(periodSummary.unpaid)}
-              </div>
-            </div>
-            <div className="min-w-0">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Returns
-              </div>
-              <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-purple-300 mt-0.5 truncate">
-                {fmtMoney(periodSummary.returns)}
+              <div className="min-w-0">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Due
+                </div>
+                <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-rose-400 mt-0.5 truncate">
+                  {fmtMoney(periodSummary.unpaid)}
+                </div>
               </div>
             </div>
+            {periodSummary.returns > 0.009 && (
+              <div className="mt-2.5 pt-2 border-t border-slate-700 flex items-center justify-center gap-2 text-[11px] text-slate-400">
+                <span className="font-semibold uppercase tracking-wider">Returns</span>
+                <span className="font-mono tabular-nums font-bold text-purple-300">{fmtMoney(periodSummary.returns)}</span>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1303,19 +1285,25 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
       ==================================================================== */}
       {activeTab === 'customers' && (
         <div className="space-y-3">
-          {/* Summary: Customers · To collect · Advance held */}
-          <div className="grid grid-cols-3 gap-2">
-            <div className="bg-white rounded-xl border border-slate-200 px-3 py-2 shadow-2xs">
+          {/* Summary: Customers · To collect · Advance */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs grid grid-cols-3 divide-x divide-slate-200 overflow-hidden">
+            <div className="px-2.5 sm:px-3.5 py-2.5 min-w-0">
               <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Customers</div>
-              <div className="text-base font-bold font-mono tabular-nums text-slate-900 mt-0.5">{allCustomers.length}</div>
+              <div className="text-[clamp(13px,4vw,17px)] sm:text-[17px] font-bold tabular-nums text-slate-900 mt-0.5 leading-tight whitespace-nowrap">
+                {allCustomers.length}
+              </div>
             </div>
-            <div className="bg-white rounded-xl border border-slate-200 px-3 py-2 shadow-2xs">
+            <div className="px-2.5 sm:px-3.5 py-2.5 min-w-0">
               <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">To collect</div>
-              <div className="text-base font-bold font-mono tabular-nums text-rose-600 mt-0.5 truncate">{fmtMoney(totalToCollect)}</div>
+              <div className="text-[clamp(13px,4vw,17px)] sm:text-[17px] font-bold tabular-nums text-[#BE123C] mt-0.5 leading-tight whitespace-nowrap">
+                {fmtMoney(totalToCollect)}
+              </div>
             </div>
-            <div className="bg-white rounded-xl border border-slate-200 px-3 py-2 shadow-2xs">
-              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Advance held</div>
-              <div className="text-base font-bold font-mono tabular-nums text-emerald-700 mt-0.5 truncate">{fmtMoney(totalAdvanceHeld)}</div>
+            <div className="px-2.5 sm:px-3.5 py-2.5 min-w-0">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Advance</div>
+              <div className="text-[clamp(13px,4vw,17px)] sm:text-[17px] font-bold tabular-nums text-emerald-700 mt-0.5 leading-tight whitespace-nowrap">
+                {fmtMoney(totalAdvanceHeld)}
+              </div>
             </div>
           </div>
 
@@ -1323,7 +1311,15 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
           <div className="flex items-center justify-between gap-2">
             <select
               value={customerSort}
-              onChange={(e) => setCustomerSort(e.target.value as CustomerSort)}
+              onChange={(e) => {
+                    const v = e.target.value as CustomerSort;
+                    setCustomerSort(v);
+                    try {
+                      localStorage.setItem(CUSTOMER_SORT_KEY, v);
+                    } catch {
+                      // storage blocked: the sort still works for this visit
+                    }
+                  }}
               aria-label="Sort customers"
               className="h-[38px] px-3 text-sm font-semibold bg-white border border-slate-300 rounded-xl text-slate-800 focus:outline-none focus:ring-2 focus:ring-purple-500"
             >
@@ -1344,70 +1340,28 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
             />
           ) : (
             <div className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 overflow-hidden shadow-2xs">
-              {filteredSortedCustomers.map((c) => {
-                let dueNote = '';
-                if (c.balanceDue > 0.009) {
-                  if (c.unpaidBillsCount > 1) {
-                    dueNote = `${c.unpaidBillsCount} bills unpaid`;
-                  } else if (c.oldestUnpaidDays >= 7) {
-                    dueNote = `${c.oldestUnpaidDays} days overdue`;
-                  } else if (c.anyPartPaid) {
-                    dueNote = 'part paid';
-                  } else {
-                    dueNote = '1 bill unpaid';
-                  }
-                }
+              {filteredSortedCustomers.map((c) => (
+                <button
+                  key={c.key}
+                  type="button"
+                  onClick={() => handleOpenCustomer(c.key)}
+                  className="w-full text-left px-4 py-3.5 flex items-center justify-between gap-3 hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
+                >
+                  <span className="min-w-0 flex-1 text-[15px] font-semibold text-slate-900 leading-snug line-clamp-2 [overflow-wrap:anywhere]">
+                    {c.name}
+                  </span>
 
-                return (
-                  <button
-                    key={c.key}
-                    type="button"
-                    onClick={() => handleOpenCustomer(c.key)}
-                    className="w-full text-left px-3.5 py-3 flex items-center gap-3 hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
-                  >
-                    {/* Round Initial Avatar */}
-                    <div className="w-10 h-10 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700 font-bold text-xs flex items-center justify-center shrink-0">
-                      {getInitials(c.name)}
-                    </div>
-
-                    {/* Name + city · bought ₹total */}
-                    <div className="min-w-0 flex-1">
-                      <div className="text-sm font-bold text-slate-900 truncate">{c.name}</div>
-                      <div className="text-xs text-slate-500 truncate mt-0.5">
-                        {c.city ? `${c.city} · ` : ''}
-                        {c.billsCount === 0 && c.advances.length === 0 ? 'No bills yet' : `bought ${fmtMoney(c.totalBought)}`}
-                      </div>
-                    </div>
-
-                    {/* Right: Balance due + red note OR Settled chip + › */}
-                    <div className="flex items-center gap-2 shrink-0">
-                      {c.balanceDue > 0.009 ? (
-                        <div className="text-right">
-                          <div className="text-sm font-bold font-mono tabular-nums text-rose-600">
-                            {fmtMoney(c.balanceDue)}
-                          </div>
-                          <div className="text-[10px] font-semibold text-rose-600">{dueNote}</div>
-                        </div>
-                      ) : c.balanceDue < -0.009 ? (
-                        <div className="text-right">
-                          <div className="text-xs font-bold font-mono tabular-nums text-emerald-700">
-                            Advance {fmtMoney(-c.balanceDue)}
-                          </div>
-                        </div>
-                      ) : c.billsCount === 0 && c.advances.length === 0 ? (
-                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700 text-[11px] font-bold">
-                          New
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-bold">
-                          Settled
-                        </span>
-                      )}
-                      <ChevronRight className="w-4 h-4 text-slate-400" />
-                    </div>
-                  </button>
-                );
-              })}
+                  {c.balanceDue > 0.009 ? (
+                    <span className="text-[16px] font-bold text-[#BE123C] tabular-nums shrink-0 whitespace-nowrap">
+                      {fmtMoney(c.balanceDue)}
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-bold shrink-0">
+                      Settled
+                    </span>
+                  )}
+                </button>
+              ))}
             </div>
           )}
         </div>
@@ -1803,11 +1757,6 @@ const ReturnDetailSheet: React.FC<{
 // ---------------------------------------------------------------------------
 type SaleMenuItem = { label: string; tone: 'indigo' | 'amber' | 'rose'; onClick: () => void };
 
-const fmtBillDay = (day: string): string => {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day || '');
-  return m ? `${m[3]}-${m[2]}-${m[1].slice(2)}` : '';
-};
-
 const SaleDetailPage: React.FC<{
   sale: Sale;
   returns: SalesReturn[];
@@ -1828,7 +1777,6 @@ const SaleDetailPage: React.FC<{
   const cost = sale.lines.reduce((a, l) => a + (l.costPrice || 0) * l.quantity, 0);
   const costMissing = sale.lines.some((l) => l.rate !== 0 && !(l.costPrice > 0));
   const profit = round2(sale.subtotal - cost);
-  const dateLabel = fmtBillDay(billDay || toLocalDayKey(sale.createdAt));
   const payments = [
     ...(sale.payments || []).map((p) => ({ ...p, refund: false })),
     ...(sale.refunds || []).map((p) => ({ ...p, refund: true })),
@@ -1838,34 +1786,53 @@ const SaleDetailPage: React.FC<{
     amber: 'text-amber-700',
     rose: 'text-rose-600',
   };
+  // Layout C (owner picked it on 5 Dec 2026): status strip, detail rows, item table, history.
+  // The app's own number (INV-...) is not shown here; search still finds it.
+  const STRIP: Record<string, { box: string; dot: string; text: string }> = {
+    rose: { box: 'bg-rose-50 border-rose-200', dot: 'bg-rose-600', text: 'text-rose-800' },
+    amber: { box: 'bg-amber-50 border-amber-200', dot: 'bg-amber-500', text: 'text-amber-800' },
+    emerald: { box: 'bg-emerald-50 border-emerald-200', dot: 'bg-emerald-600', text: 'text-emerald-800' },
+    slate: { box: 'bg-slate-100 border-slate-200', dot: 'bg-slate-400', text: 'text-slate-700' },
+  };
+  const strip = STRIP[cancelled ? 'slate' : pos.status === 'paid' ? 'emerald' : pos.status === 'unpaid' ? 'rose' : 'amber'];
+  const stripRight = cancelled
+    ? ''
+    : pos.balance > 0.009
+    ? `${formatINR(pos.balance)} due`
+    : pos.balance < -0.009
+    ? `${formatINR(-pos.balance)} to refund`
+    : `${formatINR(pos.netPaid)} received`;
+  const plainMoney = (n: number) => formatINR(n).replace('₹', '');
+  // "02 Dec 2026" (the bill date typed on the sale, else the day it was entered)
+  const billDateLabel = new Date(`${billDay || toLocalDayKey(sale.createdAt)}T12:00:00`).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+  const vehicle = [sale.vehicleNumber, sale.trackingNumber].filter(Boolean).join(' · ') || '—';
+  const ITEM_GRID = 'grid grid-cols-[minmax(0,1fr)_40px_72px_84px] gap-x-1.5';
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-100 flex flex-col">
-      {/* Top bar */}
-      <div className="bg-white border-b border-slate-200 px-3 py-2.5 flex items-center gap-2 shrink-0">
+      {/* Top bar: back, bill no., PDF, Share, menu */}
+      <div className="bg-white px-2 py-2 flex items-center gap-0.5 shrink-0">
         <button
           type="button"
           onClick={onClose}
-          className="w-9 h-9 rounded-full hover:bg-slate-100 flex items-center justify-center text-lg text-slate-700"
+          className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-lg text-slate-700 shrink-0"
           aria-label="Back"
         >
           ←
         </button>
-        <div className="flex-1 min-w-0">
-          <div className="text-[15px] font-extrabold text-slate-900 truncate">
-            {billNo ? `Bill #${billNo}` : sale.invoiceNumber}
-          </div>
-          <div className="text-[11px] text-slate-500 truncate">{sale.customer.name}</div>
+        <div className="flex-1 min-w-0 pl-1 text-[17px] font-extrabold text-slate-900 truncate">
+          {billNo ? `Bill ${billNo}` : 'Bill'}
         </div>
+        {pdf}
         {(menuItems.length > 0 || menuNote) && (
-          <div className="relative">
+          <div className="relative shrink-0">
             <button
               type="button"
               onClick={() => setMenuOpen((v) => !v)}
-              className="w-9 h-9 rounded-full bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-700"
+              className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-700"
               aria-label="More actions"
             >
-              <MoreVertical className="w-4 h-4" />
+              <MoreVertical className="w-5 h-5" />
             </button>
             {menuOpen && (
               <>
@@ -1892,124 +1859,111 @@ const SaleDetailPage: React.FC<{
         )}
       </div>
 
+      {/* Status strip */}
+      <div className={`border-y px-4 py-2.5 flex items-center justify-between gap-3 shrink-0 ${strip.box}`}>
+        <span className={`flex items-center gap-2 text-sm font-extrabold min-w-0 ${strip.text}`}>
+          <span className={`w-2 h-2 rounded-full shrink-0 ${strip.dot}`} />
+          {cancelled ? 'Cancelled' : PAY[pos.status].label}
+          {sale.returnStatus && sale.returnStatus !== 'none' && (
+            <span className="font-semibold">· {sale.returnStatus === 'fully_returned' ? 'Returned' : 'Partly returned'}</span>
+          )}
+        </span>
+        {stripRight && (
+          <span className={`font-mono text-[15px] font-extrabold whitespace-nowrap ${strip.text}`}>{stripRight}</span>
+        )}
+      </div>
+
       {/* Body */}
       <div className="flex-1 overflow-y-auto">
-        <div className="max-w-xl mx-auto p-3 space-y-3 pb-6">
-          {/* Bill card */}
-          <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-            <div className="px-4 py-3 border-b-2 border-dashed border-slate-200">
-              <div className="flex items-center justify-between gap-2">
-                <div className="text-[13px] font-extrabold tracking-wide text-slate-900">POWER TRACK INDUSTRIES</div>
-                <div className="flex gap-1.5 flex-wrap justify-end">
-                  {cancelled ? (
-                    <Chip tone="slate">Cancelled</Chip>
-                  ) : (
-                    <Chip tone={PAY[pos.status].tone}>{PAY[pos.status].label}</Chip>
-                  )}
-                  {sale.returnStatus && sale.returnStatus !== 'none' && (
-                    <Chip tone="amber">{sale.returnStatus === 'fully_returned' ? 'Returned' : 'Partly returned'}</Chip>
-                  )}
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-x-3 gap-y-2.5 mt-3 text-[11px]">
-                <div className="min-w-0">
-                  <div className="text-slate-400">Bill to</div>
-                  {onOpenKhata ? (
-                    <button
-                      type="button"
-                      onClick={onOpenKhata}
-                      className="font-bold text-indigo-700 text-[13px] text-left truncate max-w-full"
-                    >
-                      {sale.customer.name} ›
-                    </button>
-                  ) : (
-                    <div className="font-bold text-slate-900 text-[13px] truncate">{sale.customer.name}</div>
-                  )}
-                  {sale.customer.phone && <div className="text-slate-500">{sale.customer.phone}</div>}
-                  {customerDue !== null && customerDue > 0 && (
-                    <div className="text-rose-600 font-semibold">Total due {formatINR(customerDue)}</div>
-                  )}
-                </div>
-                <div className="text-right">
-                  <div className="text-slate-400">Bill no. / date</div>
-                  <div className="font-bold font-mono text-slate-900 text-[13px]">
-                    {billNo ? `#${billNo}` : '—'} · {dateLabel}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-400">App no.</div>
-                  <div className="font-mono text-slate-700">{sale.invoiceNumber}</div>
-                </div>
-                <div className="text-right">
-                  <div className="text-slate-400">Vehicle / LR</div>
-                  <div className="text-slate-700">
-                    {[sale.vehicleNumber, sale.trackingNumber].filter(Boolean).join(' · ') || '—'}
-                  </div>
-                </div>
+        <div className="max-w-xl mx-auto p-3 space-y-2.5 pb-6">
+          {/* Bill details */}
+          <div className="bg-white rounded-2xl border border-slate-200 px-4 divide-y divide-slate-100 text-sm">
+            <div className="flex justify-between gap-3 py-2.5">
+              <span className="text-slate-500">Bill no.</span>
+              <span className="font-extrabold text-slate-900">{billNo || '—'}</span>
+            </div>
+            <div className="flex justify-between gap-3 py-2.5">
+              <span className="text-slate-500">Bill date</span>
+              <span className="font-bold text-slate-900">{billDateLabel}</span>
+            </div>
+            <div className="flex justify-between items-start gap-3 py-2.5">
+              <span className="text-slate-500 shrink-0">Customer</span>
+              <div className="text-right min-w-0">
+                {onOpenKhata ? (
+                  <button type="button" onClick={onOpenKhata} className="font-bold text-indigo-700 text-right break-words">
+                    {sale.customer.name} ›
+                  </button>
+                ) : (
+                  <div className="font-bold text-slate-900 break-words">{sale.customer.name}</div>
+                )}
+                {sale.customer.phone && <div className="text-xs text-slate-500">{sale.customer.phone}</div>}
+                {customerDue !== null && customerDue > 0 && (
+                  <div className="text-xs font-semibold text-rose-700">owes {formatINR(customerDue)} in total</div>
+                )}
               </div>
             </div>
+            <div className="flex justify-between gap-3 py-2.5">
+              <span className="text-slate-500 shrink-0">Vehicle / LR</span>
+              <span className="font-semibold text-slate-900 text-right min-w-0 break-words">{vehicle}</span>
+            </div>
+          </div>
 
-            {/* Items */}
-            <div className="px-4 pt-2 pb-1">
-              <div className="flex justify-between text-[10.5px] font-bold uppercase tracking-wider text-slate-400 pb-1.5">
-                <span>Item</span>
-                <span>Amount</span>
-              </div>
-              {sale.lines.map((l) => (
-                <div key={l.itemId} className="flex justify-between gap-2 py-2 border-t border-slate-100 text-xs">
+          {/* Items and money */}
+          <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+            <div className={`${ITEM_GRID} px-4 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500`}>
+              <span>Item</span>
+              <span className="text-right">Qty</span>
+              <span className="text-right">Rate</span>
+              <span className="text-right">Amount</span>
+            </div>
+            {sale.lines.map((l) => {
+              const returned = (sale.returnedQty || {})[l.itemId];
+              return (
+                <div key={l.itemId} className={`${ITEM_GRID} px-4 py-2.5 border-b border-slate-100 items-baseline text-xs`}>
                   <div className="min-w-0">
-                    <div className="font-bold text-slate-800 flex items-center gap-1.5 min-w-0">
-                      <span className="truncate">{l.itemName}</span>
+                    <div className="font-bold text-slate-900 text-[13px] break-words">
+                      {l.itemName}
                       {l.rate === 0 && (
-                        <span className="shrink-0 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9px] font-bold">
-                          FREE
-                        </span>
+                        <span className="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9px] font-bold align-middle">FREE</span>
                       )}
                     </div>
-                    <div className="text-slate-500 font-mono">
-                      {l.quantity} {l.unit} × {l.rate === 0 ? 'FREE' : formatINR(l.rate)}
-                      {l.discountPct ? ` − ${l.discountPct}%` : ''}
-                      {(sale.returnedQty || {})[l.itemId] ? (
-                        <span className="text-amber-600"> · returned {(sale.returnedQty || {})[l.itemId]}</span>
-                      ) : null}
-                    </div>
+                    {(l.discountPct || returned) ? (
+                      <div className="text-[11px] text-slate-500">
+                        {l.discountPct ? `− ${l.discountPct}% disc` : ''}
+                        {returned ? (
+                          <span className="text-amber-700">{l.discountPct ? ' · ' : ''}returned {returned}</span>
+                        ) : null}
+                      </div>
+                    ) : null}
                   </div>
-                  <div className="font-bold font-mono text-slate-900 shrink-0">
-                    {l.rate === 0 ? 'FREE' : formatINR(l.amount)}
-                  </div>
+                  <span className="text-right font-mono">{l.quantity}</span>
+                  <span className="text-right font-mono">{l.rate === 0 ? 'FREE' : plainMoney(l.rate)}</span>
+                  <span className="text-right font-mono font-bold text-slate-900">{l.rate === 0 ? 'FREE' : plainMoney(l.amount)}</span>
                 </div>
-              ))}
-            </div>
-
-            {/* Totals */}
-            <div className="px-4 py-3 bg-slate-50 border-t border-slate-200 text-xs space-y-1.5">
-              <div className="flex justify-between">
+              );
+            })}
+            <div className="px-4 py-2.5 text-sm space-y-1.5">
+              <div className="flex justify-between gap-3">
                 <span className="text-slate-500">Total</span>
-                <span className="font-mono">{formatINR(sale.grandTotal)}</span>
+                <span className="font-mono font-bold text-slate-900">{formatINR(sale.grandTotal)}</span>
               </div>
               {sale.returnsTotal ? (
-                <div className="flex justify-between">
+                <div className="flex justify-between gap-3">
                   <span className="text-slate-500">Returns</span>
-                  <span className="font-mono text-amber-700">− {formatINR(sale.returnsTotal)}</span>
+                  <span className="font-mono font-bold text-amber-700">− {formatINR(sale.returnsTotal)}</span>
                 </div>
               ) : null}
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-3">
                 <span className="text-slate-500">Received</span>
-                <span className="font-mono">{formatINR(pos.netPaid)}</span>
-              </div>
-              <div className="flex justify-between items-baseline pt-1.5 border-t border-slate-200">
-                <b className="text-slate-900">{pos.balance < 0 ? 'Refund due' : 'Due'}</b>
-                <b className={`font-mono text-base ${pos.balance > 0 ? 'text-rose-600' : 'text-emerald-700'}`}>
-                  {formatINR(Math.abs(pos.balance))}
-                </b>
+                <span className="font-mono font-bold text-emerald-700">{formatINR(pos.netPaid)}</span>
               </div>
               {showProfit && (
-                <div className="flex justify-between pt-1">
-                  <span className="text-slate-500">Profit (before returns)</span>
+                <div className="flex justify-between gap-3">
+                  <span className="text-slate-500">Profit</span>
                   {costMissing ? (
-                    <span className="text-amber-700 font-semibold">Cost price not set</span>
+                    <span className="text-amber-700 font-bold">Cost price not set</span>
                   ) : (
-                    <span className="font-mono">
+                    <span className="font-mono font-bold text-slate-900">
                       {formatINR(profit)} ({sale.subtotal ? round2((profit / sale.subtotal) * 100) : 0}%)
                     </span>
                   )}
@@ -2019,13 +1973,13 @@ const SaleDetailPage: React.FC<{
           </div>
 
           {/* History */}
-          <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3 text-xs">
-            <div className="font-bold text-slate-900 mb-2">History</div>
+          <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3 text-[13px]">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-2">History</div>
             <div className="space-y-2">
               <div className="flex gap-2">
                 <span className="text-indigo-600">●</span>
                 <span className="text-slate-700">
-                  Created by {sale.createdByName || '—'} · {fmtDateTime(sale.createdAt)}
+                  Made by <b>{sale.createdByName || '—'}</b> · {fmtDateTime(sale.createdAt)}
                 </span>
               </div>
               {payments.map((p) => (
@@ -2057,7 +2011,7 @@ const SaleDetailPage: React.FC<{
                 </div>
               )}
               {payments.length === 0 && !cancelled && (
-                <div className="flex gap-2 text-slate-400">
+                <div className="flex gap-2 text-slate-500">
                   <span>○</span>
                   <span>No payments yet</span>
                 </div>
@@ -2067,21 +2021,20 @@ const SaleDetailPage: React.FC<{
         </div>
       </div>
 
-      {/* Bottom action bar */}
-      <div className="bg-white border-t border-slate-200 px-3 pt-2.5 pb-3 shrink-0">
-        <div className="max-w-xl mx-auto flex items-center gap-2">
-          <div className="flex-1 flex flex-wrap gap-2 items-center">{pdf}</div>
-          {onReceive && (
+      {/* Bottom: receive payment */}
+      {onReceive && (
+        <div className="bg-white border-t border-slate-200 px-3 pt-2.5 pb-3 shrink-0">
+          <div className="max-w-xl mx-auto">
             <button
               type="button"
               onClick={onReceive}
-              className="h-11 px-5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold shrink-0"
+              className="w-full h-12 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-base font-extrabold"
             >
-              ₹ Receive
+              ₹ Receive payment
             </button>
-          )}
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 };
@@ -2624,6 +2577,17 @@ const EditSalesReturnSheet: React.FC<{
   );
 };
 
+
+// Sales list rows: Bill no. · Party · Amount
+const BILL_ROW_GRID: React.CSSProperties = { gridTemplateColumns: '52px minmax(0, 1fr) auto' };
+// Long party names wrap onto 2 lines, then end with "…"
+const CLAMP_2_LINES: React.CSSProperties = {
+  display: '-webkit-box',
+  WebkitLineClamp: 2,
+  WebkitBoxOrient: 'vertical',
+  overflow: 'hidden',
+  overflowWrap: 'anywhere',
+};
 
 // Customer's own bill number, typed in the "Memo / Bill No" box on a sale (stored in notes).
 function saleBillNo(s: { notes?: string | null }): string {

@@ -18,7 +18,7 @@ import { CustomerAdvance, PartyInfo, PaymentEntry, PaymentMode, Sale } from '../
 import { CustomerAccount, KhataEntry, getCustomerKey, customerNameKey, customerPhoneKey } from './customerKhata';
 import { CustomerAppCard } from './CustomerAppCard';
 import { formatINR, moneyPosition, round2, todayISODate } from '../../utils/tradeMath';
-import { customerStatementPdf } from '../../utils/tradeDocuments';
+import { billRefMapper, customerStatementPdf, saleBillNumber } from '../../utils/tradeDocuments';
 import { shareOrDownloadPdf } from '../../utils/tradePdf';
 import { formatShortDate } from '../../utils/numberFormat';
 import { canChangeEntry, formatLockReason } from '../../utils/changeWindow';
@@ -220,7 +220,16 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
   const canManagePayments = canEditPayments || canDeletePayments;
 
   // WhatsApp reminder URL (opens WhatsApp directly without window.open)
-  const billNumbersText = account.unpaidBills.map((b) => b.invoiceNumber).join(', ');
+  // Customers see their own bill nos. (#1269), not the app's numbers (INV-2026-0122).
+  const billRef = billRefMapper([
+    ...account.unpaidBills,
+    ...account.khataRows.map((r) => r.sale).filter((s): s is Sale => Boolean(s)),
+  ]);
+  const billNumbersText = account.unpaidBills
+    .map((b) => saleBillNumber(b))
+    .filter(Boolean)
+    .map((no) => `#${no}`)
+    .join(', ');
   const waAmountText = round2(account.balanceDue).toLocaleString('en-IN', {
     maximumFractionDigits: 2,
   });
@@ -533,11 +542,11 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
                             : 'text-slate-700'
                         }`}
                       >
-                        {row.detail}
+                        {billRef(row.detail)}
                       </div>
                       {row.subDetail && (
                         <div className="text-[10px] text-slate-400 leading-tight mt-0.5 truncate">
-                          {row.subDetail}
+                          {billRef(row.subDetail)}
                         </div>
                       )}
                       {changeCheck && !changeCheck.allowed && (

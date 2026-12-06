@@ -46,7 +46,7 @@ import { InventoryItem, PartyInfo, Sale } from '../../types/inventory';
 import { getItemQuantity } from '../../utils/itemResolver';
 import { calcLine, docNumber, formatINR, round2, todayISODate } from '../../utils/tradeMath';
 import { PdfDoc, pdfDate, pdfMoney, shareOrDownloadPdf } from '../../utils/tradePdf';
-import { saleInvoicePdf } from '../../utils/tradeDocuments';
+import { saleInvoiceFileName, saleInvoicePdf, saleInvoiceTitle } from '../../utils/tradeDocuments';
 import { formatDate, formatShortDate, formatTime12h } from '../../utils/numberFormat';
 import { buildCustomerAccounts, CustomerAccount } from './customerKhata';
 import { NewSalePage } from './NewSalePage';
@@ -1074,7 +1074,7 @@ const QuoteDetail: React.FC<{
   const runInvoicePdf = async () => {
     if (!sale) return;
     try {
-      await shareOrDownloadPdf(saleInvoicePdf(sale), `${sale.invoiceNumber}.pdf`, `Invoice ${sale.invoiceNumber}`, 'share');
+      await shareOrDownloadPdf(saleInvoicePdf(sale), saleInvoiceFileName(sale), saleInvoiceTitle(sale), 'share');
     } catch (e: any) {
       onMessage('PDF failed', e?.message || 'Could not create the PDF.', true);
     }

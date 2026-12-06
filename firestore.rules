@@ -52,7 +52,7 @@ service cloud.firestore {
     }
 
     function isStaffActive() {
-      return isProfileActive() && !isDriver();
+      return isProfileActive() && getUserRole() != 'driver'; // same as !isDriver(), without re-checking the profile
     }
 
     function hasSettingsDoc() {
@@ -178,6 +178,35 @@ service cloud.firestore {
       return canCreateSales() || canEditSales() || canDeleteSales() || canCreateSalesReturn() || canEditSalesReturn() || canDeleteSalesReturn() || canReceivePurchase() || canEditPurchase() || canDeletePurchase() || canCreatePurchaseReturn() || canEditPurchaseReturn() || canDeletePurchaseReturn();
     }
 
+    // One pass over the role's switches. Same result as
+    // canAdjustStock() || canProduceBatch() || canAuditRequests() || canMoveStockForTrade(),
+    // with far fewer steps, so stock rules stay under Firestore's 1,000-step limit for non-owner roles.
+    function tradeSwitchOn(role, p) {
+      return p.get('canCreateSales', role in ['manager']) == true ||
+        p.get('canEditSales', role in ['manager']) == true ||
+        p.get('canDeleteSales', role in ['manager']) == true ||
+        p.get('canCreateSalesReturn', role in ['manager']) == true ||
+        p.get('canEditSalesReturn', role in ['manager']) == true ||
+        p.get('canDeleteSalesReturn', role in ['manager']) == true ||
+        p.get('canReceivePurchase', role in ['manager', 'staff']) == true ||
+        p.get('canEditPurchase', role in ['manager']) == true ||
+        p.get('canDeletePurchase', role in ['manager']) == true ||
+        p.get('canCreatePurchaseReturn', role in ['manager']) == true ||
+        p.get('canEditPurchaseReturn', role in ['manager']) == true ||
+        p.get('canDeletePurchaseReturn', role in ['manager']) == true;
+    }
+
+    function stockSwitchOn(role, hasSettings, p) {
+      return (hasSettings ?
+          (p.get('canAdjustStock', false) == true || p.get('canProduceBatch', false) == true || p.get('canAuditRequests', false) == true) :
+          role in ['manager', 'staff']) ||
+        tradeSwitchOn(role, p);
+    }
+
+    function canMoveStockAnyReason() {
+      return isAdmin() || (isStaffActive() && stockSwitchOn(getUserRole(), hasSettingsDoc(), getRolePerms()));
+    }
+
     function onlyChanges(keys) {
       return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
     }
@@ -236,19 +265,17 @@ service cloud.firestore {
       allow list: if (isStaffActive() || isAdmin());
       allow create: if (canEditItems() || canAuditRequests()) && isValidId(itemId);
       allow delete: if canDeleteItems() && isValidId(itemId);
+      // Same permissions as before; field check first and no repeated checks, to keep the rule short.
       allow update: if isValidId(itemId) && (
         canEditItems() || (
-          canEditItems() &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['photoThumb', 'photoUpdatedAt', 'updatedAt', 'lastUpdatedBy'])
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['quantity', 'unitCost', 'location', 'updatedAt', 'lastUpdatedBy', 'lastMovementReason', 'lastMovementType', 'photoThumb', 'photoUpdatedAt']) &&
+          canAuditRequests()
         ) || (
-          (canEditItems() || canAuditRequests()) &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['quantity', 'unitCost', 'location', 'updatedAt', 'lastUpdatedBy', 'lastMovementReason', 'lastMovementType', 'photoThumb', 'photoUpdatedAt'])
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['quantity', 'updatedAt', 'lastUpdatedBy', 'lastMovementReason', 'lastMovementType']) &&
+          canMoveStockAnyReason()
         ) || (
-          (canAdjustStock() || canProduceBatch() || canAuditRequests() || canMoveStockForTrade()) &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['quantity', 'updatedAt', 'lastUpdatedBy', 'lastMovementReason', 'lastMovementType'])
-        ) || (
-          canReceivePurchase() &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['quantity', 'unitCost', 'updatedAt', 'lastUpdatedBy', 'lastMovementReason', 'lastMovementType'])
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['quantity', 'unitCost', 'updatedAt', 'lastUpdatedBy', 'lastMovementReason', 'lastMovementType']) &&
+          canReceivePurchase()
         )
       );
     }
@@ -275,7 +302,7 @@ service cloud.firestore {
     match /movements/{movementId} {
       allow get: if (isStaffActive() || isAdmin()) && isValidId(movementId);
       allow list: if (isStaffActive() || isAdmin());
-      allow create: if (canAdjustStock() || canProduceBatch() || canEditItems() || canAuditRequests() || canMoveStockForTrade()) &&
+      allow create: if (canMoveStockAnyReason() || canEditItems()) &&
         isValidId(movementId) &&
         request.resource.data.get('performedBy', '') == request.auth.uid;
       allow update: if false; // Strict immutable audit ledger

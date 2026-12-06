@@ -393,7 +393,7 @@ export const PaymentSheet: React.FC<{
 };
 
 /** "PDF" + "Share" buttons for a document. */
-export const PdfButtons: React.FC<{ build: () => Blob; fileName: string; title: string; onError: (msg: string) => void }> = ({ build, fileName, title, onError }) => {
+export const PdfButtons: React.FC<{ build: () => Blob; fileName: string; title: string; onError: (msg: string) => void; iconOnly?: boolean }> = ({ build, fileName, title, onError, iconOnly }) => {
   const run = async (mode: 'share' | 'download') => {
     try {
       await shareOrDownloadPdf(build(), fileName, title, mode);
@@ -401,6 +401,31 @@ export const PdfButtons: React.FC<{ build: () => Blob; fileName: string; title: 
       onError(e?.message || 'Could not create the PDF.');
     }
   };
+  // Round icon buttons for a top bar (bill screen).
+  if (iconOnly) {
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() => run('download')}
+          aria-label="Download PDF"
+          title="PDF"
+          className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-700 shrink-0"
+        >
+          <FileText className="w-5 h-5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => run('share')}
+          aria-label="Share PDF"
+          title="Share"
+          className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-700 shrink-0"
+        >
+          <Share2 className="w-5 h-5" />
+        </button>
+      </>
+    );
+  }
   return (
     <>
       <SmallButton icon={FileText} onClick={() => run('download')}>
