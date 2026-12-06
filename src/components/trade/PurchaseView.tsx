@@ -164,6 +164,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
   const activeTab: PurchaseTab = mode === 'suppliers' ? 'suppliers' : 'orders';
   const [supplierKey, setSupplierKey] = useState<string | null>(null);
   const [payPageOpen, setPayPageOpen] = useState(false);
+  const [savedPrompt, setSavedPrompt] = useState<{ id: string; supplier: string; total: number; warning?: string } | null>(null);
   const [editSupplierOpen, setEditSupplierOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
@@ -590,6 +591,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
         purchases={purchases}
         showPrices={showPrices}
         onClose={() => setNewOpen(null)}
+        onSaved={(po, warning) => setSavedPrompt({ id: po.id, supplier: po.supplier.name, total: po.grandTotal, warning })}
       />
     );
   }
@@ -943,6 +945,43 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
           onClose={() => setEditSupplierOpen(false)}
           onSaved={() => showActionToast('Supplier saved', selectedSupplier.name, 'success')}
         />
+      )}
+      {savedPrompt && (
+        <div className="fixed inset-0 z-[80] flex items-end sm:items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-sm rounded-3xl bg-white p-5 shadow-2xl">
+            <div className="text-center">
+              <div className="mx-auto mb-2 flex h-12 w-12 items-center justify-center rounded-full bg-emerald-100 text-2xl text-emerald-600">✓</div>
+              <div className="text-lg font-bold text-slate-900">Purchase saved</div>
+              <div className="mt-1 text-sm text-slate-500">
+                {savedPrompt.supplier || 'Supplier'} · {fmtMoney(savedPrompt.total)}
+              </div>
+              {savedPrompt.warning && <div className="mt-2 text-xs font-semibold text-amber-700">{savedPrompt.warning}</div>}
+            </div>
+            <div className="mt-5 space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setSavedPrompt(null);
+                  setNewOpen('blank');
+                }}
+                className="w-full rounded-2xl bg-sky-600 py-3.5 text-base font-bold text-white active:scale-[0.98]"
+              >
+                + Add another purchase
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = savedPrompt.id;
+                  setSavedPrompt(null);
+                  setDetailId(id);
+                }}
+                className="w-full rounded-2xl border border-slate-200 bg-white py-3.5 text-base font-semibold text-slate-700 active:scale-[0.98]"
+              >
+                Done · view bill
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {payPageOpen && (
         <MakePaymentsPage
@@ -2725,7 +2764,8 @@ const NewPurchasePage: React.FC<{
   purchases: Purchase[];
   showPrices: boolean;
   onClose: () => void;
-}> = ({ lowStock, initialSupplier, supplierList, purchases, showPrices, onClose }) => {
+  onSaved: (po: Purchase, warning?: string) => void;
+}> = ({ lowStock, initialSupplier, supplierList, purchases, showPrices, onClose, onSaved }) => {
   const { items, showActionToast } = useInventory();
   const { suppliers, createPurchase, receivePurchase, recordPurchasePayment } = useTrade();
   const { permissions } = useAuth();
@@ -2817,7 +2857,7 @@ const NewPurchasePage: React.FC<{
             showActionToast('Payment not saved', e?.message || 'Add it from the supplier page.', 'error');
           }
         }
-        showActionToast(`${po.poNumber} saved`, `${stockMsg} · ${po.lines.length} item(s)`, 'success');
+        onSaved(po, stockMsg === 'Stock added' ? undefined : stockMsg);
       })
       .catch((e: any) => showActionToast('Could not save purchase', e?.message || 'The purchase could not be saved.', 'error'));
   };
