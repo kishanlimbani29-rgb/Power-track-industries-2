@@ -2677,7 +2677,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       phone: details.phone?.trim() || undefined,
       address: details.address?.trim() || undefined,
       gstin: details.gstin?.trim().toUpperCase() || undefined,
-      openingDue: openingDue && openingDue > 0 ? Math.round(openingDue * 100) / 100 : undefined,
+      openingDue: openingDue && Math.abs(openingDue) > 0.004 ? Math.round(openingDue * 100) / 100 : undefined,
       createdAt: new Date().toISOString(),
       createdBy: realUserUid || undefined,
       createdByName: realUserName || undefined,
@@ -2722,9 +2722,27 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           address: customer.address ? customer.address : deleteField(),
           gstin: customer.gstin ? customer.gstin : deleteField(),
           ...(openingDue !== undefined
-            ? { openingDue: openingDue > 0 ? Math.round(openingDue * 100) / 100 : deleteField() }
+            ? { openingDue: Math.abs(openingDue) > 0.004 ? Math.round(openingDue * 100) / 100 : deleteField() }
             : {}),
         });
+      } else if (openingDue !== undefined && Math.abs(openingDue) > 0.004) {
+        // Customer exists only through bills: create a saved customer to hold the opening balance
+        const ref = doc(collection(db, 'customers'));
+        batch.set(
+          ref,
+          removeUndefinedFields({
+            id: ref.id,
+            name,
+            nameKey: customerNameKey(name),
+            phone: customer.phone,
+            address: customer.address,
+            gstin: customer.gstin,
+            openingDue: Math.round(openingDue * 100) / 100,
+            createdAt: now,
+            createdBy: realUserUid || undefined,
+            createdByName: realUserName || undefined,
+          })
+        );
       }
       advanceIds.forEach((id) => {
         batch.update(doc(db, 'customer_advances', id), {

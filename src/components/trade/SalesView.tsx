@@ -57,6 +57,7 @@ import {
   useToast,
   fmtDate,
   fmtDateTime,
+  OpeningBalanceField,
 } from './TradeUI';
 
 const PAY: Record<string, { label: string; tone: Tone }> = {
@@ -1602,6 +1603,7 @@ const AddCustomerSheet: React.FC<{
 }> = ({ existingNames, existingPhones, onClose, onSave }) => {
   const [name, setName] = useState('');
   const [oldDue, setOldDue] = useState('');
+  const [obType, setObType] = useState<'cr' | 'db'>('cr');
   const [phone, setPhone] = useState('');
   const [address, setAddress] = useState('');
   const [gstin, setGstin] = useState('');
@@ -1636,12 +1638,13 @@ const AddCustomerSheet: React.FC<{
     setBusy(true);
     setError(null);
     try {
-      const due = Number(oldDue) || 0;
-      if (due < 0) {
-        setError('Old due cannot be negative.');
+      const amt = Number(oldDue) || 0;
+      if (amt < 0) {
+        setError('Opening balance cannot be negative.');
         setBusy(false);
         return;
       }
+      const due = obType === 'db' ? amt : -amt;
       await onSave({ name: name.trim(), phone: phone.trim(), address: address.trim(), gstin: gstin.trim() }, due);
       onClose();
     } catch (e: any) {
@@ -1695,9 +1698,7 @@ const AddCustomerSheet: React.FC<{
       <Field label="GSTIN">
         <input className={inputCls} value={gstin} onChange={(e) => setGstin(e.target.value.toUpperCase())} placeholder="Optional" />
       </Field>
-      <Field label="Old due (opening balance)" hint="Money this customer already owes you from before. Optional.">
-        <input className={inputCls} type="number" inputMode="decimal" min="0" step="any" value={oldDue} onChange={(e) => setOldDue(e.target.value)} placeholder="₹ 0" />
-      </Field>
+      <OpeningBalanceField type={obType} amount={oldDue} onType={setObType} onAmount={setOldDue} />
       <ErrorBox message={error} />
     </Sheet>
   );

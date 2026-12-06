@@ -263,6 +263,7 @@ export interface StatementSourceRow {
   salesReturn?: Pick<SalesReturn, 'returnNumber' | 'invoiceNumber' | 'lines' | 'reason'>;
   paymentEntry?: { mode?: string; note?: string };
   advance?: { mode?: string; note?: string };
+  isOpening?: boolean;
 }
 
 interface LedgerItem {
@@ -320,6 +321,7 @@ function toLedgerRow(r: StatementSourceRow, ref: (text: string) => string): Ledg
     debit: r.billAmount && r.billAmount > 0 ? r.billAmount : 0,
     balanceAfter: r.balanceAfter,
   };
+  if (r.isOpening) return { ...base, date: '', account: 'Opening Balance' };
   const pay = MODE_ACCOUNT[statementMode(r)] || { type: 'Rcpt', account: 'Receipt' };
   switch (r.kind) {
     case 'advance_use':

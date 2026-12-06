@@ -71,6 +71,45 @@ export const Field: React.FC<{ label: string; children: React.ReactNode; hint?: 
   </label>
 );
 
+/** Opening balance: Cr (you owe the customer) or Db (customer owes you), then the amount. */
+export const OpeningBalanceField: React.FC<{
+  type: 'cr' | 'db';
+  amount: string;
+  onType: (t: 'cr' | 'db') => void;
+  onAmount: (v: string) => void;
+}> = ({ type, amount, onType, onAmount }) => (
+  <div className="border border-slate-200 bg-slate-50 rounded-2xl p-3 space-y-2">
+    <div className="text-xs font-bold text-slate-800">Opening balance</div>
+    <div className="flex items-center gap-2">
+      <select
+        aria-label="Credit or debit"
+        value={type}
+        onChange={(e) => onType(e.target.value as 'cr' | 'db')}
+        className={`shrink-0 w-20 px-2 py-2 border-2 rounded-xl text-sm font-extrabold focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+          type === 'cr' ? 'bg-emerald-50 border-emerald-500 text-emerald-700' : 'bg-rose-50 border-rose-400 text-rose-700'
+        }`}
+      >
+        <option value="cr">Cr</option>
+        <option value="db">Db</option>
+      </select>
+      <div className="flex-1 min-w-0 flex items-center gap-1.5 bg-white border border-slate-200 rounded-xl px-3">
+        <span className="text-sm font-bold text-slate-400">₹</span>
+        <input
+          aria-label="Opening balance amount"
+          className="w-full min-w-0 py-2 text-sm font-bold text-slate-800 bg-transparent focus:outline-none"
+          type="number"
+          inputMode="decimal"
+          min="0"
+          step="any"
+          value={amount}
+          onChange={(e) => onAmount(e.target.value)}
+          placeholder="0"
+        />
+      </div>
+    </div>
+  </div>
+);
+
 export const ErrorBox: React.FC<{ message: string | null }> = ({ message }) =>
   message ? (
     <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs flex items-start gap-2">

@@ -26,6 +26,7 @@ import {
   ErrorBox,
   Field,
   InfoBox,
+  OpeningBalanceField,
   PrimaryButton,
   Sheet,
   fmtDate,
@@ -530,7 +531,7 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
                     }
                   >
                     <td className="py-2.5 pl-2 sm:pl-3 pr-1 align-top text-[10px] sm:text-xs text-slate-500 whitespace-nowrap">
-                      {fmtDDMMYY(row.date)}
+                      {row.isOpening ? 'Start' : fmtDDMMYY(row.date)}
                     </td>
                     <td className="py-2.5 px-1 align-top min-w-0">
                       <div
@@ -589,7 +590,12 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
                         row.balanceAfter < -0.009 ? 'text-emerald-700' : 'text-slate-900'
                       }`}
                     >
-                      {row.balanceAfter < -0.009 ? (
+                      {row.isOpening && Math.abs(row.balanceAfter) > 0.009 ? (
+                        <>
+                          {fmtTableMoney(Math.abs(row.balanceAfter))}
+                          <span className="ml-1 text-[9px] font-semibold uppercase tracking-wide">{row.balanceAfter < 0 ? 'Cr' : 'Db'}</span>
+                        </>
+                      ) : row.balanceAfter < -0.009 ? (
                         <>
                           <span className="block text-[9px] font-semibold uppercase tracking-wide leading-none mb-0.5">Adv</span>
                           {fmtTableMoney(-row.balanceAfter)}
@@ -763,16 +769,14 @@ const EditCustomerSheet: React.FC<{
   onClose: () => void;
   onSave: (details: PartyInfo, openingDue?: number) => Promise<void>;
 }> = ({ account, otherCustomerNames, otherCustomerPhones, onClose, onSave }) => {
-  const [oldDue, setOldDue] = useState(account.openingDue ? String(account.openingDue) : '');
+  const [obType, setObType] = useState<'cr' | 'db'>(account.openingDue > 0 ? 'db' : 'cr');
+  const [oldDue, setOldDue] = useState(account.openingDue ? String(Math.abs(account.openingDue)) : '');
   const [name, setName] = useState(account.name || '');
   const [phone, setPhone] = useState(account.phone || '');
   const [address, setAddress] = useState(account.address || '');
   const [gstin, setGstin] = useState(account.gstin || '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  const billsCount = account.sales.filter((s) => s.status !== 'cancelled').length;
-  const advancesCount = account.advances.length;
 
   const clash = otherCustomerNames.find((n) => customerNameKey(n) === customerNameKey(name) && customerNameKey(name) !== '') || '';
 
@@ -797,7 +801,8 @@ const EditCustomerSheet: React.FC<{
     setBusy(true);
     setError(null);
     try {
-      const due = account.savedCustomerId ? Math.max(0, Number(oldDue) || 0) : undefined;
+      const amt = Math.max(0, Number(oldDue) || 0);
+      const due = obType === 'db' ? amt : -amt;
       await onSave({ name: name.trim(), phone: phone.trim(), address: address.trim(), gstin: gstin.trim() }, due);
       onClose();
     } catch (e: any) {
@@ -843,20 +848,7 @@ const EditCustomerSheet: React.FC<{
       <Field label="GSTIN">
         <input className={inputCls} value={gstin} onChange={(e) => setGstin(e.target.value.toUpperCase())} placeholder="Optional" />
       </Field>
-      {account.savedCustomerId && (
-        <Field label="Old due (opening balance)">
-          <input className={inputCls} type="number" inputMode="decimal" min="0" step="any" value={oldDue} onChange={(e) => setOldDue(e.target.value)} placeholder="₹ 0" />
-        </Field>
-      )}
-      <InfoBox>
-        This will update <b>{billsCount} {billsCount === 1 ? 'bill' : 'bills'}</b>
-        {advancesCount > 0 && (
-          <>
-            {' '}and <b>{advancesCount} {advancesCount === 1 ? 'advance' : 'advances'}</b>
-          </>
-        )}{' '}
-        of this customer. Amounts and payments are not changed.
-      </InfoBox>
+      <OpeningBalanceField type={obType} amount={oldDue} onType={setObType} onAmount={setOldDue} />
       <ErrorBox message={error} />
     </Sheet>
   );

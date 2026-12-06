@@ -16,6 +16,8 @@ export interface KhataEntry {
   paymentEntry?: PaymentEntry;
   advance?: CustomerAdvance;
   salesReturn?: SalesReturn;
+  // The customer's opening balance (first row of the khata)
+  isOpening?: boolean;
   // One Receive-payment spread over several bills, shown as a single row
   paymentGroup?: { sale: Sale; payment: PaymentEntry }[];
 }
@@ -28,7 +30,7 @@ export interface SavedCustomer {
   phone?: string;
   address?: string;
   gstin?: string;
-  openingDue?: number; // old due when the customer was added
+  openingDue?: number; // opening balance: + customer owes you (Db), − you owe the customer (Cr)
   createdAt: string;
   createdBy?: string;
   createdByName?: string;
@@ -282,18 +284,19 @@ export function buildCustomerAccounts(
 
     const rawEvents: Omit<KhataEntry, 'balanceAfter'>[] = [];
 
-    // Old due entered when the customer was added
+    // Opening balance: + = customer owes you (Db), − = you owe the customer (Cr). Always the first row.
     const openingDue = round2(g.openingDue || 0);
-    if (openingDue > 0.009) {
+    if (Math.abs(openingDue) > 0.009) {
       rawInvoicesDue = round2(rawInvoicesDue + openingDue);
       rawEvents.push({
         id: `opening-${g.savedId || g.key}`,
-        kind: 'bill',
-        timestamp: g.openingAt || '2000-01-01T00:00:00',
-        date: g.openingAt || '',
-        detail: 'Old due (opening balance)',
-        billAmount: openingDue,
-        paidAmount: null,
+        kind: openingDue > 0 ? 'bill' : 'payment',
+        timestamp: '2000-01-01T00:00:00',
+        date: '',
+        detail: 'Opening balance',
+        billAmount: openingDue > 0 ? openingDue : null,
+        paidAmount: openingDue < 0 ? -openingDue : null,
+        isOpening: true,
       });
     }
 
