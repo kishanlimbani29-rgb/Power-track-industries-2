@@ -164,6 +164,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
   const activeTab: PurchaseTab = mode === 'suppliers' ? 'suppliers' : 'orders';
   const [supplierKey, setSupplierKey] = useState<string | null>(null);
   const [payPageOpen, setPayPageOpen] = useState(false);
+  const [supSearch, setSupSearch] = useState('');
   const [savedPrompt, setSavedPrompt] = useState<{ id: string; supplier: string; total: number; warning?: string } | null>(null);
   const [editSupplierOpen, setEditSupplierOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -822,71 +823,104 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
       {/* ====================================================================
           6. SUPPLIERS TAB
       ==================================================================== */}
-      {activeTab === 'suppliers' && (
-        <div className="space-y-2">
-          {supplierList.length === 0 ? (
-            <Empty text="No suppliers yet. Save a purchase to see suppliers here." />
-          ) : (
-            <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
-              {permissions.canRecordPurchasePayments && showPrices && supplierList.some((x) => x.balanceToPay > 0.009) && (
-                <button
-                  type="button"
-                  onClick={() => setPayPageOpen(true)}
-                  className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold"
-                >
-                  ₹ Make payments
+      {activeTab === 'suppliers' && (() => {
+        const canPayAll = permissions.canRecordPurchasePayments && showPrices && supplierList.some((x) => x.balanceToPay > 0.009);
+        const q = supSearch.trim().toLowerCase();
+        const shown = q ? supplierList.filter((x) => x.name.toLowerCase().includes(q)) : supplierList;
+        const owedTotal = round2(supplierList.reduce((a, x) => a + Math.max(0, x.balanceToPay), 0));
+        const lastBill = (ids: string[]) => {
+          let best = '';
+          for (const p of purchases) {
+            if (!ids.includes(p.id) || p.status === 'cancelled') continue;
+            const k = toLocalDayKey(billDateOf(p));
+            if (k > best) best = k;
+          }
+          return best ? new Date(`${best}T12:00:00`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : '';
+        };
+        const initials = (n: string) => (n.trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join('') || '?').toUpperCase();
+        return (
+          <div className="space-y-2.5">
+            {showPrices && supplierList.length > 0 && (
+              <div className="bg-slate-900 text-white rounded-2xl px-4 py-3.5 shadow-sm flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-slate-400">You owe</div>
+                  <div className="text-2xl font-black font-mono tabular-nums text-rose-400 truncate">{fmtMoney(owedTotal)}</div>
+                </div>
+                <div className="text-right shrink-0">
+                  <div className="text-[11px] font-semibold text-slate-400">Suppliers</div>
+                  <div className="text-lg font-black font-mono tabular-nums">{supplierList.length}</div>
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-2xl bg-white border border-slate-200 shadow-2xs">
+              <Search className="w-4 h-4 text-slate-400 shrink-0" />
+              <input
+                value={supSearch}
+                onChange={(e) => setSupSearch(e.target.value)}
+                placeholder="Search supplier"
+                className="flex-1 min-w-0 text-sm bg-transparent focus:outline-none text-slate-800 placeholder:text-slate-400"
+              />
+              {supSearch && (
+                <button type="button" onClick={() => setSupSearch('')} className="text-slate-400" aria-label="Clear search">
+                  <X className="w-4 h-4" />
                 </button>
               )}
-              {/* Column headings */}
-              <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 items-center px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-bold tracking-wider text-slate-500">
-                <span>SUPPLIER</span>
-                {showPrices && <span className="text-right">YOU OWE</span>}
-              </div>
-              <div className="divide-y divide-slate-100">
-                {supplierList.map((s) => (
-                  <button
-                    key={s.key}
-                    type="button"
-                    onClick={() => setSupplierKey(s.key)}
-                    className="w-full text-left grid grid-cols-[minmax(0,1fr)_auto] gap-2 items-center px-3.5 py-3 min-h-[48px] hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
-                  >
-                    <span className="text-[15px] font-semibold text-slate-900 leading-snug" style={CLAMP_2_LINES}>
-                      {s.name}
-                    </span>
-                    {showPrices && (
-                      <span
-                        className={
-                          'text-sm font-bold font-mono tabular-nums text-right whitespace-nowrap ' +
-                          (s.balanceToPay > 0.009 ? 'text-rose-700' : 'text-slate-400')
-                        }
-                      >
-                        {s.balanceToPay > 0.009 ? fmtMoney(s.balanceToPay) : '—'}
-                      </span>
-                    )}
-                  </button>
-                ))}
-              </div>
             </div>
-          )}
 
-          {showPrices && supplierList.length > 0 && (
-            <div className="bg-slate-900 text-white rounded-2xl p-3.5 shadow-sm">
-              <div className="grid grid-cols-2 gap-2 text-center">
-                <div className="min-w-0">
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Suppliers</div>
-                  <div className="text-xs sm:text-sm font-bold font-mono tabular-nums mt-0.5">{supplierList.length}</div>
-                </div>
-                <div className="min-w-0">
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">To pay</div>
-                  <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-rose-400 mt-0.5 truncate">
-                    {fmtMoney(round2(supplierList.reduce((a, x) => a + Math.max(0, x.balanceToPay), 0)))}
-                  </div>
+            {supplierList.length === 0 ? (
+              <Empty text="No suppliers yet. Save a purchase to see suppliers here." />
+            ) : shown.length === 0 ? (
+              <Empty text="No supplier found." />
+            ) : (
+              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs divide-y divide-slate-100">
+                {shown.map((s) => {
+                  const last = lastBill(s.purchaseIds);
+                  const sub = [s.poCount > 0 ? `${s.poCount} ${s.poCount === 1 ? 'bill' : 'bills'}` : '', last ? `last ${last}` : ''].filter(Boolean).join(' · ');
+                  return (
+                    <button
+                      key={s.key}
+                      type="button"
+                      onClick={() => setSupplierKey(s.key)}
+                      className="w-full text-left flex items-center gap-3 px-3.5 py-3 min-h-[56px] hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
+                    >
+                      <div className="w-10 h-10 rounded-full bg-sky-50 border border-sky-200 text-sky-700 font-bold text-[13px] flex items-center justify-center shrink-0">
+                        {initials(s.name)}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[15px] font-semibold text-slate-900 leading-snug" style={CLAMP_2_LINES}>{s.name}</div>
+                        {sub && <div className="text-xs text-slate-500 truncate">{sub}</div>}
+                      </div>
+                      {showPrices && (
+                        <span className={'text-[15px] font-bold font-mono tabular-nums whitespace-nowrap ' + (s.balanceToPay > 0.009 ? 'text-rose-700' : 'text-slate-400')}>
+                          {s.balanceToPay > 0.009 ? fmtMoney(s.balanceToPay) : '—'}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {canPayAll && (
+              <div
+                className="fixed left-0 right-0 lg:left-64 bottom-0 z-30 bg-white border-t border-slate-200 shadow-[0_-6px_16px_rgba(0,0,0,0.06)] px-3 pt-2.5"
+                style={{ paddingBottom: 'calc(0.75rem + env(safe-area-inset-bottom))' }}
+              >
+                <div className="max-w-[900px] mx-auto">
+                  <button
+                    type="button"
+                    onClick={() => setPayPageOpen(true)}
+                    className="w-full h-12 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-base font-extrabold"
+                  >
+                    ₹ Make payments
+                  </button>
                 </div>
               </div>
-            </div>
-          )}
-        </div>
-      )}
+            )}
+          </div>
+        );
+      })()}
 
       </>
       )}
