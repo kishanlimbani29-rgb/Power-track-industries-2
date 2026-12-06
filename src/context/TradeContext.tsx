@@ -161,11 +161,26 @@ export interface ResolveBatteryCheckInput {
   resultNote?: string;
 }
 
+export interface SavedSupplier {
+  id: string;
+  name: string;
+  nameKey: string;
+  phone?: string;
+  address?: string;
+  gstin?: string;
+  openingDue?: number; // opening balance: + supplier owes you (Db), − you owe the supplier (Cr)
+  createdAt: string;
+  createdBy?: string;
+  createdByName?: string;
+}
+
 interface TradeContextType {
   sales: Sale[];
   salesReturns: SalesReturn[];
   batteryChecks: BatteryCheck[];
   customerAdvances: CustomerAdvance[];
+  savedSuppliers: SavedSupplier[];
+  saveSupplier: (input: { docId?: string; details: PartyInfo; openingDue?: number }) => Promise<void>;
   savedCustomers: SavedCustomer[];
   createCustomer: (details: PartyInfo, openingDue?: number) => Promise<SavedCustomer>;
   purchases: Purchase[];
@@ -382,6 +397,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [rawSalesReturns, setRawSalesReturns] = useState<SalesReturn[]>([]);
   const [rawBatteryChecks, setRawBatteryChecks] = useState<BatteryCheck[]>([]);
   const [rawCustomerAdvances, setRawCustomerAdvances] = useState<CustomerAdvance[]>([]);
+  const [savedSuppliers, setSavedSuppliers] = useState<SavedSupplier[]>([]);
   const [savedCustomers, setSavedCustomers] = useState<SavedCustomer[]>([]);
   const savedCustomersRef = useRef<SavedCustomer[]>([]);
   savedCustomersRef.current = savedCustomers;
@@ -635,6 +651,26 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     );
     return () => unsub();
   }, [active, canSeeSales, role]);
+
+  // Suppliers saved from the Suppliers page
+  useEffect(() => {
+    if (!active || !canSeePurchases) {
+      setSavedSuppliers([]);
+      return;
+    }
+    const unsub = onSnapshot(
+      query(collection(db, 'suppliers'), orderBy('createdAt', 'desc'), limit(1000)),
+      (snap) => {
+        const list: SavedSupplier[] = [];
+        snap.forEach((d) => list.push({ ...(d.data() as SavedSupplier), id: d.id }));
+        setSavedSuppliers(list);
+      },
+      (e: any) => {
+        console.warn('Suppliers listener error:', e?.message || e);
+      }
+    );
+    return () => unsub();
+  }, [active, canSeePurchases, role]);
 
   useEffect(() => {
     if (!active || !canSeePurchases) {
@@ -2644,6 +2680,50 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     } catch (err) {
       if (opId) revertTradeOp(opId);
       throw friendly(err, 'Could not apply advance.');
+    }
+  };
+
+  // Save a supplier's details / opening balance (creates the supplier record on first save)
+  const saveSupplier: TradeContextType['saveSupplier'] = async ({ docId, details, openingDue }) => {
+    assertOnline();
+    if (!permissions.canEditPurchase && !permissions.canCreatePurchase && !permissions.canRecordPurchasePayments) {
+      throw new Error('Your role is not allowed to edit suppliers.');
+    }
+    const name = (details.name || '').trim().replace(/\s+/g, ' ');
+    if (!name) throw new Error('Supplier name is required.');
+    const open = openingDue !== undefined && Math.abs(openingDue) > 0.004 ? Math.round(openingDue * 100) / 100 : undefined;
+    try {
+      if (docId) {
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'suppliers', docId), {
+          phone: details.phone?.trim() ? details.phone.trim() : deleteField(),
+          address: details.address?.trim() ? details.address.trim() : deleteField(),
+          gstin: details.gstin?.trim() ? details.gstin.trim().toUpperCase() : deleteField(),
+          ...(openingDue !== undefined ? { openingDue: open !== undefined ? open : deleteField() } : {}),
+        });
+        await batch.commit();
+      } else {
+        const ref = doc(collection(db, 'suppliers'));
+        const batch = writeBatch(db);
+        batch.set(
+          ref,
+          removeUndefinedFields({
+            id: ref.id,
+            name,
+            nameKey: customerNameKey(name),
+            phone: details.phone?.trim() || undefined,
+            address: details.address?.trim() || undefined,
+            gstin: details.gstin?.trim().toUpperCase() || undefined,
+            openingDue: open,
+            createdAt: new Date().toISOString(),
+            createdBy: realUserUid || undefined,
+            createdByName: realUserName || undefined,
+          })
+        );
+        await batch.commit();
+      }
+    } catch (err) {
+      throw friendly(err, 'Could not save supplier.');
     }
   };
 
@@ -5128,6 +5208,8 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         salesReturns,
         batteryChecks,
         customerAdvances,
+        savedSuppliers,
+        saveSupplier,
         savedCustomers,
         createCustomer,
         purchases,

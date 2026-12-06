@@ -20,6 +20,7 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { useInventory } from '../../context/InventoryContext';
 import { useTrade, PurchaseLineInput } from '../../context/TradeContext';
+import { customerNameKey } from './customerKhata';
 import { PartyInfo, Purchase, PurchaseReturn } from '../../types/inventory';
 import { getItemQuantity } from '../../utils/itemResolver';
 import { calcLine, formatINR, formatINRShort, GST_RATES, moneyPosition, round2, sumLines, todayISODate, weightedAverageCost } from '../../utils/tradeMath';
@@ -47,6 +48,7 @@ import {
   useToast,
   fmtDate,
   fmtDateTime,
+  OpeningBalanceField,
 } from './TradeUI';
 
 const STATUS: Record<Purchase['status'], { label: string; tone: Tone }> = {
@@ -76,6 +78,11 @@ interface SupplierSummary {
   poCount: number;
   totalBought: number;
   balanceToPay: number;
+  billsToPay: number;
+  openingDue: number; // + supplier owes you (Db), − you owe the supplier (Cr)
+  savedId?: string;
+  address: string;
+  gstin: string;
 }
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -154,6 +161,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
   const activeTab: PurchaseTab = mode === 'suppliers' ? 'suppliers' : 'orders';
   const [supplierKey, setSupplierKey] = useState<string | null>(null);
   const [paySupplierOpen, setPaySupplierOpen] = useState(false);
+  const [editSupplierOpen, setEditSupplierOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
   const [newOpen, setNewOpen] = useState<null | 'blank' | 'lowstock'>(null);
@@ -373,6 +381,10 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
           poCount: 0,
           totalBought: 0,
           balanceToPay: 0,
+          billsToPay: 0,
+          openingDue: 0,
+          address: '',
+          gstin: '',
         };
         map.set(key, entry);
       } else {
@@ -383,8 +395,41 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
       entry.poCount += 1;
       entry.purchaseIds.push(p.id);
       entry.totalBought = round2(entry.totalBought + (p.grandTotal || 0));
-      entry.balanceToPay = round2(entry.balanceToPay + Math.max(0, pos.balance));
+      entry.billsToPay = round2(entry.billsToPay + Math.max(0, pos.balance));
     }
+
+    // Saved suppliers: details and opening balance (also suppliers with no bill yet)
+    const used = new Set<string>();
+    for (const e of map.values()) {
+      const ek = customerNameKey(e.name);
+      const sv = (trade.savedSuppliers || []).find((x) => x.nameKey === ek);
+      if (sv) {
+        used.add(sv.id);
+        e.savedId = sv.id;
+        e.openingDue = sv.openingDue || 0;
+        e.address = sv.address || '';
+        e.gstin = sv.gstin || '';
+        if (sv.phone) e.phone = sv.phone;
+      }
+    }
+    for (const sv of trade.savedSuppliers || []) {
+      if (used.has(sv.id)) continue;
+      map.set(`saved:${sv.id}`, {
+        key: `saved:${sv.id}`,
+        purchaseIds: [],
+        name: sv.name,
+        phone: sv.phone || '',
+        poCount: 0,
+        totalBought: 0,
+        balanceToPay: 0,
+        billsToPay: 0,
+        openingDue: sv.openingDue || 0,
+        savedId: sv.id,
+        address: sv.address || '',
+        gstin: sv.gstin || '',
+      });
+    }
+    for (const e of map.values()) e.balanceToPay = round2(e.billsToPay - e.openingDue);
 
     return Array.from(map.values()).sort(
       (a, b) =>
@@ -392,7 +437,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
         b.totalBought - a.totalBought ||
         a.name.localeCompare(b.name)
     );
-  }, [purchases]);
+  }, [purchases, trade.savedSuppliers]);
 
   const exportExcel = () => {
     downloadExcelFile(
@@ -560,6 +605,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
           onOpenBill={(id) => setDetailId(id)}
           onPay={() => setPaySupplierOpen(true)}
           onNewPurchase={() => setNewOpen('blank')}
+          onEdit={permissions.canEditPurchase || permissions.canCreatePurchase ? () => setEditSupplierOpen(true) : undefined}
         />
       ) : (
       <>
@@ -877,6 +923,13 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
               : undefined
           }
           onClose={() => setDetailId(null)}
+        />
+      )}
+      {editSupplierOpen && selectedSupplier && (
+        <EditSupplierSheet
+          supplier={selectedSupplier}
+          onClose={() => setEditSupplierOpen(false)}
+          onSaved={() => showActionToast('Supplier saved', selectedSupplier.name, 'success')}
         />
       )}
       {paySupplierOpen && selectedSupplier && (
@@ -2345,7 +2398,8 @@ const SupplierAccountPage: React.FC<{
   onOpenBill: (id: string) => void;
   onPay: () => void;
   onNewPurchase: () => void;
-}> = ({ supplier, purchases, returns, showPrices, canPay, canCreate, onBack, onOpenBill, onPay, onNewPurchase }) => {
+  onEdit?: () => void;
+}> = ({ supplier, purchases, returns, showPrices, canPay, canCreate, onBack, onOpenBill, onPay, onNewPurchase, onEdit }) => {
   const live = purchases.filter((p) => p.status !== 'cancelled');
   const rows = useMemo(() => {
     const ev: Omit<SupRow, 'bal'>[] = [];
@@ -2396,16 +2450,27 @@ const SupplierAccountPage: React.FC<{
         paid: r.total || 0,
       });
     }
+    if (Math.abs(supplier.openingDue) > 0.009) {
+      ev.push({
+        id: 'opening',
+        ts: '1970-01-01T00:00:00',
+        date: '',
+        detail: 'Opening balance',
+        sub: supplier.openingDue < 0 ? 'Cr · you owe' : 'Db · supplier owes you',
+        bill: supplier.openingDue < 0 ? -supplier.openingDue : null,
+        paid: supplier.openingDue > 0 ? supplier.openingDue : null,
+      });
+    }
     ev.sort((a, b) => new Date(a.ts).getTime() - new Date(b.ts).getTime());
     let bal = 0;
     return ev.map((e) => {
       bal += (e.bill || 0) - (e.paid || 0);
       return { ...e, bal: Math.round(bal * 100) / 100 };
     });
-  }, [live, returns]);
+  }, [live, returns, supplier.openingDue]);
 
   const totalBought = live.reduce((a, p) => a + (p.grandTotal || 0), 0);
-  const toPay = Math.round(live.reduce((a, p) => a + moneyPosition(p).balance, 0) * 100) / 100;
+  const toPay = Math.round((live.reduce((a, p) => a + moneyPosition(p).balance, 0) - supplier.openingDue) * 100) / 100;
   const totalPaid = live.reduce((a, p) => a + moneyPosition(p).netPaid, 0);
   const hasPhone = (supplier.phone || '').replace(/\D/g, '').length >= 6;
 
@@ -2424,6 +2489,11 @@ const SupplierAccountPage: React.FC<{
             <div className="text-base font-black text-slate-900 truncate">{supplier.name}</div>
             {supplier.phone && <div className="text-xs text-slate-500">{supplier.phone}</div>}
           </div>
+          {onEdit && (
+            <button type="button" onClick={onEdit} aria-label="Edit supplier" className="w-9 h-9 rounded-full border border-slate-200 text-slate-600 hover:bg-slate-50 flex items-center justify-center shrink-0 cursor-pointer">
+              <Pencil className="w-4 h-4" />
+            </button>
+          )}
           {showPrices && (
             <div className="text-right shrink-0">
               <div className={`text-[10px] font-bold uppercase tracking-wider ${toPay > 0.009 ? 'text-amber-700' : 'text-emerald-700'}`}>
@@ -2488,7 +2558,7 @@ const SupplierAccountPage: React.FC<{
                 onClick={() => r.purchaseId && onOpenBill(r.purchaseId)}
                 className={`grid grid-cols-[46px_minmax(0,1fr)_56px_56px_60px] gap-1 px-2 py-2.5 text-[11px] sm:text-xs ${r.purchaseId ? 'cursor-pointer hover:bg-sky-50/50' : ''}`}
               >
-                <div className="text-slate-500 text-[9.5px] sm:text-xs whitespace-nowrap">{ddmmyySup(r.date)}</div>
+                <div className="text-slate-500 text-[9.5px] sm:text-xs whitespace-nowrap">{ddmmyySup(r.date) || '—'}</div>
                 <div className="min-w-0">
                   <div className="font-semibold leading-snug text-slate-800">{r.detail}</div>
                   {r.sub && <div className="text-[10px] text-slate-400 leading-tight mt-0.5 truncate">{r.sub}</div>}
@@ -2506,6 +2576,71 @@ const SupplierAccountPage: React.FC<{
 };
 
 // ---------------------------------------------------------------------------
+// Edit supplier — phone, address, GSTIN and opening balance (Cr / Db)
+// ---------------------------------------------------------------------------
+const EditSupplierSheet: React.FC<{
+  supplier: SupplierSummary;
+  onClose: () => void;
+  onSaved: () => void;
+}> = ({ supplier, onClose, onSaved }) => {
+  const { saveSupplier } = useTrade();
+  // Cr = you owe the supplier (stored negative), Db = the supplier owes you (stored positive)
+  const [obType, setObType] = useState<'cr' | 'db'>(supplier.openingDue > 0 ? 'db' : 'cr');
+  const [oldDue, setOldDue] = useState(supplier.openingDue ? String(Math.abs(supplier.openingDue)) : '');
+  const [phone, setPhone] = useState(supplier.phone || '');
+  const [address, setAddress] = useState(supplier.address || '');
+  const [gstin, setGstin] = useState(supplier.gstin || '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const submit = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const amt = Math.max(0, Number(oldDue) || 0);
+      await saveSupplier({
+        docId: supplier.savedId,
+        details: { name: supplier.name, phone: phone.trim(), address: address.trim(), gstin: gstin.trim() },
+        openingDue: obType === 'db' ? amt : -amt,
+      });
+      onSaved();
+      onClose();
+    } catch (e: any) {
+      setError(e?.message || 'Could not save supplier.');
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Sheet
+      open
+      onClose={onClose}
+      tone="sky"
+      icon={Pencil}
+      title="Edit supplier"
+      subtitle={supplier.name}
+      footer={
+        <PrimaryButton tone="sky" busy={busy} onClick={submit}>
+          Save
+        </PrimaryButton>
+      }
+    >
+      <Field label="Phone">
+        <input className={inputCls} inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="Optional" />
+      </Field>
+      <Field label="Address">
+        <input className={inputCls} value={address} onChange={(e) => setAddress(e.target.value)} placeholder="Address, city" />
+      </Field>
+      <Field label="GSTIN">
+        <input className={inputCls} value={gstin} onChange={(e) => setGstin(e.target.value.toUpperCase())} placeholder="Optional" />
+      </Field>
+      <OpeningBalanceField type={obType} amount={oldDue} onType={setObType} onAmount={setOldDue} />
+      <ErrorBox message={error} />
+    </Sheet>
+  );
+};
+
+// ---------------------------------------------------------------------------
 // Pay supplier — one amount, clears oldest bills first
 // ---------------------------------------------------------------------------
 const PaySupplierSheet: React.FC<{
@@ -2514,11 +2649,12 @@ const PaySupplierSheet: React.FC<{
   onClose: () => void;
   onPaid: (amount: number) => void;
 }> = ({ supplier, purchases, onClose, onPaid }) => {
-  const { recordPurchasePayment } = useTrade();
+  const { recordPurchasePayment, saveSupplier } = useTrade();
+  const owedOpening = Math.max(0, -supplier.openingDue);
   const unpaid = purchases
     .filter((p) => p.status !== 'cancelled' && moneyPosition(p).balance > 0.009)
     .sort((a, b) => new Date(billDateOf(a)).getTime() - new Date(billDateOf(b)).getTime());
-  const due = Math.round(unpaid.reduce((a, p) => a + moneyPosition(p).balance, 0) * 100) / 100;
+  const due = Math.round((unpaid.reduce((a, p) => a + moneyPosition(p).balance, 0) + owedOpening) * 100) / 100;
   const [amount, setAmount] = useState(String(due));
   const [date, setDate] = useState(todayISODate());
   const [mode, setMode] = useState<string>('cash');
@@ -2529,6 +2665,9 @@ const PaySupplierSheet: React.FC<{
   const amt = Number(amount) || 0;
   const plan: { po: Purchase; pay: number }[] = [];
   let left = amt;
+  // The opening balance is the oldest amount, so it is cleared first
+  const openingPay = Math.round(Math.min(left, owedOpening) * 100) / 100;
+  left -= openingPay;
   for (const po of unpaid) {
     if (left <= 0.009) break;
     const pay = Math.min(left, moneyPosition(po).balance);
@@ -2543,6 +2682,13 @@ const PaySupplierSheet: React.FC<{
     setBusy(true);
     setError(null);
     try {
+      if (openingPay > 0.009) {
+        await saveSupplier({
+          docId: supplier.savedId,
+          details: { name: supplier.name, phone: supplier.phone, address: supplier.address, gstin: supplier.gstin },
+          openingDue: Math.round((supplier.openingDue + openingPay) * 100) / 100,
+        });
+      }
       for (const step of plan) {
         await recordPurchasePayment(step.po.id, { amount: step.pay, date, mode: mode as any, note: note.trim() || undefined });
       }
@@ -2598,9 +2744,15 @@ const PaySupplierSheet: React.FC<{
       <Field label="Note">
         <input className={inputCls} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Optional" />
       </Field>
-      {plan.length > 0 && (
+      {(plan.length > 0 || openingPay > 0.009) && (
         <InfoBox>
-          Clears oldest bills first:{' '}
+          Clears oldest first:{' '}
+          {openingPay > 0.009 && (
+            <span>
+              <b>Opening balance</b> {formatINR(openingPay, false)}
+              {plan.length > 0 ? ', ' : ''}
+            </span>
+          )}
           {plan.map((s, i) => (
             <span key={s.po.id}>
               {i > 0 ? ', ' : ''}
