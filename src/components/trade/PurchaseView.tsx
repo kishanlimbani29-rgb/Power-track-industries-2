@@ -2584,7 +2584,7 @@ const SupplierAccountPage: React.FC<{
             {(supplier.name.trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join('') || '?').toUpperCase()}
           </div>
           <div className="min-w-0 flex-1">
-            <div className="text-base font-black text-slate-900 truncate">{supplier.name}</div>
+            <div className="text-base font-black text-slate-900 leading-snug break-words" style={CLAMP_2_LINES}>{supplier.name}</div>
             {supplier.phone && <div className="text-xs text-slate-500">{supplier.phone}</div>}
           </div>
           {onEdit && (
