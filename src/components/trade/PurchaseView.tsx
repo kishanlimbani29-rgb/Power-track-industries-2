@@ -106,6 +106,35 @@ const isPoLate = (p: Purchase, todayKey: string): boolean =>
   Boolean(p.expectedDate) &&
   toLocalDayKey(p.expectedDate) < todayKey;
 
+// Purchase list rows: Bill no. · Supplier · Amount (same look as the Sales list)
+const PO_ROW_GRID: React.CSSProperties = { gridTemplateColumns: '52px minmax(0, 1fr) auto' };
+const CLAMP_2_LINES: React.CSSProperties = {
+  display: '-webkit-box',
+  WebkitLineClamp: 2,
+  WebkitBoxOrient: 'vertical',
+  overflow: 'hidden',
+  overflowWrap: 'anywhere',
+};
+const fmtMoney = (n: number): string => formatINR(n, Math.abs(n % 1) > 0.0001);
+
+// Supplier's own bill no. (typed on the purchase), or '' if none.
+const poBillNo = (p: Purchase): string =>
+  ((p.receipts || []).find((r) => r.billNumber && String(r.billNumber).trim())?.billNumber || '').toString().trim();
+
+// Day a purchase belongs to in the list: its bill date, else the day it was entered.
+const poDayKey = (p: Purchase): string => {
+  const bd = (p.receipts || []).find((r) => r.billDate)?.billDate;
+  return bd ? toLocalDayKey(bd) : toLocalDayKey(p.createdAt);
+};
+
+// Newest day first, then newest entry first inside a day.
+const cmpFeed = (a: { dayKey: string; timestamp: string }, b: { dayKey: string; timestamp: string }): number =>
+  a.dayKey !== b.dayKey
+    ? a.dayKey < b.dayKey
+      ? 1
+      : -1
+    : (new Date(b.timestamp).getTime() || 0) - (new Date(a.timestamp).getTime() || 0);
+
 const normPhoneDigits = (phone?: string): string => {
   const digits = String(phone || '').replace(/\D/g, '');
   if (digits.length < 7) return '';
@@ -181,6 +210,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
         if (!q) return true;
         return (
           p.poNumber.toLowerCase().includes(q) ||
+          poBillNo(p).toLowerCase().includes(q) ||
           p.supplier.name.toLowerCase().includes(q) ||
           (p.supplier.phone || '').toLowerCase().includes(q) ||
           p.lines.some((l) => l.itemName.toLowerCase().includes(q))
@@ -221,7 +251,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
         type: 'po',
         data: p,
         timestamp: p.createdAt,
-        dayKey: toLocalDayKey(p.createdAt),
+        dayKey: poDayKey(p),
       }));
       const returnEntries: PurchaseFeedEntry[] = filteredReturns.map((r) => {
         const ts = r.createdAt || r.date || '';
@@ -232,18 +262,16 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
           dayKey: toLocalDayKey(r.createdAt || r.date),
         };
       });
-      return [...poEntries, ...returnEntries].sort(
-        (a, b) => (new Date(b.timestamp).getTime() || 0) - (new Date(a.timestamp).getTime() || 0)
-      );
+      return [...poEntries, ...returnEntries].sort(cmpFeed);
     }
     return [...filtered]
       .map((p) => ({
         type: 'po' as const,
         data: p,
         timestamp: p.createdAt,
-        dayKey: toLocalDayKey(p.createdAt),
+        dayKey: poDayKey(p),
       }))
-      .sort((a, b) => (new Date(b.timestamp).getTime() || 0) - (new Date(a.timestamp).getTime() || 0));
+      .sort(cmpFeed);
   }, [filter, filtered, filteredReturns]);
 
   // Day-grouped feed for the Daily Purchase Register
@@ -255,6 +283,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
       poCount: number;
       returnCount: number;
       dayTotal: number;
+      dayDue: number;
     }[] = [];
     const byKey = new Map<string, (typeof groups)[number]>();
 
@@ -268,6 +297,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
           poCount: 0,
           returnCount: 0,
           dayTotal: 0,
+          dayDue: 0,
         };
         byKey.set(entry.dayKey, grp);
         groups.push(grp);
@@ -277,6 +307,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
         if (entry.data.status !== 'cancelled') {
           grp.poCount += 1;
           grp.dayTotal = round2(grp.dayTotal + (entry.data.grandTotal || 0));
+          grp.dayDue = round2(grp.dayDue + Math.max(0, moneyPosition(entry.data).balance));
         }
       } else {
         grp.returnCount += 1;
@@ -284,6 +315,28 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
     }
     return groups;
   }, [feedItems, todayKey, yesterdayKey]);
+
+  // Totals for the bills shown in the list
+  const listTotals = useMemo(() => {
+    let total = 0;
+    let paid = 0;
+    let due = 0;
+    let returns = 0;
+    let bills = 0;
+    for (const e of feedItems) {
+      if (e.type === 'return') {
+        returns += e.data.total || 0;
+        continue;
+      }
+      if (e.data.status === 'cancelled') continue;
+      const pos = moneyPosition(e.data);
+      bills += 1;
+      total += e.data.grandTotal || 0;
+      paid += Math.max(0, pos.netPaid);
+      due += Math.max(0, pos.balance);
+    }
+    return { total: round2(total), paid: round2(paid), due: round2(due), returns: round2(returns), bills };
+  }, [feedItems]);
 
   // Suppliers derived from non-cancelled purchases grouped by supplier phone (or name if no phone)
   const supplierList = useMemo<SupplierSummary[]>(() => {
@@ -475,7 +528,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
   }
 
   return (
-    <div className="space-y-3.5 max-w-[900px] mx-auto pb-36 overflow-x-clip">
+    <div className="space-y-3.5 max-w-[900px] mx-auto pb-28 overflow-x-clip">
       {selectedSupplier ? (
         <SupplierAccountPage
           supplier={selectedSupplier}
@@ -491,46 +544,6 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
         />
       ) : (
       <>
-      {/* 1. HEADER: One compact row */}
-      <div className="flex items-center justify-end sm:justify-between gap-2">
-        <div className="hidden sm:flex items-center gap-2.5 min-w-0">
-          <div className="w-9 h-9 shrink-0 rounded-xl bg-sky-50 border border-sky-200 text-sky-600 flex items-center justify-center">
-            <ShoppingBag className="w-4 h-4" />
-          </div>
-          <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight truncate">
-            Purchase
-          </h1>
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          {permissions.canExportExcel && (
-            <button
-              type="button"
-              onClick={exportExcel}
-              title="Export Excel"
-              aria-label="Export Excel"
-              className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition cursor-pointer shadow-2xs"
-            >
-              <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span>Excel</span>
-            </button>
-          )}
-          {permissions.canCreatePurchase && (
-            <button
-              type="button"
-              onClick={() => setNewOpen('lowstock')}
-              title="From Low Stock"
-              aria-label="From Low Stock"
-              className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-bold transition cursor-pointer shadow-2xs"
-            >
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-              <span className="hidden sm:inline">From Low Stock</span>
-              <span className="sm:hidden">Low Stock</span>
-            </button>
-          )}
-        </div>
-      </div>
-
       {trade.tradeError && <ErrorBox message={trade.tradeError} />}
 
       {/* ====================================================================
@@ -538,104 +551,76 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
       ==================================================================== */}
       {activeTab === 'orders' && (
         <div className="space-y-3">
-          {/* Search + Filter Chips */}
-          <div className="bg-white rounded-2xl border border-slate-200 p-2.5 space-y-2 shadow-2xs">
-            <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200">
-              <Search className="w-4 h-4 text-slate-400 shrink-0" />
-              <input
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search PO, supplier or item…"
-                className="flex-1 min-w-0 bg-transparent text-sm outline-none text-slate-900 placeholder:text-slate-400"
-              />
-              {search && (
-                <button
-                  type="button"
-                  onClick={() => setSearch('')}
-                  aria-label="Clear search"
-                  className="text-slate-400 hover:text-slate-700 cursor-pointer shrink-0"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-            <div className="flex gap-1.5 overflow-x-auto no-scrollbar">
-              {(
-                [
-                  ['all', purchaseReturns.length > 0 ? `All (${purchases.length + purchaseReturns.length})` : 'All'],
-                  ['open', 'To receive'],
-                  ['late', lateCount > 0 ? `Late (${lateCount})` : 'Late'],
-                  ...(showPrices ? [['unpaid', 'Unpaid']] : []),
-                  ['received', 'Received'],
-                  ['cancelled', 'Cancelled'],
-                  ...(permissions.canViewPurchaseOption
-                    ? [['returns', purchaseReturns.length > 0 ? `Returns (${purchaseReturns.length})` : 'Returns']]
-                    : []),
-                ] as [Filter, string][]
-              ).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setFilter(id)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap cursor-pointer shrink-0 transition ${
-                    filter === id
-                      ? id === 'late'
-                        ? 'bg-rose-600 text-white'
-                        : 'bg-slate-900 text-white'
-                      : id === 'late' && lateCount > 0
-                      ? 'bg-rose-50 text-rose-700 border border-rose-200'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+          {/* Search */}
+          <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-2xl bg-white border border-slate-200 shadow-2xs">
+            <Search className="w-4 h-4 text-slate-400 shrink-0" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search bill no., supplier or item…"
+              className="flex-1 min-w-0 bg-transparent text-sm outline-none text-slate-900 placeholder:text-slate-400"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                aria-label="Clear search"
+                className="text-slate-400 hover:text-slate-700 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
           </div>
 
-          {/* Day-Grouped Compact PO & Return Rows */}
+          {/* Compact bill list: Bill · Supplier · Amount, grouped by day */}
           {dayGroups.length === 0 ? (
             <Empty
               text={
-                filter === 'returns'
-                  ? 'No purchase returns yet.'
-                  : purchases.length === 0 && purchaseReturns.length === 0
-                  ? 'No purchase orders yet.'
-                  : 'No orders or returns match this filter.'
+                purchases.length === 0 && purchaseReturns.length === 0
+                  ? 'No purchases yet.'
+                  : 'No purchases match your search.'
               }
             />
           ) : (
-            <div className="space-y-3">
+            <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
+              {/* Column headings */}
+              <div
+                className="grid gap-2 items-center px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-bold tracking-wider text-slate-500"
+                style={PO_ROW_GRID}
+              >
+                <span>BILL</span>
+                <span>SUPPLIER</span>
+                {showPrices && <span className="text-right">AMOUNT</span>}
+              </div>
+
               {dayGroups.map((grp) => {
-                const rightParts: string[] = [];
-                if (showPrices && grp.poCount > 0) {
-                  rightParts.push(formatINR(grp.dayTotal, grp.dayTotal % 1 !== 0));
-                }
+                const countParts: string[] = [];
                 if (grp.poCount > 0) {
-                  rightParts.push(`${grp.poCount} ${grp.poCount === 1 ? 'PO' : 'POs'}`);
-                } else if (grp.returnCount > 0) {
-                  rightParts.push(`${grp.returnCount} ${grp.returnCount === 1 ? 'return' : 'returns'}`);
-                } else {
-                  rightParts.push('Cancelled');
+                  countParts.push(grp.poCount + ' ' + (grp.poCount === 1 ? 'bill' : 'bills'));
+                }
+                if (grp.returnCount > 0) {
+                  countParts.push(grp.returnCount + ' ' + (grp.returnCount === 1 ? 'return' : 'returns'));
                 }
 
                 return (
-                  <div
-                    key={grp.dayKey}
-                    className="bg-white rounded-2xl border border-slate-200 overflow-x-clip shadow-2xs"
-                  >
-                    {/* Sticky Day Header */}
-                    <div
-                      style={{ top: 'calc(4rem + env(safe-area-inset-top))' }}
-                      className="sticky z-10 px-3.5 py-2 rounded-t-2xl bg-slate-100/95 backdrop-blur-xs border-b border-slate-200 flex items-center justify-between gap-2 text-[11px] font-bold text-slate-700"
-                    >
-                      <span className="truncate">{grp.label}</span>
-                      <span className="shrink-0 font-mono tabular-nums text-slate-800">
-                        {rightParts.join(' · ')}
+                  <div key={grp.dayKey}>
+                    {/* Day header: date · count on the left, total · due on the right */}
+                    <div className="px-3.5 py-1.5 bg-indigo-50 border-b border-indigo-100 flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-xs">
+                      <span className="font-bold text-indigo-800">
+                        {grp.label} · {countParts.join(' · ') || 'Cancelled'}
                       </span>
+                      {showPrices && grp.poCount > 0 && (
+                        <span className="tabular-nums text-slate-700">
+                          <span className="font-bold">{fmtMoney(grp.dayTotal)}</span>
+                          {grp.dayDue > 0.009 && (
+                            <span className="text-rose-700 font-semibold"> · due {fmtMoney(grp.dayDue)}</span>
+                          )}
+                        </span>
+                      )}
                     </div>
 
-                    <div className="divide-y divide-slate-100 rounded-b-2xl overflow-hidden">
+                    {/* One line per bill */}
+                    <div className="divide-y divide-slate-100">
                       {grp.entries.map((entry) => {
                         if (entry.type === 'return') {
                           const r = entry.data;
@@ -644,150 +629,81 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
                               key={`ret-${r.id}`}
                               type="button"
                               onClick={() => setReturnDetail(r)}
-                              className="w-full text-left px-3 py-2.5 flex items-center gap-2 hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
+                              className="w-full text-left grid gap-2 items-center px-3.5 py-1.5 min-h-[44px] hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
+                              style={PO_ROW_GRID}
                             >
-                              {/* Left */}
-                              <div className="min-w-0 flex-1">
-                                <div className="text-xs sm:text-sm font-mono font-bold text-slate-900 truncate">
-                                  {r.returnNumber}
-                                </div>
-                                <div className="text-[11px] text-slate-500 truncate mt-0.5">
-                                  {r.supplierName}
-                                </div>
-                              </div>
-
-                              {/* Middle */}
-                              <div className="w-[74px] sm:w-[110px] shrink-0 text-left">
-                                <div className="text-[11px] font-medium text-slate-600 truncate">
-                                  {r.lines.length} {r.lines.length === 1 ? 'item' : 'items'}
-                                </div>
-                                <div className="text-[10px] font-mono text-slate-400 truncate mt-0.5">
-                                  {r.poNumber}
-                                </div>
-                              </div>
-
-                              {/* Right */}
-                              <div className="shrink-0 text-right flex flex-col items-end gap-0.5">
-                                <div className="flex items-center justify-end gap-1.5">
-                                  {showPrices && (
-                                    <span className="text-xs sm:text-sm font-bold font-mono tabular-nums text-slate-900">
-                                      – {formatINR(r.total, r.total % 1 !== 0)}
-                                    </span>
-                                  )}
-                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
-                                    Return
-                                  </span>
-                                </div>
-                              </div>
+                              <span className="text-[11px] font-bold text-purple-700">Return</span>
+                              <span className="text-sm font-semibold text-slate-900 leading-snug" style={CLAMP_2_LINES}>
+                                {r.supplierName}
+                              </span>
+                              {showPrices && (
+                                <span className="text-sm font-bold font-mono tabular-nums text-purple-700 text-right whitespace-nowrap">
+                                  −{fmtMoney(r.total)}
+                                </span>
+                              )}
                             </button>
                           );
                         }
 
                         const p = entry.data;
-                        const pos = moneyPosition(p);
+                        const billNo = poBillNo(p);
+                        const cancelled = p.status === 'cancelled';
                         const late = isPoLate(p, todayKey);
-
-                        // Received bar calculations for partly_received
-                        const totalLines = p.lines.length;
-                        const completedLines = p.lines.filter(
-                          (l) => ((p.receivedQty || {})[l.itemId] || 0) >= l.quantity - 1e-9
-                        ).length;
-                        const totalOrderedQty = p.lines.reduce((s, l) => s + (l.quantity || 0), 0);
-                        const totalGotQty = p.lines.reduce(
-                          (s, l) => s + Math.min(l.quantity || 0, (p.receivedQty || {})[l.itemId] || 0),
-                          0
-                        );
-                        const pctBar =
-                          totalLines > 0
-                            ? completedLines > 0
-                              ? Math.round((completedLines / totalLines) * 100)
-                              : totalOrderedQty > 0
-                              ? Math.round((totalGotQty / totalOrderedQty) * 100)
-                              : 0
-                            : 0;
-
-                        let chipLabel = 'Ordered';
-                        let chipClass = 'bg-indigo-50 text-indigo-700 border-indigo-200';
-                        if (p.status === 'cancelled') {
-                          chipLabel = 'Cancelled';
-                          chipClass = 'bg-slate-100 text-slate-600 border-slate-200';
-                        } else if (p.status === 'received') {
-                          chipLabel = 'Received';
-                          chipClass = 'bg-emerald-50 text-emerald-700 border-emerald-200';
-                        } else if (late) {
-                          chipLabel = 'Late';
-                          chipClass = 'bg-rose-50 text-rose-700 border-rose-200';
-                        } else if (p.status === 'partly_received') {
-                          chipLabel = 'Part received';
-                          chipClass = 'bg-sky-50 text-sky-700 border-sky-200';
-                        }
-
-                        const showPaySub =
-                          showPrices && p.status !== 'cancelled' && pos.balance > 0.009;
-                        const paySubText =
-                          pos.status === 'partly_paid' ? 'Part paid' : 'Unpaid';
+                        // Only orders whose goods have not fully arrived get a small note under the name
+                        const goodsNote = cancelled
+                          ? 'Cancelled'
+                          : late
+                          ? 'Late'
+                          : p.status === 'ordered'
+                          ? 'To receive'
+                          : p.status === 'partly_received'
+                          ? 'Part received'
+                          : '';
 
                         return (
                           <button
                             key={p.id}
                             type="button"
                             onClick={() => setDetailId(p.id)}
-                            className="w-full text-left px-3 py-2.5 flex items-center gap-2 hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
+                            className="w-full text-left grid gap-2 items-center px-3.5 py-1.5 min-h-[44px] hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
+                            style={PO_ROW_GRID}
                           >
-                            {/* Left: PO number bold + supplier name small grey */}
-                            <div className="min-w-0 flex-1">
-                              <div className="text-xs sm:text-sm font-mono font-bold text-slate-900 truncate">
-                                {p.poNumber}
-                              </div>
-                              <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                            <span
+                              className={
+                                'text-[13px] font-extrabold font-mono tabular-nums leading-tight break-all ' +
+                                (billNo && !cancelled ? 'text-slate-800' : 'text-slate-400')
+                              }
+                            >
+                              {billNo || '—'}
+                            </span>
+                            <span className="min-w-0">
+                              <span
+                                className={'block text-sm font-semibold leading-snug ' + (cancelled ? 'text-slate-400' : 'text-slate-900')}
+                                style={CLAMP_2_LINES}
+                              >
                                 {p.supplier.name}
-                              </div>
-                            </div>
-
-                            {/* Middle: item count + received progress bar when partly received */}
-                            <div className="w-[70px] sm:w-[96px] shrink-0 text-left">
-                              <div className="text-[11px] font-medium text-slate-600 truncate">
-                                {totalLines} {totalLines === 1 ? 'item' : 'items'}
-                              </div>
-                              {p.status === 'partly_received' && (
-                                <div className="mt-1">
-                                  <div className="text-[10px] font-mono font-semibold text-sky-700 leading-none">
-                                    {completedLines}/{totalLines} recd
-                                  </div>
-                                  <div className="h-1 rounded-full bg-slate-100 mt-1 overflow-hidden">
-                                    <div
-                                      className="h-1 rounded-full bg-sky-500"
-                                      style={{ width: `${Math.min(100, Math.max(8, pctBar))}%` }}
-                                    />
-                                  </div>
-                                </div>
-                              )}
-                            </div>
-
-                            {/* Right: Amount (if showPrices) + single status chip + Unpaid/Part paid under amount */}
-                            <div className="shrink-0 text-right flex flex-col items-end gap-0.5">
-                              <div className="flex items-center justify-end gap-1.5">
-                                {showPrices && (
-                                  <span className="text-xs sm:text-sm font-bold font-mono tabular-nums text-slate-900">
-                                    {formatINR(p.grandTotal, p.grandTotal % 1 !== 0)}
-                                  </span>
-                                )}
+                              </span>
+                              {goodsNote && (
                                 <span
-                                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border whitespace-nowrap ${chipClass}`}
+                                  className={
+                                    'block text-[10px] font-bold leading-tight mt-0.5 ' +
+                                    (cancelled ? 'text-slate-400' : late ? 'text-rose-600' : 'text-sky-700')
+                                  }
                                 >
-                                  {chipLabel}
-                                </span>
-                              </div>
-                              {showPaySub && (
-                                <span
-                                  className={`text-[10px] font-bold leading-none ${
-                                    pos.status === 'partly_paid' ? 'text-amber-600' : 'text-rose-600'
-                                  }`}
-                                >
-                                  {paySubText}
+                                  {goodsNote}
                                 </span>
                               )}
-                            </div>
+                            </span>
+                            {showPrices && (
+                              <span
+                                className={
+                                  'text-sm font-bold font-mono tabular-nums text-right whitespace-nowrap ' +
+                                  (cancelled ? 'text-slate-400 line-through' : 'text-slate-900')
+                                }
+                              >
+                                {fmtMoney(p.grandTotal)}
+                              </span>
+                            )}
                           </button>
                         );
                       })}
@@ -800,6 +716,35 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
 
           {filter !== 'returns' && (
             <LoadMore show={trade.hasMorePurchases} onClick={trade.loadMorePurchases} />
+          )}
+
+          {/* Totals for the bills shown */}
+          {showPrices && dayGroups.length > 0 && (
+            <div className="bg-slate-900 text-white rounded-2xl p-3.5 shadow-sm">
+              <div className="grid grid-cols-3 gap-2 text-center">
+                <div className="min-w-0">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Purchases</div>
+                  <div className="text-xs sm:text-sm font-bold font-mono tabular-nums mt-0.5 truncate">{fmtMoney(listTotals.total)}</div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">
+                    {listTotals.bills} {listTotals.bills === 1 ? 'bill' : 'bills'}
+                  </div>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Paid</div>
+                  <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-emerald-400 mt-0.5 truncate">{fmtMoney(listTotals.paid)}</div>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Due</div>
+                  <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-rose-400 mt-0.5 truncate">{fmtMoney(listTotals.due)}</div>
+                </div>
+              </div>
+              {listTotals.returns > 0.009 && (
+                <div className="mt-2.5 pt-2 border-t border-slate-700 flex items-center justify-center gap-2 text-[11px] text-slate-400">
+                  <span className="font-semibold uppercase tracking-wider">Returns</span>
+                  <span className="font-mono tabular-nums font-bold text-purple-300">{fmtMoney(listTotals.returns)}</span>
+                </div>
+              )}
+            </div>
           )}
         </div>
       )}
@@ -848,6 +793,23 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
               ))}
             </div>
           )}
+
+          {showPrices && supplierList.length > 0 && (
+            <div className="bg-slate-900 text-white rounded-2xl p-3.5 shadow-sm">
+              <div className="grid grid-cols-2 gap-2 text-center">
+                <div className="min-w-0">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Suppliers</div>
+                  <div className="text-xs sm:text-sm font-bold font-mono tabular-nums mt-0.5">{supplierList.length}</div>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">To pay</div>
+                  <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-rose-400 mt-0.5 truncate">
+                    {fmtMoney(round2(supplierList.reduce((a, x) => a + Math.max(0, x.balanceToPay), 0)))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -859,47 +821,13 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
         <button
           type="button"
           onClick={() => setNewOpen('blank')}
-          style={{ bottom: 'calc(4rem + env(safe-area-inset-bottom))' }}
+          style={{ bottom: 'calc(1.25rem + env(safe-area-inset-bottom))' }}
           className="fixed right-4 z-30 inline-flex items-center gap-1.5 px-4 py-2.5 rounded-full text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-lg cursor-pointer active:scale-95 transition"
         >
           <Plus className="w-4 h-4" />
           <span>New purchase</span>
         </button>
       )}
-
-      {/* 4. SLIM SUMMARY BAR FIXED AT BOTTOM */}
-      <div
-        style={{ paddingBottom: 'calc(0.5rem + env(safe-area-inset-bottom))' }}
-        className="fixed bottom-0 left-0 right-0 lg:left-64 z-20 bg-slate-900 text-white border-t border-slate-800 px-3 py-2"
-      >
-        <div className="max-w-[900px] mx-auto text-center text-xs font-semibold tabular-nums truncate">
-          {showPrices ? (
-            <>
-              <span className="text-slate-300">30 days </span>
-              <span className="font-bold text-white">{formatINRShort(stats.total30d)}</span>
-              <span className="text-slate-500"> · </span>
-              <span className="text-slate-300">POs </span>
-              <span className="font-bold text-white">{stats.open}</span>
-              <span className="text-slate-500"> · </span>
-              <span className="text-slate-300">To receive </span>
-              <span className="font-bold text-sky-300">{stats.pendingLines}</span>
-              <span className="text-slate-500"> · </span>
-              <span className="text-slate-300">To pay </span>
-              <span className="font-bold text-rose-400">{formatINRShort(stats.payable)}</span>
-            </>
-          ) : (
-            <>
-              <span className="text-slate-300">30 days</span>
-              <span className="text-slate-500"> · </span>
-              <span className="text-slate-300">POs </span>
-              <span className="font-bold text-white">{stats.open}</span>
-              <span className="text-slate-500"> · </span>
-              <span className="text-slate-300">To receive </span>
-              <span className="font-bold text-sky-300">{stats.pendingLines}</span>
-            </>
-          )}
-        </div>
-      </div>
 
       {/* Existing Modals / Sheets */}
       {paySupplierOpen && selectedSupplier && (
