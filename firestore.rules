@@ -512,6 +512,16 @@ service cloud.firestore {
       allow delete: if canDeleteSales() && isValidId(customerId);
     }
 
+    // Suppliers saved from the Suppliers page (details and opening balance)
+    match /suppliers/{supplierId} {
+      allow get: if (canViewPurchase() || canReceivePurchase()) && isValidId(supplierId);
+      allow list: if canViewPurchase() || canReceivePurchase();
+      allow create: if (canCreatePurchase() || canEditPurchase()) && isValidId(supplierId) &&
+        request.resource.data.name is string && request.resource.data.name.size() > 0;
+      allow update: if (canEditPurchase() || canRecordPurchasePayments()) && isValidId(supplierId);
+      allow delete: if canDeletePurchase() && isValidId(supplierId);
+    }
+
     // Quotations (price quotes). They never change stock or the customer's khata.
     match /quotations/{quoteId} {
       allow get: if canViewSales() && isValidId(quoteId);

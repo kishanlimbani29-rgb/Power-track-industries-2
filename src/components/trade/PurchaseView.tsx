@@ -14,15 +14,20 @@ import {
   PackageCheck,
   Pencil,
   ChevronRight,
+  FileText,
+  MoreVertical,
   X,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useInventory } from '../../context/InventoryContext';
 import { useTrade, PurchaseLineInput } from '../../context/TradeContext';
+import { customerNameKey } from './customerKhata';
+import { MakePaymentsPage } from './MakePaymentsPage';
 import { PartyInfo, Purchase, PurchaseReturn } from '../../types/inventory';
 import { getItemQuantity } from '../../utils/itemResolver';
 import { calcLine, formatINR, formatINRShort, GST_RATES, moneyPosition, round2, sumLines, todayISODate, weightedAverageCost } from '../../utils/tradeMath';
-import { purchaseOrderPdf, purchaseReturnPdf } from '../../utils/tradeDocuments';
+import { purchaseOrderPdf, purchaseReturnPdf, purchaseFileName, purchaseTitle, supplierStatementPdf, SupplierStatementRow } from '../../utils/tradeDocuments';
+import { shareOrDownloadPdf } from '../../utils/tradePdf';
 import { downloadExcelFile } from '../../utils/fileDownload';
 import { formatShortDate } from '../../utils/numberFormat';
 import { canChangeEntry, formatLockReason } from '../../utils/changeWindow';
@@ -46,6 +51,7 @@ import {
   useToast,
   fmtDate,
   fmtDateTime,
+  OpeningBalanceField,
 } from './TradeUI';
 
 const STATUS: Record<Purchase['status'], { label: string; tone: Tone }> = {
@@ -75,6 +81,11 @@ interface SupplierSummary {
   poCount: number;
   totalBought: number;
   balanceToPay: number;
+  billsToPay: number;
+  openingDue: number; // + supplier owes you (Db), − you owe the supplier (Cr)
+  savedId?: string;
+  address: string;
+  gstin: string;
 }
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -106,6 +117,35 @@ const isPoLate = (p: Purchase, todayKey: string): boolean =>
   Boolean(p.expectedDate) &&
   toLocalDayKey(p.expectedDate) < todayKey;
 
+// Purchase list rows: Bill no. · Supplier · Amount (same look as the Sales list)
+const PO_ROW_GRID: React.CSSProperties = { gridTemplateColumns: '52px minmax(0, 1fr) auto' };
+const CLAMP_2_LINES: React.CSSProperties = {
+  display: '-webkit-box',
+  WebkitLineClamp: 2,
+  WebkitBoxOrient: 'vertical',
+  overflow: 'hidden',
+  overflowWrap: 'anywhere',
+};
+const fmtMoney = (n: number): string => formatINR(n, Math.abs(n % 1) > 0.0001);
+
+// Supplier's own bill no. (typed on the purchase), or '' if none.
+const poBillNo = (p: Purchase): string =>
+  ((p.receipts || []).find((r) => r.billNumber && String(r.billNumber).trim())?.billNumber || '').toString().trim();
+
+// Day a purchase belongs to in the list: its bill date, else the day it was entered.
+const poDayKey = (p: Purchase): string => {
+  const bd = (p.receipts || []).find((r) => r.billDate)?.billDate;
+  return bd ? toLocalDayKey(bd) : toLocalDayKey(p.createdAt);
+};
+
+// Newest day first, then newest entry first inside a day.
+const cmpFeed = (a: { dayKey: string; timestamp: string }, b: { dayKey: string; timestamp: string }): number =>
+  a.dayKey !== b.dayKey
+    ? a.dayKey < b.dayKey
+      ? 1
+      : -1
+    : (new Date(b.timestamp).getTime() || 0) - (new Date(a.timestamp).getTime() || 0);
+
 const normPhoneDigits = (phone?: string): string => {
   const digits = String(phone || '').replace(/\D/g, '');
   if (digits.length < 7) return '';
@@ -123,7 +163,9 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
   // Purchase page shows bills; the Suppliers page (side menu) shows suppliers
   const activeTab: PurchaseTab = mode === 'suppliers' ? 'suppliers' : 'orders';
   const [supplierKey, setSupplierKey] = useState<string | null>(null);
-  const [paySupplierOpen, setPaySupplierOpen] = useState(false);
+  const [payPageOpen, setPayPageOpen] = useState(false);
+  const [savedPrompt, setSavedPrompt] = useState<{ id: string; supplier: string; total: number; warning?: string } | null>(null);
+  const [editSupplierOpen, setEditSupplierOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
   const [newOpen, setNewOpen] = useState<null | 'blank' | 'lowstock'>(null);
@@ -181,6 +223,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
         if (!q) return true;
         return (
           p.poNumber.toLowerCase().includes(q) ||
+          poBillNo(p).toLowerCase().includes(q) ||
           p.supplier.name.toLowerCase().includes(q) ||
           (p.supplier.phone || '').toLowerCase().includes(q) ||
           p.lines.some((l) => l.itemName.toLowerCase().includes(q))
@@ -221,7 +264,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
         type: 'po',
         data: p,
         timestamp: p.createdAt,
-        dayKey: toLocalDayKey(p.createdAt),
+        dayKey: poDayKey(p),
       }));
       const returnEntries: PurchaseFeedEntry[] = filteredReturns.map((r) => {
         const ts = r.createdAt || r.date || '';
@@ -232,18 +275,16 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
           dayKey: toLocalDayKey(r.createdAt || r.date),
         };
       });
-      return [...poEntries, ...returnEntries].sort(
-        (a, b) => (new Date(b.timestamp).getTime() || 0) - (new Date(a.timestamp).getTime() || 0)
-      );
+      return [...poEntries, ...returnEntries].sort(cmpFeed);
     }
     return [...filtered]
       .map((p) => ({
         type: 'po' as const,
         data: p,
         timestamp: p.createdAt,
-        dayKey: toLocalDayKey(p.createdAt),
+        dayKey: poDayKey(p),
       }))
-      .sort((a, b) => (new Date(b.timestamp).getTime() || 0) - (new Date(a.timestamp).getTime() || 0));
+      .sort(cmpFeed);
   }, [filter, filtered, filteredReturns]);
 
   // Day-grouped feed for the Daily Purchase Register
@@ -255,6 +296,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
       poCount: number;
       returnCount: number;
       dayTotal: number;
+      dayDue: number;
     }[] = [];
     const byKey = new Map<string, (typeof groups)[number]>();
 
@@ -268,6 +310,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
           poCount: 0,
           returnCount: 0,
           dayTotal: 0,
+          dayDue: 0,
         };
         byKey.set(entry.dayKey, grp);
         groups.push(grp);
@@ -277,6 +320,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
         if (entry.data.status !== 'cancelled') {
           grp.poCount += 1;
           grp.dayTotal = round2(grp.dayTotal + (entry.data.grandTotal || 0));
+          grp.dayDue = round2(grp.dayDue + Math.max(0, moneyPosition(entry.data).balance));
         }
       } else {
         grp.returnCount += 1;
@@ -284,6 +328,28 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
     }
     return groups;
   }, [feedItems, todayKey, yesterdayKey]);
+
+  // Totals for the bills shown in the list
+  const listTotals = useMemo(() => {
+    let total = 0;
+    let paid = 0;
+    let due = 0;
+    let returns = 0;
+    let bills = 0;
+    for (const e of feedItems) {
+      if (e.type === 'return') {
+        returns += e.data.total || 0;
+        continue;
+      }
+      if (e.data.status === 'cancelled') continue;
+      const pos = moneyPosition(e.data);
+      bills += 1;
+      total += e.data.grandTotal || 0;
+      paid += Math.max(0, pos.netPaid);
+      due += Math.max(0, pos.balance);
+    }
+    return { total: round2(total), paid: round2(paid), due: round2(due), returns: round2(returns), bills };
+  }, [feedItems]);
 
   // Suppliers derived from non-cancelled purchases grouped by supplier phone (or name if no phone)
   const supplierList = useMemo<SupplierSummary[]>(() => {
@@ -319,6 +385,10 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
           poCount: 0,
           totalBought: 0,
           balanceToPay: 0,
+          billsToPay: 0,
+          openingDue: 0,
+          address: '',
+          gstin: '',
         };
         map.set(key, entry);
       } else {
@@ -329,8 +399,41 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
       entry.poCount += 1;
       entry.purchaseIds.push(p.id);
       entry.totalBought = round2(entry.totalBought + (p.grandTotal || 0));
-      entry.balanceToPay = round2(entry.balanceToPay + Math.max(0, pos.balance));
+      entry.billsToPay = round2(entry.billsToPay + Math.max(0, pos.balance));
     }
+
+    // Saved suppliers: details and opening balance (also suppliers with no bill yet)
+    const used = new Set<string>();
+    for (const e of map.values()) {
+      const ek = customerNameKey(e.name);
+      const sv = (trade.savedSuppliers || []).find((x) => x.nameKey === ek);
+      if (sv) {
+        used.add(sv.id);
+        e.savedId = sv.id;
+        e.openingDue = sv.openingDue || 0;
+        e.address = sv.address || '';
+        e.gstin = sv.gstin || '';
+        if (sv.phone) e.phone = sv.phone;
+      }
+    }
+    for (const sv of trade.savedSuppliers || []) {
+      if (used.has(sv.id)) continue;
+      map.set(`saved:${sv.id}`, {
+        key: `saved:${sv.id}`,
+        purchaseIds: [],
+        name: sv.name,
+        phone: sv.phone || '',
+        poCount: 0,
+        totalBought: 0,
+        balanceToPay: 0,
+        billsToPay: 0,
+        openingDue: sv.openingDue || 0,
+        savedId: sv.id,
+        address: sv.address || '',
+        gstin: sv.gstin || '',
+      });
+    }
+    for (const e of map.values()) e.balanceToPay = round2(e.billsToPay - e.openingDue);
 
     return Array.from(map.values()).sort(
       (a, b) =>
@@ -338,7 +441,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
         b.totalBought - a.totalBought ||
         a.name.localeCompare(b.name)
     );
-  }, [purchases]);
+  }, [purchases, trade.savedSuppliers]);
 
   const exportExcel = () => {
     downloadExcelFile(
@@ -424,7 +527,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
             Receive
           </SmallButton>
         )}
-        <PdfButtons build={() => purchaseOrderPdf(p, showPrices)} fileName={`${p.poNumber}.pdf`} title={`Purchase order ${p.poNumber}`} onError={(m) => toast.show('PDF failed', m, true)} />
+        <PdfButtons build={() => purchaseOrderPdf(p, showPrices)} fileName={purchaseFileName(p)} title={purchaseTitle(p)} onError={(m) => toast.show('PDF failed', m, true)} />
         {showPrices && permissions.canRecordPurchasePayments && p.status !== 'cancelled' && pos.balance > 0.009 && (
           <SmallButton tone="emerald" icon={Wallet} onClick={() => setPayFor({ po: p, kind: 'payment' })}>
             Payment
@@ -459,6 +562,24 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
     );
   };
 
+  // Items of the ⋮ menu on the bill screen (same rules as the buttons they replace)
+  const poMenu = (p: Purchase): PoMenuItem[] => {
+    const items: PoMenuItem[] = [];
+    if (permissions.canEditPurchase && ((p.status === 'ordered' && (p.receipts || []).length === 0) || p.status === 'received')) {
+      items.push({ label: 'Edit', tone: 'indigo', onClick: () => openEdit(p) });
+    }
+    if (permissions.canCreatePurchaseReturn && (p.status === 'partly_received' || p.status === 'received') && p.returnStatus !== 'fully_returned') {
+      items.push({ label: 'Return', tone: 'amber', onClick: () => setReturnFor(p) });
+    }
+    if (permissions.canCreatePurchase && p.status === 'ordered' && (p.receipts || []).length === 0 && !(p.amountPaid > 0)) {
+      items.push({ label: 'Cancel order', tone: 'rose', onClick: () => setCancelFor(p) });
+    }
+    if (permissions.canDeletePurchase) {
+      items.push({ label: 'Delete', tone: 'rose', onClick: () => openDelete(p) });
+    }
+    return items;
+  };
+
   const selectedSupplier = activeTab === 'suppliers' && supplierKey ? supplierList.find((s) => s.key === supplierKey) || null : null;
 
   if (newOpen) {
@@ -470,12 +591,13 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
         purchases={purchases}
         showPrices={showPrices}
         onClose={() => setNewOpen(null)}
+        onSaved={(po, warning) => setSavedPrompt({ id: po.id, supplier: po.supplier.name, total: po.grandTotal, warning })}
       />
     );
   }
 
   return (
-    <div className="space-y-3.5 max-w-[900px] mx-auto pb-36 overflow-x-clip">
+    <div className="space-y-3.5 max-w-[900px] mx-auto pb-28 overflow-x-clip">
       {selectedSupplier ? (
         <SupplierAccountPage
           supplier={selectedSupplier}
@@ -486,51 +608,12 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
           canCreate={permissions.canCreatePurchase}
           onBack={() => setSupplierKey(null)}
           onOpenBill={(id) => setDetailId(id)}
-          onPay={() => setPaySupplierOpen(true)}
+          onPay={() => setPayPageOpen(true)}
           onNewPurchase={() => setNewOpen('blank')}
+          onEdit={permissions.canEditPurchase || permissions.canCreatePurchase ? () => setEditSupplierOpen(true) : undefined}
         />
       ) : (
       <>
-      {/* 1. HEADER: One compact row */}
-      <div className="flex items-center justify-end sm:justify-between gap-2">
-        <div className="hidden sm:flex items-center gap-2.5 min-w-0">
-          <div className="w-9 h-9 shrink-0 rounded-xl bg-sky-50 border border-sky-200 text-sky-600 flex items-center justify-center">
-            <ShoppingBag className="w-4 h-4" />
-          </div>
-          <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight truncate">
-            Purchase
-          </h1>
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          {permissions.canExportExcel && (
-            <button
-              type="button"
-              onClick={exportExcel}
-              title="Export Excel"
-              aria-label="Export Excel"
-              className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold transition cursor-pointer shadow-2xs"
-            >
-              <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span>Excel</span>
-            </button>
-          )}
-          {permissions.canCreatePurchase && (
-            <button
-              type="button"
-              onClick={() => setNewOpen('lowstock')}
-              title="From Low Stock"
-              aria-label="From Low Stock"
-              className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-bold transition cursor-pointer shadow-2xs"
-            >
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-              <span className="hidden sm:inline">From Low Stock</span>
-              <span className="sm:hidden">Low Stock</span>
-            </button>
-          )}
-        </div>
-      </div>
-
       {trade.tradeError && <ErrorBox message={trade.tradeError} />}
 
       {/* ====================================================================
@@ -538,104 +621,85 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
       ==================================================================== */}
       {activeTab === 'orders' && (
         <div className="space-y-3">
-          {/* Search + Filter Chips */}
-          <div className="bg-white rounded-2xl border border-slate-200 p-2.5 space-y-2 shadow-2xs">
-            <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200">
-              <Search className="w-4 h-4 text-slate-400 shrink-0" />
-              <input
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search PO, supplier or item…"
-                className="flex-1 min-w-0 bg-transparent text-sm outline-none text-slate-900 placeholder:text-slate-400"
-              />
-              {search && (
-                <button
-                  type="button"
-                  onClick={() => setSearch('')}
-                  aria-label="Clear search"
-                  className="text-slate-400 hover:text-slate-700 cursor-pointer shrink-0"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-            <div className="flex gap-1.5 overflow-x-auto no-scrollbar">
-              {(
-                [
-                  ['all', purchaseReturns.length > 0 ? `All (${purchases.length + purchaseReturns.length})` : 'All'],
-                  ['open', 'To receive'],
-                  ['late', lateCount > 0 ? `Late (${lateCount})` : 'Late'],
-                  ...(showPrices ? [['unpaid', 'Unpaid']] : []),
-                  ['received', 'Received'],
-                  ['cancelled', 'Cancelled'],
-                  ...(permissions.canViewPurchaseOption
-                    ? [['returns', purchaseReturns.length > 0 ? `Returns (${purchaseReturns.length})` : 'Returns']]
-                    : []),
-                ] as [Filter, string][]
-              ).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setFilter(id)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap cursor-pointer shrink-0 transition ${
-                    filter === id
-                      ? id === 'late'
-                        ? 'bg-rose-600 text-white'
-                        : 'bg-slate-900 text-white'
-                      : id === 'late' && lateCount > 0
-                      ? 'bg-rose-50 text-rose-700 border border-rose-200'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+          {/* Search */}
+          <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-2xl bg-white border border-slate-200 shadow-2xs">
+            <Search className="w-4 h-4 text-slate-400 shrink-0" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search bill no., supplier or item…"
+              className="flex-1 min-w-0 bg-transparent text-sm outline-none text-slate-900 placeholder:text-slate-400"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                aria-label="Clear search"
+                className="text-slate-400 hover:text-slate-700 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
           </div>
 
-          {/* Day-Grouped Compact PO & Return Rows */}
+          {/* Compact bill list: Bill · Supplier · Amount, grouped by day */}
           {dayGroups.length === 0 ? (
             <Empty
               text={
-                filter === 'returns'
-                  ? 'No purchase returns yet.'
-                  : purchases.length === 0 && purchaseReturns.length === 0
-                  ? 'No purchase orders yet.'
-                  : 'No orders or returns match this filter.'
+                purchases.length === 0 && purchaseReturns.length === 0
+                  ? 'No purchases yet.'
+                  : 'No purchases match your search.'
               }
             />
           ) : (
-            <div className="space-y-3">
+            <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
+              {permissions.canRecordPurchasePayments && showPrices && supplierList.some((x) => x.balanceToPay > 0.009) && (
+                <button
+                  type="button"
+                  onClick={() => setPayPageOpen(true)}
+                  className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold"
+                >
+                  ₹ Make payments
+                </button>
+              )}
+              {/* Column headings */}
+              <div
+                className="grid gap-2 items-center px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-bold tracking-wider text-slate-500"
+                style={PO_ROW_GRID}
+              >
+                <span>BILL</span>
+                <span>SUPPLIER</span>
+                {showPrices && <span className="text-right">AMOUNT</span>}
+              </div>
+
               {dayGroups.map((grp) => {
-                const rightParts: string[] = [];
-                if (showPrices && grp.poCount > 0) {
-                  rightParts.push(formatINR(grp.dayTotal, grp.dayTotal % 1 !== 0));
-                }
+                const countParts: string[] = [];
                 if (grp.poCount > 0) {
-                  rightParts.push(`${grp.poCount} ${grp.poCount === 1 ? 'PO' : 'POs'}`);
-                } else if (grp.returnCount > 0) {
-                  rightParts.push(`${grp.returnCount} ${grp.returnCount === 1 ? 'return' : 'returns'}`);
-                } else {
-                  rightParts.push('Cancelled');
+                  countParts.push(grp.poCount + ' ' + (grp.poCount === 1 ? 'bill' : 'bills'));
+                }
+                if (grp.returnCount > 0) {
+                  countParts.push(grp.returnCount + ' ' + (grp.returnCount === 1 ? 'return' : 'returns'));
                 }
 
                 return (
-                  <div
-                    key={grp.dayKey}
-                    className="bg-white rounded-2xl border border-slate-200 overflow-x-clip shadow-2xs"
-                  >
-                    {/* Sticky Day Header */}
-                    <div
-                      style={{ top: 'calc(4rem + env(safe-area-inset-top))' }}
-                      className="sticky z-10 px-3.5 py-2 rounded-t-2xl bg-slate-100/95 backdrop-blur-xs border-b border-slate-200 flex items-center justify-between gap-2 text-[11px] font-bold text-slate-700"
-                    >
-                      <span className="truncate">{grp.label}</span>
-                      <span className="shrink-0 font-mono tabular-nums text-slate-800">
-                        {rightParts.join(' · ')}
+                  <div key={grp.dayKey}>
+                    {/* Day header: date · count on the left, total · due on the right */}
+                    <div className="px-3.5 py-1.5 bg-indigo-50 border-b border-indigo-100 flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-xs">
+                      <span className="font-bold text-indigo-800">
+                        {grp.label} · {countParts.join(' · ') || 'Cancelled'}
                       </span>
+                      {showPrices && grp.poCount > 0 && (
+                        <span className="tabular-nums text-slate-700">
+                          <span className="font-bold">{fmtMoney(grp.dayTotal)}</span>
+                          {grp.dayDue > 0.009 && (
+                            <span className="text-rose-700 font-semibold"> · due {fmtMoney(grp.dayDue)}</span>
+                          )}
+                        </span>
+                      )}
                     </div>
 
-                    <div className="divide-y divide-slate-100 rounded-b-2xl overflow-hidden">
+                    {/* One line per bill */}
+                    <div className="divide-y divide-slate-100">
                       {grp.entries.map((entry) => {
                         if (entry.type === 'return') {
                           const r = entry.data;
@@ -644,150 +708,81 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
                               key={`ret-${r.id}`}
                               type="button"
                               onClick={() => setReturnDetail(r)}
-                              className="w-full text-left px-3 py-2.5 flex items-center gap-2 hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
+                              className="w-full text-left grid gap-2 items-center px-3.5 py-1.5 min-h-[44px] hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
+                              style={PO_ROW_GRID}
                             >
-                              {/* Left */}
-                              <div className="min-w-0 flex-1">
-                                <div className="text-xs sm:text-sm font-mono font-bold text-slate-900 truncate">
-                                  {r.returnNumber}
-                                </div>
-                                <div className="text-[11px] text-slate-500 truncate mt-0.5">
-                                  {r.supplierName}
-                                </div>
-                              </div>
-
-                              {/* Middle */}
-                              <div className="w-[74px] sm:w-[110px] shrink-0 text-left">
-                                <div className="text-[11px] font-medium text-slate-600 truncate">
-                                  {r.lines.length} {r.lines.length === 1 ? 'item' : 'items'}
-                                </div>
-                                <div className="text-[10px] font-mono text-slate-400 truncate mt-0.5">
-                                  {r.poNumber}
-                                </div>
-                              </div>
-
-                              {/* Right */}
-                              <div className="shrink-0 text-right flex flex-col items-end gap-0.5">
-                                <div className="flex items-center justify-end gap-1.5">
-                                  {showPrices && (
-                                    <span className="text-xs sm:text-sm font-bold font-mono tabular-nums text-slate-900">
-                                      – {formatINR(r.total, r.total % 1 !== 0)}
-                                    </span>
-                                  )}
-                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
-                                    Return
-                                  </span>
-                                </div>
-                              </div>
+                              <span className="text-[11px] font-bold text-purple-700">Return</span>
+                              <span className="text-sm font-semibold text-slate-900 leading-snug" style={CLAMP_2_LINES}>
+                                {r.supplierName}
+                              </span>
+                              {showPrices && (
+                                <span className="text-sm font-bold font-mono tabular-nums text-purple-700 text-right whitespace-nowrap">
+                                  −{fmtMoney(r.total)}
+                                </span>
+                              )}
                             </button>
                           );
                         }
 
                         const p = entry.data;
-                        const pos = moneyPosition(p);
+                        const billNo = poBillNo(p);
+                        const cancelled = p.status === 'cancelled';
                         const late = isPoLate(p, todayKey);
-
-                        // Received bar calculations for partly_received
-                        const totalLines = p.lines.length;
-                        const completedLines = p.lines.filter(
-                          (l) => ((p.receivedQty || {})[l.itemId] || 0) >= l.quantity - 1e-9
-                        ).length;
-                        const totalOrderedQty = p.lines.reduce((s, l) => s + (l.quantity || 0), 0);
-                        const totalGotQty = p.lines.reduce(
-                          (s, l) => s + Math.min(l.quantity || 0, (p.receivedQty || {})[l.itemId] || 0),
-                          0
-                        );
-                        const pctBar =
-                          totalLines > 0
-                            ? completedLines > 0
-                              ? Math.round((completedLines / totalLines) * 100)
-                              : totalOrderedQty > 0
-                              ? Math.round((totalGotQty / totalOrderedQty) * 100)
-                              : 0
-                            : 0;
-
-                        let chipLabel = 'Ordered';
-                        let chipClass = 'bg-indigo-50 text-indigo-700 border-indigo-200';
-                        if (p.status === 'cancelled') {
-                          chipLabel = 'Cancelled';
-                          chipClass = 'bg-slate-100 text-slate-600 border-slate-200';
-                        } else if (p.status === 'received') {
-                          chipLabel = 'Received';
-                          chipClass = 'bg-emerald-50 text-emerald-700 border-emerald-200';
-                        } else if (late) {
-                          chipLabel = 'Late';
-                          chipClass = 'bg-rose-50 text-rose-700 border-rose-200';
-                        } else if (p.status === 'partly_received') {
-                          chipLabel = 'Part received';
-                          chipClass = 'bg-sky-50 text-sky-700 border-sky-200';
-                        }
-
-                        const showPaySub =
-                          showPrices && p.status !== 'cancelled' && pos.balance > 0.009;
-                        const paySubText =
-                          pos.status === 'partly_paid' ? 'Part paid' : 'Unpaid';
+                        // Only orders whose goods have not fully arrived get a small note under the name
+                        const goodsNote = cancelled
+                          ? 'Cancelled'
+                          : late
+                          ? 'Late'
+                          : p.status === 'ordered'
+                          ? 'To receive'
+                          : p.status === 'partly_received'
+                          ? 'Part received'
+                          : '';
 
                         return (
                           <button
                             key={p.id}
                             type="button"
                             onClick={() => setDetailId(p.id)}
-                            className="w-full text-left px-3 py-2.5 flex items-center gap-2 hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
+                            className="w-full text-left grid gap-2 items-center px-3.5 py-1.5 min-h-[44px] hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
+                            style={PO_ROW_GRID}
                           >
-                            {/* Left: PO number bold + supplier name small grey */}
-                            <div className="min-w-0 flex-1">
-                              <div className="text-xs sm:text-sm font-mono font-bold text-slate-900 truncate">
-                                {p.poNumber}
-                              </div>
-                              <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                            <span
+                              className={
+                                'text-[13px] font-extrabold font-mono tabular-nums leading-tight break-all ' +
+                                (billNo && !cancelled ? 'text-slate-800' : 'text-slate-400')
+                              }
+                            >
+                              {billNo || '—'}
+                            </span>
+                            <span className="min-w-0">
+                              <span
+                                className={'block text-sm font-semibold leading-snug ' + (cancelled ? 'text-slate-400' : 'text-slate-900')}
+                                style={CLAMP_2_LINES}
+                              >
                                 {p.supplier.name}
-                              </div>
-                            </div>
-
-                            {/* Middle: item count + received progress bar when partly received */}
-                            <div className="w-[70px] sm:w-[96px] shrink-0 text-left">
-                              <div className="text-[11px] font-medium text-slate-600 truncate">
-                                {totalLines} {totalLines === 1 ? 'item' : 'items'}
-                              </div>
-                              {p.status === 'partly_received' && (
-                                <div className="mt-1">
-                                  <div className="text-[10px] font-mono font-semibold text-sky-700 leading-none">
-                                    {completedLines}/{totalLines} recd
-                                  </div>
-                                  <div className="h-1 rounded-full bg-slate-100 mt-1 overflow-hidden">
-                                    <div
-                                      className="h-1 rounded-full bg-sky-500"
-                                      style={{ width: `${Math.min(100, Math.max(8, pctBar))}%` }}
-                                    />
-                                  </div>
-                                </div>
-                              )}
-                            </div>
-
-                            {/* Right: Amount (if showPrices) + single status chip + Unpaid/Part paid under amount */}
-                            <div className="shrink-0 text-right flex flex-col items-end gap-0.5">
-                              <div className="flex items-center justify-end gap-1.5">
-                                {showPrices && (
-                                  <span className="text-xs sm:text-sm font-bold font-mono tabular-nums text-slate-900">
-                                    {formatINR(p.grandTotal, p.grandTotal % 1 !== 0)}
-                                  </span>
-                                )}
+                              </span>
+                              {goodsNote && (
                                 <span
-                                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border whitespace-nowrap ${chipClass}`}
+                                  className={
+                                    'block text-[10px] font-bold leading-tight mt-0.5 ' +
+                                    (cancelled ? 'text-slate-400' : late ? 'text-rose-600' : 'text-sky-700')
+                                  }
                                 >
-                                  {chipLabel}
-                                </span>
-                              </div>
-                              {showPaySub && (
-                                <span
-                                  className={`text-[10px] font-bold leading-none ${
-                                    pos.status === 'partly_paid' ? 'text-amber-600' : 'text-rose-600'
-                                  }`}
-                                >
-                                  {paySubText}
+                                  {goodsNote}
                                 </span>
                               )}
-                            </div>
+                            </span>
+                            {showPrices && (
+                              <span
+                                className={
+                                  'text-sm font-bold font-mono tabular-nums text-right whitespace-nowrap ' +
+                                  (cancelled ? 'text-slate-400 line-through' : 'text-slate-900')
+                                }
+                              >
+                                {fmtMoney(p.grandTotal)}
+                              </span>
+                            )}
                           </button>
                         );
                       })}
@@ -801,6 +796,35 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
           {filter !== 'returns' && (
             <LoadMore show={trade.hasMorePurchases} onClick={trade.loadMorePurchases} />
           )}
+
+          {/* Totals for the bills shown */}
+          {showPrices && dayGroups.length > 0 && (
+            <div className="bg-slate-900 text-white rounded-2xl p-3.5 shadow-sm">
+              <div className="grid grid-cols-3 gap-2 text-center">
+                <div className="min-w-0">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Purchases</div>
+                  <div className="text-xs sm:text-sm font-bold font-mono tabular-nums mt-0.5 truncate">{fmtMoney(listTotals.total)}</div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">
+                    {listTotals.bills} {listTotals.bills === 1 ? 'bill' : 'bills'}
+                  </div>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Paid</div>
+                  <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-emerald-400 mt-0.5 truncate">{fmtMoney(listTotals.paid)}</div>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Due</div>
+                  <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-rose-400 mt-0.5 truncate">{fmtMoney(listTotals.due)}</div>
+                </div>
+              </div>
+              {listTotals.returns > 0.009 && (
+                <div className="mt-2.5 pt-2 border-t border-slate-700 flex items-center justify-center gap-2 text-[11px] text-slate-400">
+                  <span className="font-semibold uppercase tracking-wider">Returns</span>
+                  <span className="font-mono tabular-nums font-bold text-purple-300">{fmtMoney(listTotals.returns)}</span>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -812,40 +836,53 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
           {supplierList.length === 0 ? (
             <Empty text="No suppliers yet. Save a purchase to see suppliers here." />
           ) : (
-            <div className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 overflow-hidden shadow-2xs">
-              {supplierList.map((s) => (
-                <button
-                  key={s.key}
-                  type="button"
-                  onClick={() => setSupplierKey(s.key)}
-                  className="w-full text-left px-3.5 py-3 flex items-center justify-between gap-2.5 hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="text-sm font-bold text-slate-900 truncate">{s.name}</div>
-                    <div className="text-[11px] text-slate-500 truncate mt-0.5">
-                      {[s.phone, `${s.poCount} ${s.poCount === 1 ? 'PO' : 'POs'}`]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-2 shrink-0 text-right">
+            <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
+              {/* Column headings */}
+              <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 items-center px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-bold tracking-wider text-slate-500">
+                <span>SUPPLIER</span>
+                {showPrices && <span className="text-right">YOU OWE</span>}
+              </div>
+              <div className="divide-y divide-slate-100">
+                {supplierList.map((s) => (
+                  <button
+                    key={s.key}
+                    type="button"
+                    onClick={() => setSupplierKey(s.key)}
+                    className="w-full text-left grid grid-cols-[minmax(0,1fr)_auto] gap-2 items-center px-3.5 py-3 min-h-[48px] hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
+                  >
+                    <span className="text-[15px] font-semibold text-slate-900 leading-snug" style={CLAMP_2_LINES}>
+                      {s.name}
+                    </span>
                     {showPrices && (
-                      <div>
-                        <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-slate-900">
-                          {formatINR(s.totalBought, s.totalBought % 1 !== 0)}
-                        </div>
-                        {s.balanceToPay > 0.009 && (
-                          <div className="text-[10px] font-bold font-mono tabular-nums text-rose-600 mt-0.5">
-                            To pay {formatINR(s.balanceToPay, s.balanceToPay % 1 !== 0)}
-                          </div>
-                        )}
-                      </div>
+                      <span
+                        className={
+                          'text-sm font-bold font-mono tabular-nums text-right whitespace-nowrap ' +
+                          (s.balanceToPay > 0.009 ? 'text-rose-700' : 'text-slate-400')
+                        }
+                      >
+                        {s.balanceToPay > 0.009 ? fmtMoney(s.balanceToPay) : '—'}
+                      </span>
                     )}
-                    <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {showPrices && supplierList.length > 0 && (
+            <div className="bg-slate-900 text-white rounded-2xl p-3.5 shadow-sm">
+              <div className="grid grid-cols-2 gap-2 text-center">
+                <div className="min-w-0">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Suppliers</div>
+                  <div className="text-xs sm:text-sm font-bold font-mono tabular-nums mt-0.5">{supplierList.length}</div>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">To pay</div>
+                  <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-rose-400 mt-0.5 truncate">
+                    {fmtMoney(round2(supplierList.reduce((a, x) => a + Math.max(0, x.balanceToPay), 0)))}
                   </div>
-                </button>
-              ))}
+                </div>
+              </div>
             </div>
           )}
         </div>
@@ -859,7 +896,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
         <button
           type="button"
           onClick={() => setNewOpen('blank')}
-          style={{ bottom: 'calc(4rem + env(safe-area-inset-bottom))' }}
+          style={{ bottom: 'calc(1.25rem + env(safe-area-inset-bottom))' }}
           className="fixed right-4 z-30 inline-flex items-center gap-1.5 px-4 py-2.5 rounded-full text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-lg cursor-pointer active:scale-95 transition"
         >
           <Plus className="w-4 h-4" />
@@ -867,52 +904,96 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
         </button>
       )}
 
-      {/* 4. SLIM SUMMARY BAR FIXED AT BOTTOM */}
-      <div
-        style={{ paddingBottom: 'calc(0.5rem + env(safe-area-inset-bottom))' }}
-        className="fixed bottom-0 left-0 right-0 lg:left-64 z-20 bg-slate-900 text-white border-t border-slate-800 px-3 py-2"
-      >
-        <div className="max-w-[900px] mx-auto text-center text-xs font-semibold tabular-nums truncate">
-          {showPrices ? (
-            <>
-              <span className="text-slate-300">30 days </span>
-              <span className="font-bold text-white">{formatINRShort(stats.total30d)}</span>
-              <span className="text-slate-500"> · </span>
-              <span className="text-slate-300">POs </span>
-              <span className="font-bold text-white">{stats.open}</span>
-              <span className="text-slate-500"> · </span>
-              <span className="text-slate-300">To receive </span>
-              <span className="font-bold text-sky-300">{stats.pendingLines}</span>
-              <span className="text-slate-500"> · </span>
-              <span className="text-slate-300">To pay </span>
-              <span className="font-bold text-rose-400">{formatINRShort(stats.payable)}</span>
-            </>
-          ) : (
-            <>
-              <span className="text-slate-300">30 days</span>
-              <span className="text-slate-500"> · </span>
-              <span className="text-slate-300">POs </span>
-              <span className="font-bold text-white">{stats.open}</span>
-              <span className="text-slate-500"> · </span>
-              <span className="text-slate-300">To receive </span>
-              <span className="font-bold text-sky-300">{stats.pendingLines}</span>
-            </>
-          )}
-        </div>
-      </div>
-
       {/* Existing Modals / Sheets */}
-      {paySupplierOpen && selectedSupplier && (
-        <PaySupplierSheet
+      {detail && (
+        <PurchaseDetailPage
+          po={detail}
+          returns={purchaseReturns.filter((r) => r.purchaseId === detail.id)}
+          showPrices={showPrices}
+          supplierDue={supplierList.find((x) => x.purchaseIds.includes(detail.id))?.balanceToPay ?? null}
+          pdf={
+            <PdfButtons
+              iconOnly
+              build={() => purchaseOrderPdf(detail, showPrices)}
+              fileName={purchaseFileName(detail)}
+              title={purchaseTitle(detail)}
+              onError={(m) => toast.show('PDF failed', m, true)}
+            />
+          }
+          menuItems={poMenu(detail)}
+          onReceive={
+            permissions.canReceivePurchase && (detail.status === 'ordered' || detail.status === 'partly_received')
+              ? () => setReceiveFor(detail)
+              : undefined
+          }
+          onPay={
+            showPrices && permissions.canRecordPurchasePayments && detail.status !== 'cancelled' && moneyPosition(detail).balance > 0.009
+              ? () => setPayFor({ po: detail, kind: 'payment' })
+              : undefined
+          }
+          onRefund={
+            showPrices && permissions.canRecordPurchasePayments && detail.status !== 'cancelled' && moneyPosition(detail).balance < -0.009
+              ? () => setPayFor({ po: detail, kind: 'refund' })
+              : undefined
+          }
+          onClose={() => setDetailId(null)}
+        />
+      )}
+      {editSupplierOpen && selectedSupplier && (
+        <EditSupplierSheet
           supplier={selectedSupplier}
-          purchases={purchases.filter((p) => selectedSupplier.purchaseIds.includes(p.id))}
-          onClose={() => setPaySupplierOpen(false)}
-          onPaid={(amt) => showActionToast('Payment saved', `${formatINR(amt, false)} to ${selectedSupplier.name}`, 'success')}
+          onClose={() => setEditSupplierOpen(false)}
+          onSaved={() => showActionToast('Supplier saved', selectedSupplier.name, 'success')}
+        />
+      )}
+      {savedPrompt && (
+        <div className="fixed inset-0 z-[80] flex items-end sm:items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-sm rounded-3xl bg-white p-5 shadow-2xl">
+            <div className="text-center">
+              <div className="mx-auto mb-2 flex h-12 w-12 items-center justify-center rounded-full bg-emerald-100 text-2xl text-emerald-600">✓</div>
+              <div className="text-lg font-bold text-slate-900">Purchase saved</div>
+              <div className="mt-1 text-sm text-slate-500">
+                {savedPrompt.supplier || 'Supplier'} · {fmtMoney(savedPrompt.total)}
+              </div>
+              {savedPrompt.warning && <div className="mt-2 text-xs font-semibold text-amber-700">{savedPrompt.warning}</div>}
+            </div>
+            <div className="mt-5 space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setSavedPrompt(null);
+                  setNewOpen('blank');
+                }}
+                className="w-full rounded-2xl bg-sky-600 py-3.5 text-base font-bold text-white active:scale-[0.98]"
+              >
+                + Add another purchase
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = savedPrompt.id;
+                  setSavedPrompt(null);
+                  setDetailId(id);
+                }}
+                className="w-full rounded-2xl border border-slate-200 bg-white py-3.5 text-base font-semibold text-slate-700 active:scale-[0.98]"
+              >
+                Done · view bill
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {payPageOpen && (
+        <MakePaymentsPage
+          suppliers={supplierList}
+          purchases={purchases}
+          initialKey={selectedSupplier?.key}
+          onBack={() => setPayPageOpen(false)}
+          onSaved={(n, tot) => showActionToast('Payments saved', `${n} ${n === 1 ? 'supplier' : 'suppliers'} · ${formatINR(tot, false)}`, 'success')}
         />
       )}
       {receiveFor && <ReceiveSheet po={receiveFor} showPrices={showPrices} onClose={() => setReceiveFor(null)} onSaved={() => {}} />}
       {returnFor && <PurchaseReturnSheet po={returnFor} showPrices={showPrices} onClose={() => setReturnFor(null)} onSaved={() => {}} />}
-      {detail && <PurchaseDetailSheet po={detail} showPrices={showPrices} returns={purchaseReturns.filter((r) => r.purchaseId === detail.id)} actions={actions(detail, true)} onClose={() => setDetailId(null)} />}
       {returnDetail && (
         <ReturnDetailSheet
           r={returnDetail}
@@ -1781,85 +1862,319 @@ const EditPurchaseReturnSheet: React.FC<{
 };
 
 // ---------------------------------------------------------------------------
-// Order details
+// Order details: full page, same layout as the Sales bill screen
 // ---------------------------------------------------------------------------
-const PurchaseDetailSheet: React.FC<{ po: Purchase; showPrices: boolean; returns: PurchaseReturn[]; actions: React.ReactNode; onClose: () => void }> = ({ po, showPrices, returns, actions, onClose }) => {
+type PoMenuItem = { label: string; tone: 'indigo' | 'amber' | 'rose'; onClick: () => void };
+
+const PurchaseDetailPage: React.FC<{
+  po: Purchase;
+  returns: PurchaseReturn[];
+  showPrices: boolean;
+  supplierDue: number | null;
+  pdf: React.ReactNode;
+  menuItems: PoMenuItem[];
+  onReceive?: () => void;
+  onPay?: () => void;
+  onRefund?: () => void;
+  onClose: () => void;
+}> = ({ po, returns, showPrices, supplierDue, pdf, menuItems, onReceive, onPay, onRefund, onClose }) => {
+  const [menuOpen, setMenuOpen] = useState(false);
   const pos = moneyPosition(po);
+  const cancelled = po.status === 'cancelled';
+  const billNo = poBillNo(po);
+  const late = isPoLate(po, todayISODate());
+  const payments = [
+    ...(po.payments || []).map((p) => ({ ...p, refund: false })),
+    ...(po.refunds || []).map((p) => ({ ...p, refund: true })),
+  ];
+  const toneCls: Record<PoMenuItem['tone'], string> = {
+    indigo: 'text-indigo-700',
+    amber: 'text-amber-700',
+    rose: 'text-rose-600',
+  };
+  const STRIP: Record<string, { box: string; dot: string; text: string }> = {
+    rose: { box: 'bg-rose-50 border-rose-200', dot: 'bg-rose-600', text: 'text-rose-800' },
+    amber: { box: 'bg-amber-50 border-amber-200', dot: 'bg-amber-500', text: 'text-amber-800' },
+    emerald: { box: 'bg-emerald-50 border-emerald-200', dot: 'bg-emerald-600', text: 'text-emerald-800' },
+    slate: { box: 'bg-slate-100 border-slate-200', dot: 'bg-slate-400', text: 'text-slate-700' },
+  };
+  const strip = STRIP[cancelled ? 'slate' : pos.status === 'paid' ? 'emerald' : pos.status === 'unpaid' ? 'rose' : 'amber'];
+  const stripRight = cancelled
+    ? ''
+    : pos.balance > 0.009
+    ? `${formatINR(pos.balance)} due`
+    : pos.balance < -0.009
+    ? `${formatINR(-pos.balance)} refund due`
+    : `${formatINR(pos.netPaid)} paid`;
+  const plainMoney = (n: number) => formatINR(n).replace('₹', '');
+  const billDateLabel = new Date(`${toLocalDayKey(billDateOf(po))}T12:00:00`).toLocaleDateString('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+
+  // Goods: how much of the order has arrived
+  const totalOrd = po.lines.reduce((a, l) => a + (l.quantity || 0), 0);
+  const totalGot = po.lines.reduce((a, l) => a + Math.min(l.quantity || 0, (po.receivedQty || {})[l.itemId] || 0), 0);
+  const unit = po.lines.length === 1 && po.lines[0].unit ? po.lines[0].unit : 'pcs';
+  const goodsText = cancelled
+    ? 'Cancelled'
+    : po.status === 'received'
+    ? `Received ${totalGot} of ${totalOrd} ${unit}`
+    : po.status === 'partly_received'
+    ? `Part received · ${totalGot} of ${totalOrd} ${unit}`
+    : `To receive · ${totalOrd} ${unit}`;
+  const goodsCls = cancelled ? 'text-slate-500' : po.status === 'received' ? 'text-emerald-700' : late ? 'text-rose-700' : 'text-sky-700';
+  const ITEM_GRID = showPrices
+    ? 'grid grid-cols-[minmax(0,1fr)_40px_72px_84px] gap-x-1.5'
+    : 'grid grid-cols-[minmax(0,1fr)_60px] gap-x-1.5';
+
   return (
-    <Sheet open onClose={onClose} tone="sky" icon={PackageCheck} title={`${po.poNumber} · ${STATUS[po.status].label}`} subtitle={`${po.supplier.name}${po.supplier.phone ? ` · ${po.supplier.phone}` : ''}`} wide>
-      <div className="rounded-xl border border-slate-200 divide-y divide-slate-100">
-        {po.lines.map((l) => (
-          <div key={l.itemId} className="p-3 text-xs flex justify-between gap-2">
-            <div className="min-w-0">
-              <div className="font-bold text-slate-800 truncate">{l.itemName}</div>
-              <div className="text-slate-500">
-                Received {(po.receivedQty || {})[l.itemId] || 0} of {l.quantity} {l.unit}
-                {(po.returnedQty || {})[l.itemId] ? <span className="text-amber-600"> · returned {(po.returnedQty || {})[l.itemId]}</span> : null}
-                {showPrices ? ` · ${formatINR(l.rate)}` : ''}
+    <div className="fixed inset-0 z-50 bg-slate-100 flex flex-col">
+      {/* Top bar: back, bill no., PDF, Share, menu */}
+      <div className="bg-white px-2 py-2 flex items-center gap-0.5 shrink-0">
+        <button
+          type="button"
+          onClick={onClose}
+          className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-lg text-slate-700 shrink-0"
+          aria-label="Back"
+        >
+          ←
+        </button>
+        <div className="flex-1 min-w-0 pl-1 text-[17px] font-extrabold text-slate-900 truncate">
+          {billNo ? `Bill ${billNo}` : 'Bill'}
+        </div>
+        {pdf}
+        {menuItems.length > 0 && (
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => setMenuOpen((v) => !v)}
+              className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-700"
+              aria-label="More actions"
+            >
+              <MoreVertical className="w-5 h-5" />
+            </button>
+            {menuOpen && (
+              <>
+                <div className="fixed inset-0 z-10" onClick={() => setMenuOpen(false)} />
+                <div className="absolute right-0 top-11 z-20 w-52 bg-white rounded-xl shadow-xl border border-slate-200 overflow-hidden">
+                  {menuItems.map((it) => (
+                    <button
+                      key={it.label}
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        it.onClick();
+                      }}
+                      className={`w-full text-left px-3.5 py-2.5 text-sm font-semibold border-b border-slate-100 hover:bg-slate-50 ${toneCls[it.tone]}`}
+                    >
+                      {it.label}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Status strip */}
+      <div className={`border-y px-4 py-2.5 flex items-center justify-between gap-3 shrink-0 ${strip.box}`}>
+        <span className={`flex items-center gap-2 text-sm font-extrabold min-w-0 ${strip.text}`}>
+          <span className={`w-2 h-2 rounded-full shrink-0 ${strip.dot}`} />
+          {cancelled ? 'Cancelled' : showPrices ? PAY[pos.status].label : STATUS[po.status].label}
+          {po.returnStatus && po.returnStatus !== 'none' && (
+            <span className="font-semibold">· {po.returnStatus === 'fully_returned' ? 'Returned' : 'Partly returned'}</span>
+          )}
+        </span>
+        {showPrices && stripRight && (
+          <span className={`font-mono text-[15px] font-extrabold whitespace-nowrap ${strip.text}`}>{stripRight}</span>
+        )}
+      </div>
+
+      {/* Body */}
+      <div className="flex-1 overflow-y-auto">
+        <div className="max-w-xl mx-auto p-3 space-y-2.5 pb-6">
+          {/* Bill details */}
+          <div className="bg-white rounded-2xl border border-slate-200 px-4 divide-y divide-slate-100 text-sm">
+            <div className="flex justify-between gap-3 py-2.5">
+              <span className="text-slate-500">Bill no.</span>
+              <span className="font-extrabold text-slate-900">{billNo || '—'}</span>
+            </div>
+            <div className="flex justify-between gap-3 py-2.5">
+              <span className="text-slate-500">Bill date</span>
+              <span className="font-bold text-slate-900">{billDateLabel}</span>
+            </div>
+            <div className="flex justify-between items-start gap-3 py-2.5">
+              <span className="text-slate-500 shrink-0">Supplier</span>
+              <div className="text-right min-w-0">
+                <div className="font-bold text-slate-900 break-words">{po.supplier.name}</div>
+                {po.supplier.phone && <div className="text-xs text-slate-500">{po.supplier.phone}</div>}
+                {showPrices && supplierDue !== null && supplierDue > 0.009 && (
+                  <div className="text-xs font-semibold text-rose-700">you owe {formatINR(supplierDue)} in total</div>
+                )}
               </div>
             </div>
-            {showPrices && <div className="font-bold text-slate-900 shrink-0">{formatINR(l.amount)}</div>}
+            <div className="flex justify-between gap-3 py-2.5">
+              <span className="text-slate-500 shrink-0">Stock</span>
+              <span className={`font-semibold text-right min-w-0 break-words ${goodsCls}`}>{goodsText}</span>
+            </div>
           </div>
-        ))}
+
+          {/* Items and money */}
+          <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+            <div className={`${ITEM_GRID} px-4 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500`}>
+              <span>Item</span>
+              <span className="text-right">Qty</span>
+              {showPrices && <span className="text-right">Rate</span>}
+              {showPrices && <span className="text-right">Amount</span>}
+            </div>
+            {po.lines.map((l) => {
+              const got = (po.receivedQty || {})[l.itemId] || 0;
+              const returned = (po.returnedQty || {})[l.itemId];
+              const waiting = !cancelled && got < l.quantity - 1e-9;
+              return (
+                <div key={l.itemId} className={`${ITEM_GRID} px-4 py-2.5 border-b border-slate-100 items-baseline text-xs`}>
+                  <div className="min-w-0">
+                    <div className="font-bold text-slate-900 text-[13px] break-words">{l.itemName}</div>
+                    {(waiting || returned) ? (
+                      <div className="text-[11px] text-slate-500">
+                        {waiting ? <span className="text-sky-700">received {got} of {l.quantity}</span> : null}
+                        {returned ? (
+                          <span className="text-amber-700">{waiting ? ' · ' : ''}returned {returned}</span>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                  <span className="text-right font-mono">{l.quantity}</span>
+                  {showPrices && <span className="text-right font-mono">{plainMoney(l.rate)}</span>}
+                  {showPrices && <span className="text-right font-mono font-bold text-slate-900">{plainMoney(l.amount)}</span>}
+                </div>
+              );
+            })}
+            {showPrices && (
+              <div className="px-4 py-2.5 text-sm space-y-1.5">
+                <div className="flex justify-between gap-3">
+                  <span className="text-slate-500">Total</span>
+                  <span className="font-mono font-bold text-slate-900">{formatINR(po.grandTotal)}</span>
+                </div>
+                {po.returnsTotal ? (
+                  <div className="flex justify-between gap-3">
+                    <span className="text-slate-500">Returns</span>
+                    <span className="font-mono font-bold text-amber-700">− {formatINR(po.returnsTotal)}</span>
+                  </div>
+                ) : null}
+                <div className="flex justify-between gap-3">
+                  <span className="text-slate-500">Paid</span>
+                  <span className="font-mono font-bold text-emerald-700">{formatINR(pos.netPaid)}</span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Deliveries */}
+          {(po.receipts || []).length > 0 && (
+            <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3 text-[13px]">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-2">Deliveries</div>
+              <div className="space-y-2">
+                {po.receipts.map((r) => (
+                  <div key={r.id} className="flex gap-2">
+                    <span className="text-sky-600">●</span>
+                    <span className="text-slate-700 min-w-0">
+                      <b>{fmtDateTime(r.receivedAt)}</b> · {r.lines.map((l) => `${l.itemName} ${l.quantity}`).join(', ')} · by {r.receivedByName || '—'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* History */}
+          <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3 text-[13px]">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-2">History</div>
+            <div className="space-y-2">
+              <div className="flex gap-2">
+                <span className="text-indigo-600">●</span>
+                <span className="text-slate-700">
+                  Created by <b>{po.createdByName || '—'}</b> · {fmtDateTime(po.createdAt)}
+                </span>
+              </div>
+              {showPrices &&
+                payments.map((p) => (
+                  <div key={p.id} className="flex gap-2">
+                    <span className={p.refund ? 'text-amber-500' : 'text-emerald-600'}>●</span>
+                    <span className="text-slate-700 flex-1">
+                      {p.refund ? 'Refund received' : 'Paid'} · {fmtDate(p.date)} · {p.mode.toUpperCase()}
+                      {p.note ? ` · ${p.note}` : ''}
+                    </span>
+                    <b className={`font-mono ${p.refund ? 'text-amber-600' : 'text-emerald-700'}`}>
+                      {p.refund ? '−' : '+'}
+                      {formatINR(p.amount)}
+                    </b>
+                  </div>
+                ))}
+              {returns.map((r) => (
+                <div key={r.id} className="flex gap-2">
+                  <span className="text-amber-500">●</span>
+                  <span className="text-slate-700 flex-1 min-w-0 truncate">
+                    Return {r.returnNumber} · {r.lines.map((l) => `${l.itemName} × ${l.quantity}`).join(', ')}
+                  </span>
+                  {showPrices && <b className="font-mono text-amber-700">{formatINR(r.total)}</b>}
+                </div>
+              ))}
+              {cancelled && (
+                <div className="flex gap-2">
+                  <span className="text-slate-400">●</span>
+                  <span className="text-slate-600">Cancelled{po.cancelReason ? `: ${po.cancelReason}` : ''}</span>
+                </div>
+              )}
+              {showPrices && payments.length === 0 && !cancelled && (
+                <div className="flex gap-2 text-slate-500">
+                  <span>○</span>
+                  <span>No payments yet</span>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
       </div>
-      {showPrices && (
-        <Totals
-          rows={[
-            { label: 'Order total', value: formatINR(po.grandTotal), bold: true },
-            ...(po.returnsTotal ? [{ label: 'Returns (debit notes)', value: `− ${formatINR(po.returnsTotal)}` }] : []),
-            { label: 'Paid', value: formatINR(pos.netPaid) },
-            { label: pos.balance < 0 ? 'Refund due from supplier' : 'Payable', value: formatINR(Math.abs(pos.balance)), bold: true },
-          ]}
-        />
-      )}
-      {(po.receipts || []).length > 0 && (
-        <div className="space-y-1.5">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Deliveries</div>
-          {po.receipts.map((r) => (
-            <div key={r.id} className="text-xs bg-sky-50 border border-sky-100 rounded-lg px-3 py-2">
-              <b>{fmtDateTime(r.receivedAt)}</b> · {r.lines.map((l) => `${l.itemName} ${l.quantity}`).join(', ')}
-              {r.billNumber ? ` · Bill ${r.billNumber}` : ''} · by {r.receivedByName || '—'}
-            </div>
-          ))}
+
+      {/* Bottom: receive goods / make payment / refund received */}
+      {(onReceive || onPay || onRefund) && (
+        <div className="bg-white border-t border-slate-200 px-3 pt-2.5 pb-3 shrink-0">
+          <div className="max-w-xl mx-auto flex gap-2">
+            {onReceive && (
+              <button
+                type="button"
+                onClick={onReceive}
+                className="flex-1 h-12 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-base font-extrabold"
+              >
+                Receive goods
+              </button>
+            )}
+            {onPay && (
+              <button
+                type="button"
+                onClick={onPay}
+                className="flex-1 h-12 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-base font-extrabold"
+              >
+                ₹ Make payment
+              </button>
+            )}
+            {onRefund && (
+              <button
+                type="button"
+                onClick={onRefund}
+                className="flex-1 h-12 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-base font-extrabold"
+              >
+                Refund received
+              </button>
+            )}
+          </div>
         </div>
       )}
-      {showPrices && (po.payments || []).length + (po.refunds || []).length > 0 && (
-        <div className="space-y-1.5">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Payments</div>
-          {[...(po.payments || []).map((p) => ({ ...p, refund: false })), ...(po.refunds || []).map((p) => ({ ...p, refund: true }))].map((p) => (
-            <div key={p.id} className="flex justify-between text-xs bg-slate-50 rounded-lg px-3 py-2">
-              <span className="text-slate-600">
-                {fmtDate(p.date)} · {p.mode.toUpperCase()}
-                {p.note ? ` · ${p.note}` : ''}
-                {p.refund ? ' · refund received' : ''}
-              </span>
-              <b className={p.refund ? 'text-amber-600' : 'text-emerald-700'}>
-                {p.refund ? '−' : ''}
-                {formatINR(p.amount)}
-              </b>
-            </div>
-          ))}
-        </div>
-      )}
-      {returns.length > 0 && (
-        <div className="space-y-1.5">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Returns</div>
-          {returns.map((r) => (
-            <div key={r.id} className="flex justify-between gap-2 text-xs bg-amber-50 border border-amber-100 rounded-lg px-3 py-2">
-              <span className="truncate">
-                <b>{r.returnNumber}</b> · {r.lines.map((l) => `${l.itemName} × ${l.quantity}`).join(', ')}
-              </span>
-              {showPrices && <b className="text-amber-700 shrink-0">{formatINR(r.total)}</b>}
-            </div>
-          ))}
-        </div>
-      )}
-      <div className="text-[11px] text-slate-400">
-        Created by {po.createdByName || '—'} · {fmtDateTime(po.createdAt)}
-        {po.cancelReason ? ` · Cancelled: ${po.cancelReason}` : ''}
-      </div>
-      {actions}
-    </Sheet>
+    </div>
   );
 };
 
@@ -2122,6 +2437,7 @@ type SupRow = {
   paid: number | null;
   purchaseId?: string;
   bal: number;
+  stmt: Omit<SupplierStatementRow, 'date' | 'credit' | 'debit' | 'owed'>;
 };
 
 const SupplierAccountPage: React.FC<{
@@ -2135,7 +2451,8 @@ const SupplierAccountPage: React.FC<{
   onOpenBill: (id: string) => void;
   onPay: () => void;
   onNewPurchase: () => void;
-}> = ({ supplier, purchases, returns, showPrices, canPay, canCreate, onBack, onOpenBill, onPay, onNewPurchase }) => {
+  onEdit?: () => void;
+}> = ({ supplier, purchases, returns, showPrices, canPay, canCreate, onBack, onOpenBill, onPay, onNewPurchase, onEdit }) => {
   const live = purchases.filter((p) => p.status !== 'cancelled');
   const rows = useMemo(() => {
     const ev: Omit<SupRow, 'bal'>[] = [];
@@ -2146,11 +2463,18 @@ const SupplierAccountPage: React.FC<{
         id: `bill-${p.id}`,
         ts: /^\d{4}-\d{2}-\d{2}$/.test(bd) ? `${bd}T00:00:00` : bd,
         date: bd,
-        detail: p.poNumber + (billNo ? ` · Bill ${billNo}` : ''),
+        detail: billNo ? `Bill ${billNo}` : p.poNumber,
         sub: p.lines.map((l) => `${l.itemName} × ${l.quantity}`).join(', '),
         bill: p.grandTotal || 0,
         paid: null,
         purchaseId: p.id,
+        stmt: {
+          docNo: billNo || '',
+          type: 'Purc',
+          account: 'Purchase A/c.',
+          notes: [],
+          items: p.lines.map((l) => ({ name: l.itemName, quantity: l.quantity, rate: l.rate, amount: l.amount })),
+        },
       });
       for (const pay of p.payments || []) {
         ev.push({
@@ -2158,9 +2482,16 @@ const SupplierAccountPage: React.FC<{
           ts: pay.date && pay.date.length === 10 ? `${pay.date}T12:00:00` : pay.date || p.createdAt,
           date: pay.date || p.createdAt,
           detail: `Payment · ${(pay.mode || 'cash').toUpperCase()}`,
-          sub: p.poNumber + (pay.note ? ` · ${pay.note}` : ''),
+          sub: (billNo ? `Bill ${billNo}` : p.poNumber) + (pay.note ? ` · ${pay.note}` : ''),
           bill: null,
           paid: pay.amount || 0,
+          stmt: {
+            docNo: '',
+            type: 'Pymt',
+            account: `${({ cash: 'Cash', upi: 'UPI', bank: 'Bank', cheque: 'Cheque' } as Record<string, string>)[pay.mode || 'cash'] || 'Cash'} Account`,
+            notes: billNo ? [`Against Bill ${billNo}${pay.note ? ` · ${pay.note}` : ''}`] : pay.note ? [pay.note] : [],
+            items: [],
+          },
         });
       }
       for (const rf of p.refunds || []) {
@@ -2169,9 +2500,10 @@ const SupplierAccountPage: React.FC<{
           ts: rf.date && rf.date.length === 10 ? `${rf.date}T12:00:00` : rf.date || p.createdAt,
           date: rf.date || p.createdAt,
           detail: `Refund received · ${(rf.mode || 'cash').toUpperCase()}`,
-          sub: p.poNumber,
+          sub: billNo ? `Bill ${billNo}` : p.poNumber,
           bill: rf.amount || 0,
           paid: null,
+          stmt: { docNo: '', type: 'Rcpt', account: 'Refund received', notes: billNo ? [`Against Bill ${billNo}`] : [], items: [] },
         });
       }
     }
@@ -2184,6 +2516,25 @@ const SupplierAccountPage: React.FC<{
         sub: r.lines.map((l: any) => `${l.itemName} × ${l.quantity}`).join(', '),
         bill: null,
         paid: r.total || 0,
+        stmt: {
+          docNo: r.returnNumber,
+          type: 'PRet',
+          account: 'Purchase Return',
+          notes: [],
+          items: r.lines.map((l: any) => ({ name: l.itemName, quantity: l.quantity, rate: l.rate || 0, amount: l.amount || (l.rate || 0) * l.quantity })),
+        },
+      });
+    }
+    if (Math.abs(supplier.openingDue) > 0.009) {
+      ev.push({
+        id: 'opening',
+        ts: '1970-01-01T00:00:00',
+        date: '',
+        detail: 'Opening balance',
+        sub: supplier.openingDue < 0 ? 'Cr · you owe' : 'Db · supplier owes you',
+        bill: supplier.openingDue < 0 ? -supplier.openingDue : null,
+        paid: supplier.openingDue > 0 ? supplier.openingDue : null,
+        stmt: { docNo: '', type: '', account: 'Opening Balance', notes: [], items: [] },
       });
     }
     ev.sort((a, b) => new Date(a.ts).getTime() - new Date(b.ts).getTime());
@@ -2192,12 +2543,34 @@ const SupplierAccountPage: React.FC<{
       bal += (e.bill || 0) - (e.paid || 0);
       return { ...e, bal: Math.round(bal * 100) / 100 };
     });
-  }, [live, returns]);
+  }, [live, returns, supplier.openingDue]);
 
   const totalBought = live.reduce((a, p) => a + (p.grandTotal || 0), 0);
-  const toPay = Math.round(live.reduce((a, p) => a + moneyPosition(p).balance, 0) * 100) / 100;
+  const toPay = Math.round((live.reduce((a, p) => a + moneyPosition(p).balance, 0) - supplier.openingDue) * 100) / 100;
   const totalPaid = live.reduce((a, p) => a + moneyPosition(p).netPaid, 0);
   const hasPhone = (supplier.phone || '').replace(/\D/g, '').length >= 6;
+  const [sharing, setSharing] = useState(false);
+  const shareStatement = async () => {
+    if (sharing) return;
+    setSharing(true);
+    try {
+      const blob = supplierStatementPdf({
+        supplierName: supplier.name,
+        rows: rows.map((r) => ({
+          ...r.stmt,
+          date: r.date,
+          credit: r.bill || 0,
+          debit: r.paid || 0,
+          owed: r.bal,
+        })),
+      });
+      await shareOrDownloadPdf(blob, `Statement_${supplier.name.replace(/\s+/g, '_') || 'Supplier'}.pdf`, `${supplier.name} — Statement`, 'share');
+    } catch {
+      /* cancelled or failed share: nothing to do */
+    } finally {
+      setSharing(false);
+    }
+  };
 
   return (
     <div className="space-y-3">
@@ -2214,6 +2587,11 @@ const SupplierAccountPage: React.FC<{
             <div className="text-base font-black text-slate-900 truncate">{supplier.name}</div>
             {supplier.phone && <div className="text-xs text-slate-500">{supplier.phone}</div>}
           </div>
+          {onEdit && (
+            <button type="button" onClick={onEdit} aria-label="Edit supplier" className="w-9 h-9 rounded-full border border-slate-200 text-slate-600 hover:bg-slate-50 flex items-center justify-center shrink-0 cursor-pointer">
+              <Pencil className="w-4 h-4" />
+            </button>
+          )}
           {showPrices && (
             <div className="text-right shrink-0">
               <div className={`text-[10px] font-bold uppercase tracking-wider ${toPay > 0.009 ? 'text-amber-700' : 'text-emerald-700'}`}>
@@ -2278,7 +2656,7 @@ const SupplierAccountPage: React.FC<{
                 onClick={() => r.purchaseId && onOpenBill(r.purchaseId)}
                 className={`grid grid-cols-[46px_minmax(0,1fr)_56px_56px_60px] gap-1 px-2 py-2.5 text-[11px] sm:text-xs ${r.purchaseId ? 'cursor-pointer hover:bg-sky-50/50' : ''}`}
               >
-                <div className="text-slate-500 text-[9.5px] sm:text-xs whitespace-nowrap">{ddmmyySup(r.date)}</div>
+                <div className="text-slate-500 text-[9.5px] sm:text-xs whitespace-nowrap">{ddmmyySup(r.date) || '—'}</div>
                 <div className="min-w-0">
                   <div className="font-semibold leading-snug text-slate-800">{r.detail}</div>
                   {r.sub && <div className="text-[10px] text-slate-400 leading-tight mt-0.5 truncate">{r.sub}</div>}
@@ -2291,55 +2669,56 @@ const SupplierAccountPage: React.FC<{
           </div>
         )}
       </div>
+
+      {rows.length > 0 && (
+        <div className="flex justify-center pt-1">
+          <button
+            type="button"
+            onClick={shareStatement}
+            disabled={sharing}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold text-sky-700 bg-sky-50 hover:bg-sky-100 border border-sky-200 transition cursor-pointer active:scale-95 disabled:opacity-50"
+          >
+            <FileText className="w-4 h-4" />
+            <span>{sharing ? 'Creating PDF…' : 'Share statement'}</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 };
 
 // ---------------------------------------------------------------------------
-// Pay supplier — one amount, clears oldest bills first
+// Edit supplier — phone, address, GSTIN and opening balance (Cr / Db)
 // ---------------------------------------------------------------------------
-const PaySupplierSheet: React.FC<{
+const EditSupplierSheet: React.FC<{
   supplier: SupplierSummary;
-  purchases: Purchase[];
   onClose: () => void;
-  onPaid: (amount: number) => void;
-}> = ({ supplier, purchases, onClose, onPaid }) => {
-  const { recordPurchasePayment } = useTrade();
-  const unpaid = purchases
-    .filter((p) => p.status !== 'cancelled' && moneyPosition(p).balance > 0.009)
-    .sort((a, b) => new Date(billDateOf(a)).getTime() - new Date(billDateOf(b)).getTime());
-  const due = Math.round(unpaid.reduce((a, p) => a + moneyPosition(p).balance, 0) * 100) / 100;
-  const [amount, setAmount] = useState(String(due));
-  const [date, setDate] = useState(todayISODate());
-  const [mode, setMode] = useState<string>('cash');
-  const [note, setNote] = useState('');
+  onSaved: () => void;
+}> = ({ supplier, onClose, onSaved }) => {
+  const { saveSupplier } = useTrade();
+  // Cr = you owe the supplier (stored negative), Db = the supplier owes you (stored positive)
+  const [obType, setObType] = useState<'cr' | 'db'>(supplier.openingDue > 0 ? 'db' : 'cr');
+  const [oldDue, setOldDue] = useState(supplier.openingDue ? String(Math.abs(supplier.openingDue)) : '');
+  const [phone, setPhone] = useState(supplier.phone || '');
+  const [address, setAddress] = useState(supplier.address || '');
+  const [gstin, setGstin] = useState(supplier.gstin || '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const amt = Number(amount) || 0;
-  const plan: { po: Purchase; pay: number }[] = [];
-  let left = amt;
-  for (const po of unpaid) {
-    if (left <= 0.009) break;
-    const pay = Math.min(left, moneyPosition(po).balance);
-    plan.push({ po, pay: Math.round(pay * 100) / 100 });
-    left -= pay;
-  }
-
   const submit = async () => {
-    if (!(amt > 0)) return setError('Enter the amount.');
-    if (amt > due + 0.009) return setError(`Only ${formatINR(due, false)} is due to this supplier.`);
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return setError('No internet connection — nothing was saved.');
     setBusy(true);
     setError(null);
     try {
-      for (const step of plan) {
-        await recordPurchasePayment(step.po.id, { amount: step.pay, date, mode: mode as any, note: note.trim() || undefined });
-      }
-      onPaid(amt);
+      const amt = Math.max(0, Number(oldDue) || 0);
+      await saveSupplier({
+        docId: supplier.savedId,
+        details: { name: supplier.name, phone: phone.trim(), address: address.trim(), gstin: gstin.trim() },
+        openingDue: obType === 'db' ? amt : -amt,
+      });
+      onSaved();
       onClose();
     } catch (e: any) {
-      setError(e?.message || 'Could not save payment.');
+      setError(e?.message || 'Could not save supplier.');
       setBusy(false);
     }
   };
@@ -2348,57 +2727,26 @@ const PaySupplierSheet: React.FC<{
     <Sheet
       open
       onClose={onClose}
-      tone="emerald"
-      icon={Wallet}
-      title="Pay supplier"
-      subtitle={`${supplier.name} · Due ${formatINR(due, false)}`}
+      tone="sky"
+      icon={Pencil}
+      title="Edit supplier"
+      subtitle={supplier.name}
       footer={
-        <PrimaryButton tone="emerald" busy={busy} onClick={submit}>
-          Save Payment
+        <PrimaryButton tone="sky" busy={busy} onClick={submit}>
+          Save
         </PrimaryButton>
       }
     >
-      <div className="grid grid-cols-2 gap-2">
-        <Field label="Amount (₹) *">
-          <input className={inputCls} type="number" inputMode="decimal" min="0" step="any" value={amount} onChange={(e) => { setAmount(e.target.value); setError(null); }} autoFocus />
-        </Field>
-        <Field label="Date">
-          <input className={inputCls} type="date" value={date} onChange={(e) => setDate(e.target.value)} />
-        </Field>
-      </div>
-      <Field label="Paid by">
-        <div className="grid grid-cols-4 gap-1.5">
-          {[
-            ['cash', 'Cash'],
-            ['upi', 'UPI'],
-            ['bank', 'Bank'],
-            ['cheque', 'Cheque'],
-          ].map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setMode(id)}
-              className={`py-2 rounded-lg text-xs font-bold border cursor-pointer transition ${mode === id ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+      <Field label="Phone">
+        <input className={inputCls} inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="Optional" />
       </Field>
-      <Field label="Note">
-        <input className={inputCls} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Optional" />
+      <Field label="Address">
+        <input className={inputCls} value={address} onChange={(e) => setAddress(e.target.value)} placeholder="Address, city" />
       </Field>
-      {plan.length > 0 && (
-        <InfoBox>
-          Clears oldest bills first:{' '}
-          {plan.map((s, i) => (
-            <span key={s.po.id}>
-              {i > 0 ? ', ' : ''}
-              <b>{s.po.poNumber}</b> {formatINR(s.pay, false)}
-            </span>
-          ))}
-        </InfoBox>
-      )}
+      <Field label="GSTIN">
+        <input className={inputCls} value={gstin} onChange={(e) => setGstin(e.target.value.toUpperCase())} placeholder="Optional" />
+      </Field>
+      <OpeningBalanceField type={obType} amount={oldDue} onType={setObType} onAmount={setOldDue} />
       <ErrorBox message={error} />
     </Sheet>
   );
@@ -2416,7 +2764,8 @@ const NewPurchasePage: React.FC<{
   purchases: Purchase[];
   showPrices: boolean;
   onClose: () => void;
-}> = ({ lowStock, initialSupplier, supplierList, purchases, showPrices, onClose }) => {
+  onSaved: (po: Purchase, warning?: string) => void;
+}> = ({ lowStock, initialSupplier, supplierList, purchases, showPrices, onClose, onSaved }) => {
   const { items, showActionToast } = useInventory();
   const { suppliers, createPurchase, receivePurchase, recordPurchasePayment } = useTrade();
   const { permissions } = useAuth();
@@ -2508,7 +2857,7 @@ const NewPurchasePage: React.FC<{
             showActionToast('Payment not saved', e?.message || 'Add it from the supplier page.', 'error');
           }
         }
-        showActionToast(`${po.poNumber} saved`, `${stockMsg} · ${po.lines.length} item(s)`, 'success');
+        onSaved(po, stockMsg === 'Stock added' ? undefined : stockMsg);
       })
       .catch((e: any) => showActionToast('Could not save purchase', e?.message || 'The purchase could not be saved.', 'error'));
   };

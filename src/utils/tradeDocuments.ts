@@ -65,9 +65,14 @@ export function billRefMapper(sales: { invoiceNumber: string; notes?: string | n
     });
 }
 
-function header(pdf: PdfDoc, title: string, number: string, date: string, refLine = `No. ${number}`) {
-  pdf.text(pdf.left, pdf.y + 20, BUSINESS, 20, { bold: true });
-  pdf.text(pdf.right, pdf.y + 14, title, 13, { bold: true, align: 'right' });
+function header(pdf: PdfDoc, title: string, number: string, date: string, refLine = `No. ${number}`, showBusiness = true) {
+  if (showBusiness) {
+    pdf.text(pdf.left, pdf.y + 20, BUSINESS, 20, { bold: true });
+    pdf.text(pdf.right, pdf.y + 14, title, 13, { bold: true, align: 'right' });
+  } else {
+    // Purchase papers: no company name at the top left, the document title goes there instead
+    pdf.text(pdf.left, pdf.y + 18, title, 18, { bold: true });
+  }
   pdf.text(pdf.right, pdf.y + 30, refLine, 10, { align: 'right' });
   pdf.text(pdf.right, pdf.y + 44, `Date: ${date}`, 10, { align: 'right', gray: true });
   pdf.y += 56;
@@ -156,9 +161,33 @@ export function saleInvoicePdf(sale: Sale): Blob {
   return pdf.toBlob();
 }
 
+/** The supplier's own bill no. ("1196"), typed as "Supplier bill no." when the goods were received; '' if none. */
+export function purchaseBillNumber(po: Pick<Purchase, 'receipts'>): string {
+  return (po.receipts || []).find((r) => r.billNumber)?.billNumber?.trim() || '';
+}
+
+/** Supplier's bill date, else the day the purchase was entered. */
+function purchaseBillDateIso(po: Pick<Purchase, 'receipts' | 'createdAt'>): string {
+  return (po.receipts || []).find((r) => r.billDate)?.billDate || po.createdAt;
+}
+
+/** File name of the purchase bill PDF, e.g. "Purchase bill 1196 - Ganesh Traders.pdf". */
+export function purchaseFileName(po: Pick<Purchase, 'receipts' | 'createdAt' | 'supplier' | 'poNumber'>): string {
+  const no = purchaseBillNumber(po);
+  const name = (po.supplier?.name || 'Supplier').trim();
+  return no ? `Purchase bill ${no} - ${name}.pdf` : `Purchase bill - ${name} - ${pdfDate(purchaseBillDateIso(po))}.pdf`;
+}
+
+/** Share title of the purchase bill PDF. */
+export function purchaseTitle(po: Pick<Purchase, 'receipts' | 'supplier'>): string {
+  const no = purchaseBillNumber(po);
+  return no ? `Purchase bill ${no}` : `Purchase from ${po.supplier?.name || 'supplier'}`;
+}
+
 export function purchaseOrderPdf(po: Purchase, showPrices: boolean): Blob {
   const pdf = new PdfDoc();
-  header(pdf, 'PURCHASE ORDER', po.poNumber, pdfDate(po.createdAt));
+  const billNo = purchaseBillNumber(po);
+  header(pdf, 'PURCHASE BILL', po.poNumber, pdfDate(purchaseBillDateIso(po)), billNo ? `Bill No. ${billNo}` : '', false);
   const extra = [`Status: ${po.status.replace('_', ' ').toUpperCase()}`];
   if (po.expectedDate) extra.unshift(`Expected: ${pdfDate(po.expectedDate)}`);
   party(pdf, 'Supplier', po.supplier, extra);
@@ -194,7 +223,7 @@ export function purchaseOrderPdf(po: Purchase, showPrices: boolean): Blob {
       po.lines.map((l) => [l.itemName, `${l.quantity} ${l.unit}`, `${(po.receivedQty || {})[l.itemId] || 0}`])
     );
   }
-  footer(pdf, [po.notes ? `Notes: ${po.notes}` : '', 'Please quote the PO number on your invoice and delivery challan.'].filter(Boolean));
+  footer(pdf, [po.notes ? `Notes: ${po.notes}` : ''].filter(Boolean));
   return pdf.toBlob();
 }
 
@@ -232,8 +261,9 @@ export function salesReturnPdf(ret: SalesReturn, sale?: Sale): Blob {
 
 export function purchaseReturnPdf(ret: PurchaseReturn, po?: Purchase): Blob {
   const pdf = new PdfDoc();
-  header(pdf, 'DEBIT NOTE', ret.returnNumber, pdfDate(ret.date || ret.createdAt));
-  const extra = [`Against PO: ${ret.poNumber}`, `Reason: ${ret.reason}`];
+  header(pdf, 'DEBIT NOTE', ret.returnNumber, pdfDate(ret.date || ret.createdAt), undefined, false);
+  const againstNo = po ? purchaseBillNumber(po) : '';
+  const extra = [againstNo ? `Against bill: ${againstNo}` : `Against PO: ${ret.poNumber}`, `Reason: ${ret.reason}`];
   if (ret.vehicleNumber) extra.push(`Vehicle / LR: ${ret.vehicleNumber}`);
   party(pdf, 'Supplier', po?.supplier || { name: ret.supplierName }, extra);
   noteTable(pdf, ret.lines);
@@ -388,6 +418,40 @@ export function customerStatementPdf(params: {
   // Customers see their own bill no. ("1196"), not the app's number (INV-2026-0044).
   const ref = billRefMapper(params.rows.map((r) => r.sale).filter((s): s is Pick<Sale, 'invoiceNumber' | 'lines' | 'notes'> => Boolean(s)));
   const rows = params.rows.map((r) => toLedgerRow(r, (t) => ref(t, 'words'))).filter((r): r is LedgerRow => r !== null);
+  return ledgerStatementPdf(params.customerName, rows);
+}
+
+/** One line of a supplier statement. Purchases are Credit (you owe more), payments and returns are Debit. */
+export interface SupplierStatementRow {
+  date: string; // YYYY-MM-DD or ISO; empty for the opening balance
+  docNo: string; // supplier's own bill no.
+  type: string; // Purc, Pymt, PRet, Rcpt
+  account: string;
+  notes: string[];
+  items: { name: string; quantity: number; rate: number; amount: number }[];
+  credit: number;
+  debit: number;
+  /** Running balance, + = you owe the supplier */
+  owed: number;
+}
+
+export function supplierStatementPdf(params: { supplierName: string; rows: SupplierStatementRow[] }): Blob {
+  const rows: LedgerRow[] = params.rows.map((r) => ({
+    date: r.date,
+    docNo: r.docNo,
+    type: r.type,
+    account: r.account,
+    notes: r.notes,
+    items: r.items.map((i) => ({ ...i, discountPct: 0 })),
+    credit: r.credit,
+    debit: r.debit,
+    balanceAfter: -r.owed, // shown as CR when you owe the supplier
+  }));
+  return ledgerStatementPdf(params.supplierName, rows);
+}
+
+function ledgerStatementPdf(customerName: string, rows: LedgerRow[]): Blob {
+  const params = { customerName };
   const pdf = new PdfDoc();
   pdf.pageNumbers = false; // "Page : n" is printed at the top of each page instead
 
