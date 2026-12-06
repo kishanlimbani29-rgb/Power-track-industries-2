@@ -776,40 +776,36 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
           {supplierList.length === 0 ? (
             <Empty text="No suppliers yet. Save a purchase to see suppliers here." />
           ) : (
-            <div className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 overflow-hidden shadow-2xs">
-              {supplierList.map((s) => (
-                <button
-                  key={s.key}
-                  type="button"
-                  onClick={() => setSupplierKey(s.key)}
-                  className="w-full text-left px-3.5 py-3 flex items-center justify-between gap-2.5 hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="text-sm font-bold text-slate-900 truncate">{s.name}</div>
-                    <div className="text-[11px] text-slate-500 truncate mt-0.5">
-                      {[s.phone, `${s.poCount} ${s.poCount === 1 ? 'PO' : 'POs'}`]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-2 shrink-0 text-right">
+            <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
+              {/* Column headings */}
+              <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 items-center px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-bold tracking-wider text-slate-500">
+                <span>SUPPLIER</span>
+                {showPrices && <span className="text-right">YOU OWE</span>}
+              </div>
+              <div className="divide-y divide-slate-100">
+                {supplierList.map((s) => (
+                  <button
+                    key={s.key}
+                    type="button"
+                    onClick={() => setSupplierKey(s.key)}
+                    className="w-full text-left grid grid-cols-[minmax(0,1fr)_auto] gap-2 items-center px-3.5 py-3 min-h-[48px] hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
+                  >
+                    <span className="text-[15px] font-semibold text-slate-900 leading-snug" style={CLAMP_2_LINES}>
+                      {s.name}
+                    </span>
                     {showPrices && (
-                      <div>
-                        <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-slate-900">
-                          {formatINR(s.totalBought, s.totalBought % 1 !== 0)}
-                        </div>
-                        {s.balanceToPay > 0.009 && (
-                          <div className="text-[10px] font-bold font-mono tabular-nums text-rose-600 mt-0.5">
-                            To pay {formatINR(s.balanceToPay, s.balanceToPay % 1 !== 0)}
-                          </div>
-                        )}
-                      </div>
+                      <span
+                        className={
+                          'text-sm font-bold font-mono tabular-nums text-right whitespace-nowrap ' +
+                          (s.balanceToPay > 0.009 ? 'text-rose-700' : 'text-slate-400')
+                        }
+                      >
+                        {s.balanceToPay > 0.009 ? fmtMoney(s.balanceToPay) : '—'}
+                      </span>
                     )}
-                    <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                  </div>
-                </button>
-              ))}
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 
