@@ -65,9 +65,14 @@ export function billRefMapper(sales: { invoiceNumber: string; notes?: string | n
     });
 }
 
-function header(pdf: PdfDoc, title: string, number: string, date: string, refLine = `No. ${number}`) {
-  pdf.text(pdf.left, pdf.y + 20, BUSINESS, 20, { bold: true });
-  pdf.text(pdf.right, pdf.y + 14, title, 13, { bold: true, align: 'right' });
+function header(pdf: PdfDoc, title: string, number: string, date: string, refLine = `No. ${number}`, showBusiness = true) {
+  if (showBusiness) {
+    pdf.text(pdf.left, pdf.y + 20, BUSINESS, 20, { bold: true });
+    pdf.text(pdf.right, pdf.y + 14, title, 13, { bold: true, align: 'right' });
+  } else {
+    // Purchase papers: no company name at the top left, the document title goes there instead
+    pdf.text(pdf.left, pdf.y + 18, title, 18, { bold: true });
+  }
   pdf.text(pdf.right, pdf.y + 30, refLine, 10, { align: 'right' });
   pdf.text(pdf.right, pdf.y + 44, `Date: ${date}`, 10, { align: 'right', gray: true });
   pdf.y += 56;
@@ -156,9 +161,33 @@ export function saleInvoicePdf(sale: Sale): Blob {
   return pdf.toBlob();
 }
 
+/** The supplier's own bill no. ("1196"), typed as "Supplier bill no." when the goods were received; '' if none. */
+export function purchaseBillNumber(po: Pick<Purchase, 'receipts'>): string {
+  return (po.receipts || []).find((r) => r.billNumber)?.billNumber?.trim() || '';
+}
+
+/** Supplier's bill date, else the day the purchase was entered. */
+function purchaseBillDateIso(po: Pick<Purchase, 'receipts' | 'createdAt'>): string {
+  return (po.receipts || []).find((r) => r.billDate)?.billDate || po.createdAt;
+}
+
+/** File name of the purchase bill PDF, e.g. "Purchase bill 1196 - Ganesh Traders.pdf". */
+export function purchaseFileName(po: Pick<Purchase, 'receipts' | 'createdAt' | 'supplier' | 'poNumber'>): string {
+  const no = purchaseBillNumber(po);
+  const name = (po.supplier?.name || 'Supplier').trim();
+  return no ? `Purchase bill ${no} - ${name}.pdf` : `Purchase bill - ${name} - ${pdfDate(purchaseBillDateIso(po))}.pdf`;
+}
+
+/** Share title of the purchase bill PDF. */
+export function purchaseTitle(po: Pick<Purchase, 'receipts' | 'supplier'>): string {
+  const no = purchaseBillNumber(po);
+  return no ? `Purchase bill ${no}` : `Purchase from ${po.supplier?.name || 'supplier'}`;
+}
+
 export function purchaseOrderPdf(po: Purchase, showPrices: boolean): Blob {
   const pdf = new PdfDoc();
-  header(pdf, 'PURCHASE ORDER', po.poNumber, pdfDate(po.createdAt));
+  const billNo = purchaseBillNumber(po);
+  header(pdf, 'PURCHASE BILL', po.poNumber, pdfDate(purchaseBillDateIso(po)), billNo ? `Bill No. ${billNo}` : '', false);
   const extra = [`Status: ${po.status.replace('_', ' ').toUpperCase()}`];
   if (po.expectedDate) extra.unshift(`Expected: ${pdfDate(po.expectedDate)}`);
   party(pdf, 'Supplier', po.supplier, extra);
@@ -194,7 +223,7 @@ export function purchaseOrderPdf(po: Purchase, showPrices: boolean): Blob {
       po.lines.map((l) => [l.itemName, `${l.quantity} ${l.unit}`, `${(po.receivedQty || {})[l.itemId] || 0}`])
     );
   }
-  footer(pdf, [po.notes ? `Notes: ${po.notes}` : '', 'Please quote the PO number on your invoice and delivery challan.'].filter(Boolean));
+  footer(pdf, [po.notes ? `Notes: ${po.notes}` : ''].filter(Boolean));
   return pdf.toBlob();
 }
 
@@ -232,8 +261,9 @@ export function salesReturnPdf(ret: SalesReturn, sale?: Sale): Blob {
 
 export function purchaseReturnPdf(ret: PurchaseReturn, po?: Purchase): Blob {
   const pdf = new PdfDoc();
-  header(pdf, 'DEBIT NOTE', ret.returnNumber, pdfDate(ret.date || ret.createdAt));
-  const extra = [`Against PO: ${ret.poNumber}`, `Reason: ${ret.reason}`];
+  header(pdf, 'DEBIT NOTE', ret.returnNumber, pdfDate(ret.date || ret.createdAt), undefined, false);
+  const againstNo = po ? purchaseBillNumber(po) : '';
+  const extra = [againstNo ? `Against bill: ${againstNo}` : `Against PO: ${ret.poNumber}`, `Reason: ${ret.reason}`];
   if (ret.vehicleNumber) extra.push(`Vehicle / LR: ${ret.vehicleNumber}`);
   party(pdf, 'Supplier', po?.supplier || { name: ret.supplierName }, extra);
   noteTable(pdf, ret.lines);

@@ -25,7 +25,7 @@ import { customerNameKey } from './customerKhata';
 import { PartyInfo, Purchase, PurchaseReturn } from '../../types/inventory';
 import { getItemQuantity } from '../../utils/itemResolver';
 import { calcLine, formatINR, formatINRShort, GST_RATES, moneyPosition, round2, sumLines, todayISODate, weightedAverageCost } from '../../utils/tradeMath';
-import { purchaseOrderPdf, purchaseReturnPdf, supplierStatementPdf, SupplierStatementRow } from '../../utils/tradeDocuments';
+import { purchaseOrderPdf, purchaseReturnPdf, purchaseFileName, purchaseTitle, supplierStatementPdf, SupplierStatementRow } from '../../utils/tradeDocuments';
 import { shareOrDownloadPdf } from '../../utils/tradePdf';
 import { downloadExcelFile } from '../../utils/fileDownload';
 import { formatShortDate } from '../../utils/numberFormat';
@@ -525,7 +525,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
             Receive
           </SmallButton>
         )}
-        <PdfButtons build={() => purchaseOrderPdf(p, showPrices)} fileName={`${p.poNumber}.pdf`} title={`Purchase order ${p.poNumber}`} onError={(m) => toast.show('PDF failed', m, true)} />
+        <PdfButtons build={() => purchaseOrderPdf(p, showPrices)} fileName={purchaseFileName(p)} title={purchaseTitle(p)} onError={(m) => toast.show('PDF failed', m, true)} />
         {showPrices && permissions.canRecordPurchasePayments && p.status !== 'cancelled' && pos.balance > 0.009 && (
           <SmallButton tone="emerald" icon={Wallet} onClick={() => setPayFor({ po: p, kind: 'payment' })}>
             Payment
@@ -903,8 +903,8 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
             <PdfButtons
               iconOnly
               build={() => purchaseOrderPdf(detail, showPrices)}
-              fileName={`${detail.poNumber}.pdf`}
-              title={`Purchase order ${detail.poNumber}`}
+              fileName={purchaseFileName(detail)}
+              title={purchaseTitle(detail)}
               onError={(m) => toast.show('PDF failed', m, true)}
             />
           }
