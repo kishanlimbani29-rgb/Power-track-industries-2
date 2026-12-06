@@ -22,6 +22,7 @@ import { useAuth } from '../../context/AuthContext';
 import { useInventory } from '../../context/InventoryContext';
 import { useTrade, PurchaseLineInput } from '../../context/TradeContext';
 import { customerNameKey } from './customerKhata';
+import { MakePaymentsPage } from './MakePaymentsPage';
 import { PartyInfo, Purchase, PurchaseReturn } from '../../types/inventory';
 import { getItemQuantity } from '../../utils/itemResolver';
 import { calcLine, formatINR, formatINRShort, GST_RATES, moneyPosition, round2, sumLines, todayISODate, weightedAverageCost } from '../../utils/tradeMath';
@@ -162,7 +163,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
   // Purchase page shows bills; the Suppliers page (side menu) shows suppliers
   const activeTab: PurchaseTab = mode === 'suppliers' ? 'suppliers' : 'orders';
   const [supplierKey, setSupplierKey] = useState<string | null>(null);
-  const [paySupplierOpen, setPaySupplierOpen] = useState(false);
+  const [payPageOpen, setPayPageOpen] = useState(false);
   const [editSupplierOpen, setEditSupplierOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
@@ -605,7 +606,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
           canCreate={permissions.canCreatePurchase}
           onBack={() => setSupplierKey(null)}
           onOpenBill={(id) => setDetailId(id)}
-          onPay={() => setPaySupplierOpen(true)}
+          onPay={() => setPayPageOpen(true)}
           onNewPurchase={() => setNewOpen('blank')}
           onEdit={permissions.canEditPurchase || permissions.canCreatePurchase ? () => setEditSupplierOpen(true) : undefined}
         />
@@ -650,6 +651,15 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
             />
           ) : (
             <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
+              {permissions.canRecordPurchasePayments && showPrices && supplierList.some((x) => x.balanceToPay > 0.009) && (
+                <button
+                  type="button"
+                  onClick={() => setPayPageOpen(true)}
+                  className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold"
+                >
+                  ₹ Make payments
+                </button>
+              )}
               {/* Column headings */}
               <div
                 className="grid gap-2 items-center px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-bold tracking-wider text-slate-500"
@@ -934,12 +944,13 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
           onSaved={() => showActionToast('Supplier saved', selectedSupplier.name, 'success')}
         />
       )}
-      {paySupplierOpen && selectedSupplier && (
-        <PaySupplierSheet
-          supplier={selectedSupplier}
-          purchases={purchases.filter((p) => selectedSupplier.purchaseIds.includes(p.id))}
-          onClose={() => setPaySupplierOpen(false)}
-          onPaid={(amt) => showActionToast('Payment saved', `${formatINR(amt, false)} to ${selectedSupplier.name}`, 'success')}
+      {payPageOpen && (
+        <MakePaymentsPage
+          suppliers={supplierList}
+          purchases={purchases}
+          initialKey={selectedSupplier?.key}
+          onBack={() => setPayPageOpen(false)}
+          onSaved={(n, tot) => showActionToast('Payments saved', `${n} ${n === 1 ? 'supplier' : 'suppliers'} · ${formatINR(tot, false)}`, 'success')}
         />
       )}
       {receiveFor && <ReceiveSheet po={receiveFor} showPrices={showPrices} onClose={() => setReceiveFor(null)} onSaved={() => {}} />}
@@ -2697,132 +2708,6 @@ const EditSupplierSheet: React.FC<{
         <input className={inputCls} value={gstin} onChange={(e) => setGstin(e.target.value.toUpperCase())} placeholder="Optional" />
       </Field>
       <OpeningBalanceField type={obType} amount={oldDue} onType={setObType} onAmount={setOldDue} />
-      <ErrorBox message={error} />
-    </Sheet>
-  );
-};
-
-// ---------------------------------------------------------------------------
-// Pay supplier — one amount, clears oldest bills first
-// ---------------------------------------------------------------------------
-const PaySupplierSheet: React.FC<{
-  supplier: SupplierSummary;
-  purchases: Purchase[];
-  onClose: () => void;
-  onPaid: (amount: number) => void;
-}> = ({ supplier, purchases, onClose, onPaid }) => {
-  const { recordPurchasePayment, saveSupplier } = useTrade();
-  const owedOpening = Math.max(0, -supplier.openingDue);
-  const unpaid = purchases
-    .filter((p) => p.status !== 'cancelled' && moneyPosition(p).balance > 0.009)
-    .sort((a, b) => new Date(billDateOf(a)).getTime() - new Date(billDateOf(b)).getTime());
-  const due = Math.round((unpaid.reduce((a, p) => a + moneyPosition(p).balance, 0) + owedOpening) * 100) / 100;
-  const [amount, setAmount] = useState(String(due));
-  const [date, setDate] = useState(todayISODate());
-  const [mode, setMode] = useState<string>('cash');
-  const [note, setNote] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const amt = Number(amount) || 0;
-  const plan: { po: Purchase; pay: number }[] = [];
-  let left = amt;
-  // The opening balance is the oldest amount, so it is cleared first
-  const openingPay = Math.round(Math.min(left, owedOpening) * 100) / 100;
-  left -= openingPay;
-  for (const po of unpaid) {
-    if (left <= 0.009) break;
-    const pay = Math.min(left, moneyPosition(po).balance);
-    plan.push({ po, pay: Math.round(pay * 100) / 100 });
-    left -= pay;
-  }
-
-  const submit = async () => {
-    if (!(amt > 0)) return setError('Enter the amount.');
-    if (amt > due + 0.009) return setError(`Only ${formatINR(due, false)} is due to this supplier.`);
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return setError('No internet connection — nothing was saved.');
-    setBusy(true);
-    setError(null);
-    try {
-      if (openingPay > 0.009) {
-        await saveSupplier({
-          docId: supplier.savedId,
-          details: { name: supplier.name, phone: supplier.phone, address: supplier.address, gstin: supplier.gstin },
-          openingDue: Math.round((supplier.openingDue + openingPay) * 100) / 100,
-        });
-      }
-      for (const step of plan) {
-        await recordPurchasePayment(step.po.id, { amount: step.pay, date, mode: mode as any, note: note.trim() || undefined });
-      }
-      onPaid(amt);
-      onClose();
-    } catch (e: any) {
-      setError(e?.message || 'Could not save payment.');
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Sheet
-      open
-      onClose={onClose}
-      tone="emerald"
-      icon={Wallet}
-      title="Pay supplier"
-      subtitle={`${supplier.name} · Due ${formatINR(due, false)}`}
-      footer={
-        <PrimaryButton tone="emerald" busy={busy} onClick={submit}>
-          Save Payment
-        </PrimaryButton>
-      }
-    >
-      <div className="grid grid-cols-2 gap-2">
-        <Field label="Amount (₹) *">
-          <input className={inputCls} type="number" inputMode="decimal" min="0" step="any" value={amount} onChange={(e) => { setAmount(e.target.value); setError(null); }} autoFocus />
-        </Field>
-        <Field label="Date">
-          <input className={inputCls} type="date" value={date} onChange={(e) => setDate(e.target.value)} />
-        </Field>
-      </div>
-      <Field label="Paid by">
-        <div className="grid grid-cols-4 gap-1.5">
-          {[
-            ['cash', 'Cash'],
-            ['upi', 'UPI'],
-            ['bank', 'Bank'],
-            ['cheque', 'Cheque'],
-          ].map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setMode(id)}
-              className={`py-2 rounded-lg text-xs font-bold border cursor-pointer transition ${mode === id ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      </Field>
-      <Field label="Note">
-        <input className={inputCls} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Optional" />
-      </Field>
-      {(plan.length > 0 || openingPay > 0.009) && (
-        <InfoBox>
-          Clears oldest first:{' '}
-          {openingPay > 0.009 && (
-            <span>
-              <b>Opening balance</b> {formatINR(openingPay, false)}
-              {plan.length > 0 ? ', ' : ''}
-            </span>
-          )}
-          {plan.map((s, i) => (
-            <span key={s.po.id}>
-              {i > 0 ? ', ' : ''}
-              <b>{s.po.poNumber}</b> {formatINR(s.pay, false)}
-            </span>
-          ))}
-        </InfoBox>
-      )}
       <ErrorBox message={error} />
     </Sheet>
   );
