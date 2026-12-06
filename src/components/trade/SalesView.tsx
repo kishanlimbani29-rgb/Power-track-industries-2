@@ -160,6 +160,7 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
     editingSale?: Sale | null;
   } | null>(null);
   const [detailId, setDetailId] = useState<string | null>(null);
+  const [savedPrompt, setSavedPrompt] = useState<Sale | null>(null);
   const [returnDetail, setReturnDetail] = useState<SalesReturn | null>(null);
   const [receivePayOpen, setReceivePayOpen] = useState<{ customerKey?: string | null } | null>(null);
   const [batteryCheckOpen, setBatteryCheckOpen] = useState(false);
@@ -736,6 +737,42 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
   // Shared Modals & Sheets rendered across List Tabs, Customer Account page, and New Sale page
   const sharedModals = (
     <>
+      {savedPrompt && (
+        <div className="fixed inset-0 z-[80] flex items-end sm:items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-sm rounded-3xl bg-white p-5 shadow-2xl">
+            <div className="text-center">
+              <div className="mx-auto mb-2 flex h-12 w-12 items-center justify-center rounded-full bg-emerald-100 text-2xl text-emerald-600">✓</div>
+              <div className="text-lg font-bold text-slate-900">Sale saved</div>
+              <div className="mt-1 text-sm text-slate-500">
+                {savedPrompt.customer?.name || 'Customer'} · {fmtMoney(savedPrompt.grandTotal)}
+              </div>
+            </div>
+            <div className="mt-5 space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setSavedPrompt(null);
+                  handleOpenNewSale();
+                }}
+                className="w-full rounded-2xl bg-violet-600 py-3.5 text-base font-bold text-white active:scale-[0.98]"
+              >
+                + Add another sale
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = savedPrompt.id;
+                  setSavedPrompt(null);
+                  setDetailId(id);
+                }}
+                className="w-full rounded-2xl border border-slate-200 bg-white py-3.5 text-base font-semibold text-slate-700 active:scale-[0.98]"
+              >
+                Done · view bill
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {detail && (() => {
         const acct = allCustomers.find((c) => c.sales.some((x) => x.id === detail.id)) || null;
@@ -921,7 +958,8 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
               );
             }
             setNewSalePage(null);
-            setDetailId(savedSale.id);
+            if (newSalePage.editingSale) setDetailId(savedSale.id);
+            else setSavedPrompt(savedSale);
           }}
         />
         {sharedModals}
