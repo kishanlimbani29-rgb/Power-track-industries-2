@@ -653,15 +653,6 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
             />
           ) : (
             <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
-              {permissions.canRecordPurchasePayments && showPrices && supplierList.some((x) => x.balanceToPay > 0.009) && (
-                <button
-                  type="button"
-                  onClick={() => setPayPageOpen(true)}
-                  className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold"
-                >
-                  ₹ Make payments
-                </button>
-              )}
               {/* Column headings */}
               <div
                 className="grid gap-2 items-center px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-bold tracking-wider text-slate-500"
@@ -837,6 +828,15 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
             <Empty text="No suppliers yet. Save a purchase to see suppliers here." />
           ) : (
             <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
+              {permissions.canRecordPurchasePayments && showPrices && supplierList.some((x) => x.balanceToPay > 0.009) && (
+                <button
+                  type="button"
+                  onClick={() => setPayPageOpen(true)}
+                  className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold"
+                >
+                  ₹ Make payments
+                </button>
+              )}
               {/* Column headings */}
               <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 items-center px-3.5 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-bold tracking-wider text-slate-500">
                 <span>SUPPLIER</span>
