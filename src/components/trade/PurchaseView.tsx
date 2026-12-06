@@ -14,6 +14,7 @@ import {
   PackageCheck,
   Pencil,
   ChevronRight,
+  MoreVertical,
   X,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
@@ -512,6 +513,24 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
     );
   };
 
+  // Items of the ⋮ menu on the bill screen (same rules as the buttons they replace)
+  const poMenu = (p: Purchase): PoMenuItem[] => {
+    const items: PoMenuItem[] = [];
+    if (permissions.canEditPurchase && ((p.status === 'ordered' && (p.receipts || []).length === 0) || p.status === 'received')) {
+      items.push({ label: 'Edit', tone: 'indigo', onClick: () => openEdit(p) });
+    }
+    if (permissions.canCreatePurchaseReturn && (p.status === 'partly_received' || p.status === 'received') && p.returnStatus !== 'fully_returned') {
+      items.push({ label: 'Return', tone: 'amber', onClick: () => setReturnFor(p) });
+    }
+    if (permissions.canCreatePurchase && p.status === 'ordered' && (p.receipts || []).length === 0 && !(p.amountPaid > 0)) {
+      items.push({ label: 'Cancel order', tone: 'rose', onClick: () => setCancelFor(p) });
+    }
+    if (permissions.canDeletePurchase) {
+      items.push({ label: 'Delete', tone: 'rose', onClick: () => openDelete(p) });
+    }
+    return items;
+  };
+
   const selectedSupplier = activeTab === 'suppliers' && supplierKey ? supplierList.find((s) => s.key === supplierKey) || null : null;
 
   if (newOpen) {
@@ -830,6 +849,40 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
       )}
 
       {/* Existing Modals / Sheets */}
+      {detail && (
+        <PurchaseDetailPage
+          po={detail}
+          returns={purchaseReturns.filter((r) => r.purchaseId === detail.id)}
+          showPrices={showPrices}
+          supplierDue={supplierList.find((x) => x.purchaseIds.includes(detail.id))?.balanceToPay ?? null}
+          pdf={
+            <PdfButtons
+              iconOnly
+              build={() => purchaseOrderPdf(detail, showPrices)}
+              fileName={`${detail.poNumber}.pdf`}
+              title={`Purchase order ${detail.poNumber}`}
+              onError={(m) => toast.show('PDF failed', m, true)}
+            />
+          }
+          menuItems={poMenu(detail)}
+          onReceive={
+            permissions.canReceivePurchase && (detail.status === 'ordered' || detail.status === 'partly_received')
+              ? () => setReceiveFor(detail)
+              : undefined
+          }
+          onPay={
+            showPrices && permissions.canRecordPurchasePayments && detail.status !== 'cancelled' && moneyPosition(detail).balance > 0.009
+              ? () => setPayFor({ po: detail, kind: 'payment' })
+              : undefined
+          }
+          onRefund={
+            showPrices && permissions.canRecordPurchasePayments && detail.status !== 'cancelled' && moneyPosition(detail).balance < -0.009
+              ? () => setPayFor({ po: detail, kind: 'refund' })
+              : undefined
+          }
+          onClose={() => setDetailId(null)}
+        />
+      )}
       {paySupplierOpen && selectedSupplier && (
         <PaySupplierSheet
           supplier={selectedSupplier}
@@ -840,7 +893,6 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
       )}
       {receiveFor && <ReceiveSheet po={receiveFor} showPrices={showPrices} onClose={() => setReceiveFor(null)} onSaved={() => {}} />}
       {returnFor && <PurchaseReturnSheet po={returnFor} showPrices={showPrices} onClose={() => setReturnFor(null)} onSaved={() => {}} />}
-      {detail && <PurchaseDetailSheet po={detail} showPrices={showPrices} returns={purchaseReturns.filter((r) => r.purchaseId === detail.id)} actions={actions(detail, true)} onClose={() => setDetailId(null)} />}
       {returnDetail && (
         <ReturnDetailSheet
           r={returnDetail}
@@ -1709,85 +1761,319 @@ const EditPurchaseReturnSheet: React.FC<{
 };
 
 // ---------------------------------------------------------------------------
-// Order details
+// Order details: full page, same layout as the Sales bill screen
 // ---------------------------------------------------------------------------
-const PurchaseDetailSheet: React.FC<{ po: Purchase; showPrices: boolean; returns: PurchaseReturn[]; actions: React.ReactNode; onClose: () => void }> = ({ po, showPrices, returns, actions, onClose }) => {
+type PoMenuItem = { label: string; tone: 'indigo' | 'amber' | 'rose'; onClick: () => void };
+
+const PurchaseDetailPage: React.FC<{
+  po: Purchase;
+  returns: PurchaseReturn[];
+  showPrices: boolean;
+  supplierDue: number | null;
+  pdf: React.ReactNode;
+  menuItems: PoMenuItem[];
+  onReceive?: () => void;
+  onPay?: () => void;
+  onRefund?: () => void;
+  onClose: () => void;
+}> = ({ po, returns, showPrices, supplierDue, pdf, menuItems, onReceive, onPay, onRefund, onClose }) => {
+  const [menuOpen, setMenuOpen] = useState(false);
   const pos = moneyPosition(po);
+  const cancelled = po.status === 'cancelled';
+  const billNo = poBillNo(po);
+  const late = isPoLate(po, todayISODate());
+  const payments = [
+    ...(po.payments || []).map((p) => ({ ...p, refund: false })),
+    ...(po.refunds || []).map((p) => ({ ...p, refund: true })),
+  ];
+  const toneCls: Record<PoMenuItem['tone'], string> = {
+    indigo: 'text-indigo-700',
+    amber: 'text-amber-700',
+    rose: 'text-rose-600',
+  };
+  const STRIP: Record<string, { box: string; dot: string; text: string }> = {
+    rose: { box: 'bg-rose-50 border-rose-200', dot: 'bg-rose-600', text: 'text-rose-800' },
+    amber: { box: 'bg-amber-50 border-amber-200', dot: 'bg-amber-500', text: 'text-amber-800' },
+    emerald: { box: 'bg-emerald-50 border-emerald-200', dot: 'bg-emerald-600', text: 'text-emerald-800' },
+    slate: { box: 'bg-slate-100 border-slate-200', dot: 'bg-slate-400', text: 'text-slate-700' },
+  };
+  const strip = STRIP[cancelled ? 'slate' : pos.status === 'paid' ? 'emerald' : pos.status === 'unpaid' ? 'rose' : 'amber'];
+  const stripRight = cancelled
+    ? ''
+    : pos.balance > 0.009
+    ? `${formatINR(pos.balance)} due`
+    : pos.balance < -0.009
+    ? `${formatINR(-pos.balance)} refund due`
+    : `${formatINR(pos.netPaid)} paid`;
+  const plainMoney = (n: number) => formatINR(n).replace('₹', '');
+  const billDateLabel = new Date(`${toLocalDayKey(billDateOf(po))}T12:00:00`).toLocaleDateString('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+
+  // Goods: how much of the order has arrived
+  const totalOrd = po.lines.reduce((a, l) => a + (l.quantity || 0), 0);
+  const totalGot = po.lines.reduce((a, l) => a + Math.min(l.quantity || 0, (po.receivedQty || {})[l.itemId] || 0), 0);
+  const unit = po.lines.length === 1 && po.lines[0].unit ? po.lines[0].unit : 'pcs';
+  const goodsText = cancelled
+    ? 'Cancelled'
+    : po.status === 'received'
+    ? `Received ${totalGot} of ${totalOrd} ${unit}`
+    : po.status === 'partly_received'
+    ? `Part received · ${totalGot} of ${totalOrd} ${unit}`
+    : `To receive · ${totalOrd} ${unit}`;
+  const goodsCls = cancelled ? 'text-slate-500' : po.status === 'received' ? 'text-emerald-700' : late ? 'text-rose-700' : 'text-sky-700';
+  const ITEM_GRID = showPrices
+    ? 'grid grid-cols-[minmax(0,1fr)_40px_72px_84px] gap-x-1.5'
+    : 'grid grid-cols-[minmax(0,1fr)_60px] gap-x-1.5';
+
   return (
-    <Sheet open onClose={onClose} tone="sky" icon={PackageCheck} title={`${po.poNumber} · ${STATUS[po.status].label}`} subtitle={`${po.supplier.name}${po.supplier.phone ? ` · ${po.supplier.phone}` : ''}`} wide>
-      <div className="rounded-xl border border-slate-200 divide-y divide-slate-100">
-        {po.lines.map((l) => (
-          <div key={l.itemId} className="p-3 text-xs flex justify-between gap-2">
-            <div className="min-w-0">
-              <div className="font-bold text-slate-800 truncate">{l.itemName}</div>
-              <div className="text-slate-500">
-                Received {(po.receivedQty || {})[l.itemId] || 0} of {l.quantity} {l.unit}
-                {(po.returnedQty || {})[l.itemId] ? <span className="text-amber-600"> · returned {(po.returnedQty || {})[l.itemId]}</span> : null}
-                {showPrices ? ` · ${formatINR(l.rate)}` : ''}
+    <div className="fixed inset-0 z-50 bg-slate-100 flex flex-col">
+      {/* Top bar: back, bill no., PDF, Share, menu */}
+      <div className="bg-white px-2 py-2 flex items-center gap-0.5 shrink-0">
+        <button
+          type="button"
+          onClick={onClose}
+          className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-lg text-slate-700 shrink-0"
+          aria-label="Back"
+        >
+          ←
+        </button>
+        <div className="flex-1 min-w-0 pl-1 text-[17px] font-extrabold text-slate-900 truncate">
+          {billNo ? `Bill ${billNo}` : 'Bill'}
+        </div>
+        {pdf}
+        {menuItems.length > 0 && (
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => setMenuOpen((v) => !v)}
+              className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-700"
+              aria-label="More actions"
+            >
+              <MoreVertical className="w-5 h-5" />
+            </button>
+            {menuOpen && (
+              <>
+                <div className="fixed inset-0 z-10" onClick={() => setMenuOpen(false)} />
+                <div className="absolute right-0 top-11 z-20 w-52 bg-white rounded-xl shadow-xl border border-slate-200 overflow-hidden">
+                  {menuItems.map((it) => (
+                    <button
+                      key={it.label}
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        it.onClick();
+                      }}
+                      className={`w-full text-left px-3.5 py-2.5 text-sm font-semibold border-b border-slate-100 hover:bg-slate-50 ${toneCls[it.tone]}`}
+                    >
+                      {it.label}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Status strip */}
+      <div className={`border-y px-4 py-2.5 flex items-center justify-between gap-3 shrink-0 ${strip.box}`}>
+        <span className={`flex items-center gap-2 text-sm font-extrabold min-w-0 ${strip.text}`}>
+          <span className={`w-2 h-2 rounded-full shrink-0 ${strip.dot}`} />
+          {cancelled ? 'Cancelled' : showPrices ? PAY[pos.status].label : STATUS[po.status].label}
+          {po.returnStatus && po.returnStatus !== 'none' && (
+            <span className="font-semibold">· {po.returnStatus === 'fully_returned' ? 'Returned' : 'Partly returned'}</span>
+          )}
+        </span>
+        {showPrices && stripRight && (
+          <span className={`font-mono text-[15px] font-extrabold whitespace-nowrap ${strip.text}`}>{stripRight}</span>
+        )}
+      </div>
+
+      {/* Body */}
+      <div className="flex-1 overflow-y-auto">
+        <div className="max-w-xl mx-auto p-3 space-y-2.5 pb-6">
+          {/* Bill details */}
+          <div className="bg-white rounded-2xl border border-slate-200 px-4 divide-y divide-slate-100 text-sm">
+            <div className="flex justify-between gap-3 py-2.5">
+              <span className="text-slate-500">Bill no.</span>
+              <span className="font-extrabold text-slate-900">{billNo || '—'}</span>
+            </div>
+            <div className="flex justify-between gap-3 py-2.5">
+              <span className="text-slate-500">Bill date</span>
+              <span className="font-bold text-slate-900">{billDateLabel}</span>
+            </div>
+            <div className="flex justify-between items-start gap-3 py-2.5">
+              <span className="text-slate-500 shrink-0">Supplier</span>
+              <div className="text-right min-w-0">
+                <div className="font-bold text-slate-900 break-words">{po.supplier.name}</div>
+                {po.supplier.phone && <div className="text-xs text-slate-500">{po.supplier.phone}</div>}
+                {showPrices && supplierDue !== null && supplierDue > 0.009 && (
+                  <div className="text-xs font-semibold text-rose-700">you owe {formatINR(supplierDue)} in total</div>
+                )}
               </div>
             </div>
-            {showPrices && <div className="font-bold text-slate-900 shrink-0">{formatINR(l.amount)}</div>}
+            <div className="flex justify-between gap-3 py-2.5">
+              <span className="text-slate-500 shrink-0">Stock</span>
+              <span className={`font-semibold text-right min-w-0 break-words ${goodsCls}`}>{goodsText}</span>
+            </div>
           </div>
-        ))}
+
+          {/* Items and money */}
+          <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+            <div className={`${ITEM_GRID} px-4 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500`}>
+              <span>Item</span>
+              <span className="text-right">Qty</span>
+              {showPrices && <span className="text-right">Rate</span>}
+              {showPrices && <span className="text-right">Amount</span>}
+            </div>
+            {po.lines.map((l) => {
+              const got = (po.receivedQty || {})[l.itemId] || 0;
+              const returned = (po.returnedQty || {})[l.itemId];
+              const waiting = !cancelled && got < l.quantity - 1e-9;
+              return (
+                <div key={l.itemId} className={`${ITEM_GRID} px-4 py-2.5 border-b border-slate-100 items-baseline text-xs`}>
+                  <div className="min-w-0">
+                    <div className="font-bold text-slate-900 text-[13px] break-words">{l.itemName}</div>
+                    {(waiting || returned) ? (
+                      <div className="text-[11px] text-slate-500">
+                        {waiting ? <span className="text-sky-700">received {got} of {l.quantity}</span> : null}
+                        {returned ? (
+                          <span className="text-amber-700">{waiting ? ' · ' : ''}returned {returned}</span>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                  <span className="text-right font-mono">{l.quantity}</span>
+                  {showPrices && <span className="text-right font-mono">{plainMoney(l.rate)}</span>}
+                  {showPrices && <span className="text-right font-mono font-bold text-slate-900">{plainMoney(l.amount)}</span>}
+                </div>
+              );
+            })}
+            {showPrices && (
+              <div className="px-4 py-2.5 text-sm space-y-1.5">
+                <div className="flex justify-between gap-3">
+                  <span className="text-slate-500">Total</span>
+                  <span className="font-mono font-bold text-slate-900">{formatINR(po.grandTotal)}</span>
+                </div>
+                {po.returnsTotal ? (
+                  <div className="flex justify-between gap-3">
+                    <span className="text-slate-500">Returns</span>
+                    <span className="font-mono font-bold text-amber-700">− {formatINR(po.returnsTotal)}</span>
+                  </div>
+                ) : null}
+                <div className="flex justify-between gap-3">
+                  <span className="text-slate-500">Paid</span>
+                  <span className="font-mono font-bold text-emerald-700">{formatINR(pos.netPaid)}</span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Deliveries */}
+          {(po.receipts || []).length > 0 && (
+            <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3 text-[13px]">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-2">Deliveries</div>
+              <div className="space-y-2">
+                {po.receipts.map((r) => (
+                  <div key={r.id} className="flex gap-2">
+                    <span className="text-sky-600">●</span>
+                    <span className="text-slate-700 min-w-0">
+                      <b>{fmtDateTime(r.receivedAt)}</b> · {r.lines.map((l) => `${l.itemName} ${l.quantity}`).join(', ')} · by {r.receivedByName || '—'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* History */}
+          <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3 text-[13px]">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-2">History</div>
+            <div className="space-y-2">
+              <div className="flex gap-2">
+                <span className="text-indigo-600">●</span>
+                <span className="text-slate-700">
+                  Created by <b>{po.createdByName || '—'}</b> · {fmtDateTime(po.createdAt)}
+                </span>
+              </div>
+              {showPrices &&
+                payments.map((p) => (
+                  <div key={p.id} className="flex gap-2">
+                    <span className={p.refund ? 'text-amber-500' : 'text-emerald-600'}>●</span>
+                    <span className="text-slate-700 flex-1">
+                      {p.refund ? 'Refund received' : 'Paid'} · {fmtDate(p.date)} · {p.mode.toUpperCase()}
+                      {p.note ? ` · ${p.note}` : ''}
+                    </span>
+                    <b className={`font-mono ${p.refund ? 'text-amber-600' : 'text-emerald-700'}`}>
+                      {p.refund ? '−' : '+'}
+                      {formatINR(p.amount)}
+                    </b>
+                  </div>
+                ))}
+              {returns.map((r) => (
+                <div key={r.id} className="flex gap-2">
+                  <span className="text-amber-500">●</span>
+                  <span className="text-slate-700 flex-1 min-w-0 truncate">
+                    Return {r.returnNumber} · {r.lines.map((l) => `${l.itemName} × ${l.quantity}`).join(', ')}
+                  </span>
+                  {showPrices && <b className="font-mono text-amber-700">{formatINR(r.total)}</b>}
+                </div>
+              ))}
+              {cancelled && (
+                <div className="flex gap-2">
+                  <span className="text-slate-400">●</span>
+                  <span className="text-slate-600">Cancelled{po.cancelReason ? `: ${po.cancelReason}` : ''}</span>
+                </div>
+              )}
+              {showPrices && payments.length === 0 && !cancelled && (
+                <div className="flex gap-2 text-slate-500">
+                  <span>○</span>
+                  <span>No payments yet</span>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
       </div>
-      {showPrices && (
-        <Totals
-          rows={[
-            { label: 'Order total', value: formatINR(po.grandTotal), bold: true },
-            ...(po.returnsTotal ? [{ label: 'Returns (debit notes)', value: `− ${formatINR(po.returnsTotal)}` }] : []),
-            { label: 'Paid', value: formatINR(pos.netPaid) },
-            { label: pos.balance < 0 ? 'Refund due from supplier' : 'Payable', value: formatINR(Math.abs(pos.balance)), bold: true },
-          ]}
-        />
-      )}
-      {(po.receipts || []).length > 0 && (
-        <div className="space-y-1.5">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Deliveries</div>
-          {po.receipts.map((r) => (
-            <div key={r.id} className="text-xs bg-sky-50 border border-sky-100 rounded-lg px-3 py-2">
-              <b>{fmtDateTime(r.receivedAt)}</b> · {r.lines.map((l) => `${l.itemName} ${l.quantity}`).join(', ')}
-              {r.billNumber ? ` · Bill ${r.billNumber}` : ''} · by {r.receivedByName || '—'}
-            </div>
-          ))}
+
+      {/* Bottom: receive goods / make payment / refund received */}
+      {(onReceive || onPay || onRefund) && (
+        <div className="bg-white border-t border-slate-200 px-3 pt-2.5 pb-3 shrink-0">
+          <div className="max-w-xl mx-auto flex gap-2">
+            {onReceive && (
+              <button
+                type="button"
+                onClick={onReceive}
+                className="flex-1 h-12 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-base font-extrabold"
+              >
+                Receive goods
+              </button>
+            )}
+            {onPay && (
+              <button
+                type="button"
+                onClick={onPay}
+                className="flex-1 h-12 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-base font-extrabold"
+              >
+                ₹ Make payment
+              </button>
+            )}
+            {onRefund && (
+              <button
+                type="button"
+                onClick={onRefund}
+                className="flex-1 h-12 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-base font-extrabold"
+              >
+                Refund received
+              </button>
+            )}
+          </div>
         </div>
       )}
-      {showPrices && (po.payments || []).length + (po.refunds || []).length > 0 && (
-        <div className="space-y-1.5">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Payments</div>
-          {[...(po.payments || []).map((p) => ({ ...p, refund: false })), ...(po.refunds || []).map((p) => ({ ...p, refund: true }))].map((p) => (
-            <div key={p.id} className="flex justify-between text-xs bg-slate-50 rounded-lg px-3 py-2">
-              <span className="text-slate-600">
-                {fmtDate(p.date)} · {p.mode.toUpperCase()}
-                {p.note ? ` · ${p.note}` : ''}
-                {p.refund ? ' · refund received' : ''}
-              </span>
-              <b className={p.refund ? 'text-amber-600' : 'text-emerald-700'}>
-                {p.refund ? '−' : ''}
-                {formatINR(p.amount)}
-              </b>
-            </div>
-          ))}
-        </div>
-      )}
-      {returns.length > 0 && (
-        <div className="space-y-1.5">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Returns</div>
-          {returns.map((r) => (
-            <div key={r.id} className="flex justify-between gap-2 text-xs bg-amber-50 border border-amber-100 rounded-lg px-3 py-2">
-              <span className="truncate">
-                <b>{r.returnNumber}</b> · {r.lines.map((l) => `${l.itemName} × ${l.quantity}`).join(', ')}
-              </span>
-              {showPrices && <b className="text-amber-700 shrink-0">{formatINR(r.total)}</b>}
-            </div>
-          ))}
-        </div>
-      )}
-      <div className="text-[11px] text-slate-400">
-        Created by {po.createdByName || '—'} · {fmtDateTime(po.createdAt)}
-        {po.cancelReason ? ` · Cancelled: ${po.cancelReason}` : ''}
-      </div>
-      {actions}
-    </Sheet>
+    </div>
   );
 };
 
