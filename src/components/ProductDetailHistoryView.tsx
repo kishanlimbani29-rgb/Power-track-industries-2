@@ -632,6 +632,24 @@ export const ProductDetailHistoryView: React.FC<ProductDetailHistoryViewProps> =
     return text;
   };
 
+  // Short title shown in the compact ledger row (full details are shown on tap)
+  const getMovementRowTitle = (m: StockMovement): string => {
+    const ref = m.referenceId || '';
+    const lowerReason = m.reason?.toLowerCase() || '';
+
+    if (ref.startsWith('SR-') || lowerReason.includes('sales return')) return 'Sales Return';
+    if (ref.startsWith('PR-') || lowerReason.includes('purchase return')) return 'Purchase Return';
+    if (ref.startsWith('INV-') || lowerReason.includes('sale')) return 'Sale';
+    if (ref.startsWith('PO-') || lowerReason.includes('purchase')) return 'Purchase';
+    if (lowerReason.includes('void')) return 'Batch Voided';
+    if (m.type === 'production_consume') return 'Production Use';
+    if (m.type === 'production_yield') return 'Production Yield';
+    if (m.type === 'adjustment') return 'Stock Adjustment';
+    if (m.type === 'waste') return 'Scrap / Damage';
+    if (m.type === 'in') return 'Stock Intake';
+    return 'Stock Out';
+  };
+
   // Format Movement Details line 1 and line 2
   const getMovementDetailLines = (m: StockMovement) => {
     const ref = m.referenceId || '';
@@ -1233,7 +1251,7 @@ export const ProductDetailHistoryView: React.FC<ProductDetailHistoryViewProps> =
                 <div className="divide-y divide-slate-100">
                   {group.entries.filter((m) => !removedIds.includes(m.id)).map((m) => {
                     const { inQty, outQty } = getEntryInAndOut(m);
-                    const detail = getMovementDetailLines(m);
+                    const rowTitle = getMovementRowTitle(m);
                     const isExpanded = expandedRowId === m.id;
                     const d = new Date(m.timestamp);
                     const ledgerTime = formatLedgerTime(d);
@@ -1263,21 +1281,13 @@ export const ProductDetailHistoryView: React.FC<ProductDetailHistoryViewProps> =
                           {/* DETAIL: flex-1 */}
                           <div className="flex-1 min-w-0 pr-1.5 sm:pr-2">
                             <div className="text-xs font-bold text-slate-900 line-clamp-2 break-words leading-tight flex items-center gap-1.5 flex-wrap">
-                              <span>{detail.line1}</span>
+                              <span>{rowTitle}</span>
                               {m.pending && (
                                 <span className="text-[10px] font-medium text-slate-400">
                                   Saving…
                                 </span>
                               )}
                             </div>
-                            <div className="text-[10px] text-slate-500 leading-snug mt-0.5 line-clamp-2 break-words">
-                              {detail.line2}
-                            </div>
-                            {(m as any).enteredAt && (
-                              <div className="text-[10px] text-amber-600 leading-snug mt-0.5">
-                                Entered {formatShortDate(new Date((m as any).enteredAt))}
-                              </div>
-                            )}
                           </div>
 
                           {/* Mobile merged QTY column */}
@@ -1348,6 +1358,17 @@ export const ProductDetailHistoryView: React.FC<ProductDetailHistoryViewProps> =
                                   {formatDateTime(m.timestamp)}
                                 </span>
                               </div>
+
+                              {(m as any).enteredAt && (
+                                <div>
+                                  <span className="text-[10px] uppercase font-bold text-slate-400 block">
+                                    Entered Date
+                                  </span>
+                                  <span className="font-mono text-amber-700 font-semibold">
+                                    {formatDateTime((m as any).enteredAt)}
+                                  </span>
+                                </div>
+                              )}
 
                               <div>
                                 <span className="text-[10px] uppercase font-bold text-slate-400 block">
