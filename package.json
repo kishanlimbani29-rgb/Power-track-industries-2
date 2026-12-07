@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/inventory.test.ts"
+    "test": "tsx --test tests/inventory.test.ts tests/cashbank.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.32.0",

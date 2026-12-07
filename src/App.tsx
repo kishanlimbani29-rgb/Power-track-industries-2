@@ -26,6 +26,7 @@ import { QuotationsView } from './components/trade/QuotationsView';
 import { PurchaseView } from './components/trade/PurchaseView';
 import { DriverRidesApp } from './components/rides/DriverRidesApp';
 import { OwnerRidesView } from './components/rides/OwnerRidesView';
+import { CashBankView } from './components/cashbank/CashBankView';
 import { InventoryItem, Recipe } from './types/inventory';
 import { CheckCircle2, FileSpreadsheet, Eye, LogOut, Loader2, AlertTriangle, X } from 'lucide-react';
 
@@ -38,6 +39,7 @@ const TAB_TITLES: Record<ActiveTab, string> = {
   customers: 'Customers',
   staff: 'Staff',
   rides: 'Rides',
+  cashbank: 'Cash & Bank',
   purchase: 'Purchase',
   suppliers: 'Suppliers',
   audit: 'Audit Reports',
@@ -109,6 +111,9 @@ function StodoApp() {
     if (!permissions.canManageRides && activeTab === 'rides') {
       setActiveTab('inventory');
     }
+    if (!permissions.canManageCashBank && activeTab === 'cashbank') {
+      setActiveTab('inventory');
+    }
     if (!permissions.canViewSalesOption && (activeTab === 'sales' || activeTab === 'quotations' || activeTab === 'customers')) {
       setActiveTab('inventory');
     }
@@ -127,6 +132,7 @@ function StodoApp() {
     permissions.canViewRolesAccessOption,
     permissions.canViewStaffOption,
     permissions.canManageRides,
+    permissions.canManageCashBank,
     activeTab,
   ]);
 
@@ -427,6 +433,7 @@ function StodoApp() {
           {activeTab === 'customers' && permissions.canViewSalesOption && <SalesView key="customers" mode="customers" />}
           {activeTab === 'staff' && permissions.canViewStaffOption && <StaffView />}
           {activeTab === 'rides' && permissions.canManageRides && <OwnerRidesView />}
+          {activeTab === 'cashbank' && permissions.canManageCashBank && <CashBankView />}
 
           {activeTab === 'purchase' && (permissions.canViewPurchaseOption || permissions.canReceivePurchase) && (
             <PurchaseView key="purchase" mode="bills" />

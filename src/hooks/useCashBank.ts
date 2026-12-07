@@ -1,0 +1,253 @@
+// Live Firestore data and mutations for Cash & Bank.
+// Collections: cash_accounts (one per cash box / bank / OD account) and cash_entries (every money in / out).
+// Money rules (no negative balance, OD limit) are checked in the screen with cashBankUtils BEFORE any save;
+// Firestore rules still guard who may write and what the data looks like.
+
+import { useEffect, useState } from 'react';
+import { collection, deleteDoc, doc, onSnapshot, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { db } from '../firebase/config';
+import type { CashAccount, CashAccountType, CashEntry, CashEntrySource } from '../types/inventory';
+
+export interface CashActor {
+  uid: string;
+  name: string;
+}
+
+const assertOnline = () => {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    throw new Error('No internet connection — nothing was saved. Please try again.');
+  }
+};
+
+export const friendlyCashError = (err: any, fallback = 'Could not save. Please try again.'): string => {
+  const msg = String(err?.message || err || '');
+  if (/offline|network|unavailable/i.test(msg)) return 'No internet connection — nothing was saved. Please try again.';
+  if (/permission|insufficient/i.test(msg)) {
+    return "You don't have access to save this yet. Make sure the latest Firestore rules are deployed.";
+  }
+  return msg || fallback;
+};
+
+export interface CashBankState {
+  accounts: CashAccount[];
+  entries: CashEntry[];
+  loaded: boolean;
+  error: string | null;
+}
+
+export function useCashBank(enabled: boolean): CashBankState {
+  const [state, setState] = useState<CashBankState>({ accounts: [], entries: [], loaded: false, error: null });
+
+  useEffect(() => {
+    if (!enabled) {
+      setState({ accounts: [], entries: [], loaded: true, error: null });
+      return;
+    }
+    let accountsDone = false;
+    let entriesDone = false;
+    const fail = (label: string) => (err: any) => {
+      console.warn(`Cash & Bank (${label}) listener error:`, err?.message || err);
+      const blocked = /permission|insufficient/i.test(err?.message || '');
+      setState((s) => ({
+        ...s,
+        loaded: true,
+        error: blocked
+          ? "Cash & Bank can't load yet: the database rules for it aren't live yet."
+          : friendlyCashError(err, `Could not load ${label}.`),
+      }));
+    };
+    const markLoaded = () => {
+      if (accountsDone && entriesDone) setState((s) => ({ ...s, loaded: true }));
+    };
+    const u1 = onSnapshot(
+      collection(db, 'cash_accounts'),
+      (snap) => {
+        const accounts: CashAccount[] = [];
+        snap.forEach((d) => accounts.push({ ...(d.data() as Omit<CashAccount, 'id'>), id: d.id }));
+        // cash first, then bank, then OD; oldest first inside a group
+        const rank: Record<string, number> = { cash: 0, bank: 1, od: 2 };
+        accounts.sort((a, b) => rank[a.type] - rank[b.type] || a.name.localeCompare(b.name));
+        accountsDone = true;
+        setState((s) => ({ ...s, accounts, error: null }));
+        markLoaded();
+      },
+      fail('accounts')
+    );
+    const u2 = onSnapshot(
+      collection(db, 'cash_entries'),
+      (snap) => {
+        const entries: CashEntry[] = [];
+        snap.forEach((d) => entries.push({ ...(d.data() as Omit<CashEntry, 'id'>), id: d.id }));
+        entries.sort((a, b) => (a.date === b.date ? 0 : a.date < b.date ? 1 : -1));
+        entriesDone = true;
+        setState((s) => ({ ...s, entries, error: null }));
+        markLoaded();
+      },
+      fail('entries')
+    );
+    return () => {
+      u1();
+      u2();
+    };
+  }, [enabled]);
+
+  return state;
+}
+
+// ---------------------------------------------------------------------------
+// Accounts
+// ---------------------------------------------------------------------------
+
+export interface AccountInput {
+  name: string;
+  type: CashAccountType;
+  subtitle: string;
+  openingBalance: number;
+  creditLimit?: number;
+  interestRate?: number;
+  interestDay?: number;
+}
+
+export async function addCashAccount(actor: CashActor, input: AccountInput): Promise<string> {
+  assertOnline();
+  const ref = doc(collection(db, 'cash_accounts'));
+  const data: Record<string, unknown> = {
+    name: input.name.trim(),
+    type: input.type,
+    subtitle: input.subtitle.trim(),
+    openingBalance: input.openingBalance,
+    createdByUid: actor.uid,
+    createdByName: actor.name,
+    createdAt: serverTimestamp(),
+  };
+  if (input.type === 'od') {
+    data.creditLimit = input.creditLimit;
+    data.interestRate = input.interestRate;
+    data.interestDay = input.interestDay;
+  }
+  const batch = writeBatch(db);
+  batch.set(ref, data);
+  await batch.commit();
+  return ref.id;
+}
+
+export async function updateCashAccount(id: string, type: CashAccountType, input: Omit<AccountInput, 'type'>): Promise<void> {
+  assertOnline();
+  const data: Record<string, unknown> = {
+    name: input.name.trim(),
+    subtitle: input.subtitle.trim(),
+    openingBalance: input.openingBalance,
+  };
+  if (type === 'od') {
+    data.creditLimit = input.creditLimit;
+    data.interestRate = input.interestRate;
+    data.interestDay = input.interestDay;
+  }
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'cash_accounts', id), data);
+  await batch.commit();
+}
+
+// ---------------------------------------------------------------------------
+// Entries
+// ---------------------------------------------------------------------------
+
+export interface NewEntry {
+  accountId: string;
+  date: string;
+  kind: 'in' | 'out';
+  amount: number;
+  title: string;
+  note?: string;
+  source?: CashEntrySource;
+  interestMonth?: string;
+}
+
+const entryData = (actor: CashActor, e: NewEntry, transferId?: string): Record<string, unknown> => {
+  const data: Record<string, unknown> = {
+    accountId: e.accountId,
+    date: e.date,
+    kind: e.kind,
+    amount: e.amount,
+    title: e.title.trim(),
+    note: (e.note || '').trim(),
+    source: e.source || 'manual',
+    createdByUid: actor.uid,
+    createdByName: actor.name,
+    createdAt: serverTimestamp(),
+  };
+  if (transferId) data.transferId = transferId;
+  if (e.interestMonth) data.interestMonth = e.interestMonth;
+  return data;
+};
+
+/** Save several one-sided entries together (all or nothing). */
+export async function addCashEntries(actor: CashActor, entries: NewEntry[]): Promise<void> {
+  assertOnline();
+  const batch = writeBatch(db);
+  for (const e of entries) batch.set(doc(collection(db, 'cash_entries')), entryData(actor, e));
+  await batch.commit();
+}
+
+export interface TransferInput {
+  fromId: string;
+  fromName: string;
+  toId: string;
+  toName: string;
+  amount: number;
+  date: string;
+  note?: string;
+}
+
+/** Money moved between two of your own accounts: one entry out, one entry in, linked by transferId. */
+export async function addCashTransfers(actor: CashActor, transfers: TransferInput[]): Promise<void> {
+  assertOnline();
+  const batch = writeBatch(db);
+  for (const t of transfers) {
+    const transferId = doc(collection(db, 'cash_entries')).id;
+    batch.set(
+      doc(collection(db, 'cash_entries')),
+      entryData(actor, { accountId: t.fromId, date: t.date, kind: 'out', amount: t.amount, title: t.toName, note: t.note, source: 'transfer' }, transferId)
+    );
+    batch.set(
+      doc(collection(db, 'cash_entries')),
+      entryData(actor, { accountId: t.toId, date: t.date, kind: 'in', amount: t.amount, title: t.fromName, note: t.note, source: 'transfer' }, transferId)
+    );
+  }
+  await batch.commit();
+}
+
+export interface EntryPatch {
+  amount: number;
+  date: string;
+  note: string;
+  accountId: string;
+}
+
+/** Edit an entry. For a transfer the other side is changed too (amount, date, note); accounts stay as they are. */
+export async function updateCashEntry(entry: CashEntry, patch: EntryPatch, partner?: CashEntry): Promise<void> {
+  assertOnline();
+  const batch = writeBatch(db);
+  const note = patch.note.trim();
+  if (entry.transferId) {
+    const shared = { amount: patch.amount, date: patch.date, note };
+    batch.update(doc(db, 'cash_entries', entry.id), { ...shared, accountId: entry.accountId });
+    if (partner) batch.update(doc(db, 'cash_entries', partner.id), { ...shared, accountId: partner.accountId });
+  } else {
+    batch.update(doc(db, 'cash_entries', entry.id), { amount: patch.amount, date: patch.date, note, accountId: patch.accountId });
+  }
+  await batch.commit();
+}
+
+/** Delete an entry (and the other side of its transfer). */
+export async function deleteCashEntry(entry: CashEntry, partner?: CashEntry): Promise<void> {
+  assertOnline();
+  if (!partner) {
+    await deleteDoc(doc(db, 'cash_entries', entry.id));
+    return;
+  }
+  const batch = writeBatch(db);
+  batch.delete(doc(db, 'cash_entries', entry.id));
+  batch.delete(doc(db, 'cash_entries', partner.id));
+  await batch.commit();
+}

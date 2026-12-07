@@ -153,6 +153,7 @@ service cloud.firestore {
     }
 
     function canManageRides() { return hasPerm('canManageRides', []); }
+    function canManageCashBank() { return hasPerm('canManageCashBank', []); }
 
     function canViewSales() { return hasPerm('canViewSalesOption', ['manager']); }
     function canCreateSales() { return hasPerm('canCreateSales', ['manager']); }
@@ -681,5 +682,79 @@ service cloud.firestore {
         request.resource.data.note is string && request.resource.data.note.size() <= 300;
       allow delete: if canManageRides() && isValidId(paymentId);
     }
+
+    // ---------- Cash & Bank ----------
+    function isValidCashAccountCreate(data) {
+      return data.keys().hasAll([
+          'name', 'type', 'subtitle', 'openingBalance', 'createdByUid', 'createdByName', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'name', 'type', 'subtitle', 'openingBalance', 'creditLimit', 'interestRate', 'interestDay',
+          'createdByUid', 'createdByName', 'createdAt'
+        ]) &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 80 &&
+        data.type in ['cash', 'bank', 'od'] &&
+        data.subtitle is string && data.subtitle.size() <= 80 &&
+        data.openingBalance is number &&
+        (data.type == 'od' || (data.openingBalance >= 0 && !data.keys().hasAny(['creditLimit', 'interestRate', 'interestDay']))) &&
+        (data.type != 'od' || (
+          data.openingBalance <= 0 &&
+          data.creditLimit is number && data.creditLimit > 0 &&
+          data.interestRate is number && data.interestRate >= 0 && data.interestRate <= 100 &&
+          data.interestDay is number && data.interestDay >= 1 && data.interestDay <= 28
+        )) &&
+        data.createdByUid == request.auth.uid &&
+        data.createdByName is string && data.createdByName.size() > 0 && data.createdByName.size() <= 120 &&
+        data.createdAt == request.time;
+    }
+
+    match /cash_accounts/{accountId} {
+      allow get, list: if canManageCashBank();
+      allow create: if canManageCashBank() && isValidId(accountId) &&
+        isValidCashAccountCreate(request.resource.data);
+      allow update: if canManageCashBank() && isValidId(accountId) &&
+        onlyChanges(['name', 'subtitle', 'openingBalance', 'creditLimit', 'interestRate', 'interestDay']) &&
+        request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 80 &&
+        request.resource.data.subtitle is string && request.resource.data.subtitle.size() <= 80 &&
+        request.resource.data.openingBalance is number;
+      allow delete: if false;
+    }
+
+    function isValidCashEntryCreate(data) {
+      return data.keys().hasAll([
+          'accountId', 'date', 'kind', 'amount', 'title', 'note', 'source',
+          'createdByUid', 'createdByName', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'accountId', 'date', 'kind', 'amount', 'title', 'note', 'source', 'transferId', 'interestMonth',
+          'createdByUid', 'createdByName', 'createdAt'
+        ]) &&
+        data.accountId is string && data.accountId.size() > 0 && data.accountId.size() <= 128 &&
+        data.date is string && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.kind in ['in', 'out'] &&
+        data.amount is number && data.amount > 0 &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 120 &&
+        data.note is string && data.note.size() <= 300 &&
+        data.source in ['manual', 'transfer', 'interest'] &&
+        (!data.keys().hasAny(['transferId']) || (data.transferId is string && data.transferId.size() > 0 && data.transferId.size() <= 128)) &&
+        (!data.keys().hasAny(['interestMonth']) || (data.interestMonth is string && data.interestMonth.matches('^\\d{4}-\\d{2}$'))) &&
+        data.createdByUid == request.auth.uid &&
+        data.createdByName is string && data.createdByName.size() > 0 && data.createdByName.size() <= 120 &&
+        data.createdAt == request.time;
+    }
+
+    match /cash_entries/{entryId} {
+      allow get, list: if canManageCashBank();
+      allow create: if canManageCashBank() && isValidId(entryId) &&
+        isValidCashEntryCreate(request.resource.data);
+      allow update: if canManageCashBank() && isValidId(entryId) &&
+        onlyChanges(['accountId', 'date', 'amount', 'note']) &&
+        request.resource.data.accountId is string && request.resource.data.accountId.size() > 0 &&
+        request.resource.data.date is string && request.resource.data.date.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        request.resource.data.amount is number && request.resource.data.amount > 0 &&
+        request.resource.data.note is string && request.resource.data.note.size() <= 300;
+      allow delete: if canManageCashBank() && isValidId(entryId);
+    }
+
   }
 }

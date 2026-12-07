@@ -63,7 +63,7 @@ import { CHANGE_WINDOW_OPTIONS } from '../utils/changeWindow';
 interface CapabilityConfig {
   key: BooleanPermissionKey;
   title: string;
-  category: 'inventory' | 'recipes' | 'production' | 'finances' | 'admin' | 'audit' | 'movements' | 'sales' | 'purchase' | 'staff' | 'rides';
+  category: 'inventory' | 'recipes' | 'production' | 'finances' | 'admin' | 'audit' | 'movements' | 'sales' | 'purchase' | 'staff' | 'rides' | 'cashbank';
   categoryLabel: string;
   icon: React.ComponentType<{ className?: string }>;
   allowedDesc: string;
@@ -371,6 +371,15 @@ const CAPABILITY_LIST: CapabilityConfig[] = [
     deniedDesc: 'The Rides menu is hidden and driver approvals/payments are restricted.',
   },
   {
+    key: 'canManageCashBank',
+    title: 'Manage Cash & Bank',
+    category: 'cashbank',
+    categoryLabel: 'Cash & Bank',
+    icon: Landmark,
+    allowedDesc: 'User can open Cash & Bank, add accounts, record money in and out, make transfers and add OD interest.',
+    deniedDesc: 'The Cash & Bank menu is hidden.',
+  },
+  {
     key: 'canDeletePayments',
     title: 'Remove Payments',
     category: 'sales',
@@ -618,6 +627,19 @@ export const SECTIONS: SectionDefinition[] = [
     },
   },
   {
+    id: 'cashbank',
+    name: 'Cash & Bank',
+    icon: '🏦',
+    viewKeys: [],
+    fullKeys: ['canManageCashBank'],
+    allKeys: ['canManageCashBank'],
+    descriptions: {
+      hidden: "Can't see cash or bank accounts",
+      view: "Can't see cash or bank accounts",
+      full: 'See all accounts, record money in/out, transfers and OD interest',
+    },
+  },
+  {
     id: 'purchase',
     name: 'Purchase',
     icon: '🚚',
@@ -797,6 +819,11 @@ export const PERMISSION_META: Record<keyof RolePermissions, { shortName: string;
     shortName: 'Manage rides & driver payments',
     tag: 'manage rides',
     desc: 'Open Rides page, approve/reject driver rides, and record driver payments.',
+  },
+  canManageCashBank: {
+    shortName: 'Manage Cash & Bank',
+    tag: 'manage cash & bank',
+    desc: 'Open Cash & Bank, record money in/out, transfers and OD interest.',
   },
   canCreateSalesReturn: {
     shortName: 'Sales returns (credit notes)',
@@ -1129,6 +1156,7 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
     ...tradePermissions(false),
     ...staffPermissions(false),
     canManageRides: false,
+    canManageCashBank: false,
     changeWindow: '2h',
     canChangeOthersEntries: false,
   });
@@ -1416,6 +1444,7 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
         ...tradePermissions(false),
         ...staffPermissions(false),
         canManageRides: targetRole === 'admin',
+        canManageCashBank: targetRole === 'admin',
         changeWindow: targetRole === 'admin' ? 'none' : '15m',
         canChangeOthersEntries: targetRole === 'admin',
       };
@@ -1536,6 +1565,7 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
         ...tradePermissions(false),
         ...staffPermissions(false),
         canManageRides: false,
+        canManageCashBank: false,
         changeWindow: '2h',
         canChangeOthersEntries: false,
       });
@@ -2409,7 +2439,7 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
                 const isOwner = selectedRole === 'admin';
                 const isLockedRole = selectedRole === 'admin' || selectedRole === 'driver';
                 const isTeam = section.id === 'team';
-                const isRides = section.id === 'rides';
+                const isRides = section.id === 'rides' || section.id === 'cashbank';
                 const options: AccessLevel[] = isRides
                   ? ['Hidden', 'Full']
                   : isTeam
