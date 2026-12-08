@@ -30,6 +30,7 @@ import {
   addCashAccount,
   addCashEntries,
   addCashTransfers,
+  deleteCashAccount,
   deleteCashEntry,
   friendlyCashError,
   updateCashAccount,
@@ -91,6 +92,7 @@ interface Ctx {
   today: string;
   toast: (title: string, message?: string, tone?: 'saving' | 'success' | 'error') => void;
   openEntry: (id: string) => void;
+  goHome: () => void;
 }
 
 /** A centered popup with an X on the top right; the phone's Back button closes it. */
@@ -207,6 +209,7 @@ export const CashBankView: React.FC = () => {
     today,
     toast: showActionToast,
     openEntry: setOpenEntryId,
+    goHome: () => setStack([{ name: 'home' }]),
   };
 
   if (!canManage) return null;
@@ -515,11 +518,15 @@ const AccountPage: React.FC<{ ctx: Ctx; id?: string; onBack: () => void }> = ({ 
   const [day, setDay] = useState(existing?.interestDay ? String(existing.interestDay) : '1');
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [confirmDel, setConfirmDel] = useState(false);
   const od = type === 'OD';
+  const entryCount = existing ? ctx.entries.filter((e) => e.accountId === existing.id).length : 0;
 
   const save = async () => {
     setErr(null);
     if (!name.trim()) return setErr('Enter an account name');
+    const norm = (v: string) => v.trim().replace(/\s+/g, ' ').toLowerCase();
+    if (ctx.accounts.some((a) => a.id !== existing?.id && norm(a.name) === norm(name))) return setErr('An account with this name already exists. Use a different name.');
     const opening = od ? -Math.abs(toNum(open)) : toNum(open);
     if (!od && opening < 0) return setErr('Opening balance cannot be negative');
     if (od && toNum(limit) <= 0) return setErr('Enter the limit');
@@ -549,6 +556,19 @@ const AccountPage: React.FC<{ ctx: Ctx; id?: string; onBack: () => void }> = ({ 
         ctx.toast('Account added', undefined, 'success');
       }
       onBack();
+    } catch (e) {
+      setErr(friendlyCashError(e));
+      setBusy(false);
+    }
+  };
+
+  const removeAccount = async () => {
+    if (!existing) return;
+    try {
+      setBusy(true);
+      await deleteCashAccount(existing.id);
+      ctx.toast('Account deleted', undefined, 'success');
+      ctx.goHome();
     } catch (e) {
       setErr(friendlyCashError(e));
       setBusy(false);
@@ -596,6 +616,27 @@ const AccountPage: React.FC<{ ctx: Ctx; id?: string; onBack: () => void }> = ({ 
         {busy && <Loader2 className="w-4 h-4 animate-spin" />}
         {existing ? 'Save changes' : 'Save account'}
       </button>
+      {existing &&
+        (entryCount > 0 ? (
+          <div className="text-xs text-slate-500 text-center">This account has {entryCount} {entryCount === 1 ? 'entry' : 'entries'}, so it cannot be deleted. Delete its entries first.</div>
+        ) : confirmDel ? (
+          <div className="border border-rose-200 bg-rose-50 rounded-xl p-3 space-y-2.5">
+            <div className="font-bold text-sm text-slate-900">Delete {existing.name}?</div>
+            <div className="text-xs text-rose-800">This cannot be undone.</div>
+            <div className="grid grid-cols-2 gap-2">
+              <button type="button" onClick={() => setConfirmDel(false)} className="h-11 rounded-xl bg-white border border-slate-300 text-sm font-semibold cursor-pointer">
+                Cancel
+              </button>
+              <button type="button" disabled={busy} onClick={removeAccount} className="h-11 rounded-xl bg-rose-600 text-white text-sm font-bold cursor-pointer disabled:opacity-50">
+                Delete
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button type="button" onClick={() => setConfirmDel(true)} className="w-full h-12 rounded-xl bg-white border border-rose-200 text-rose-600 font-bold text-sm cursor-pointer">
+            Delete account
+          </button>
+        ))}
     </div>
   );
 };

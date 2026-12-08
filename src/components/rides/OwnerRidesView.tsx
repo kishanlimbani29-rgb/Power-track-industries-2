@@ -752,8 +752,6 @@ const PayDriverSheet: React.FC<{
           ))}
         </div>
       </Field>
-        </div>
-      </Field>
       {permissions.canManageCashBank && matchingAccounts.length > 0 && (
         <Field label={mode === 'cash' ? 'Paid from cash account' : 'Paid from bank account'}>
           <select

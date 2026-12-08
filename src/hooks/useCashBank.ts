@@ -148,6 +148,11 @@ export async function updateCashAccount(id: string, type: CashAccountType, input
   await batch.commit();
 }
 
+export async function deleteCashAccount(id: string): Promise<void> {
+  assertOnline();
+  await deleteDoc(doc(db, 'cash_accounts', id));
+}
+
 // ---------------------------------------------------------------------------
 // Entries
 // ---------------------------------------------------------------------------
