@@ -379,8 +379,14 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
       dayKey: toLocalDayKey(r.date || r.createdAt),
     }));
     return [...saleEntries, ...retEntries].sort((a, b) => {
-      // Newest bill date first; same day → newest entry first.
+      // Newest bill date first; same day → highest bill no. first (like the bill book),
+      // then entries without a bill no. (returns, unnumbered bills), newest entry first.
       if (a.dayKey !== b.dayKey) return a.dayKey < b.dayKey ? 1 : -1;
+      const na = a.type === 'sale' ? saleBillNo(a.data) : '';
+      const nb = b.type === 'sale' ? saleBillNo(b.data) : '';
+      if (na && nb && na !== nb) return nb.localeCompare(na, undefined, { numeric: true, sensitivity: 'base' });
+      if (na && !nb) return -1;
+      if (!na && nb) return 1;
       const ta = new Date(a.timestamp).getTime() || 0;
       const tb = new Date(b.timestamp).getTime() || 0;
       return tb - ta;
