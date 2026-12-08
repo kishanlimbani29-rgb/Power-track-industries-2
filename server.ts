@@ -78,7 +78,7 @@ async function startServer() {
       });
 
       // Try each model in turn; never wait forever for one answer.
-      const OCR_MODELS = (process.env.OCR_MODELS || 'gemini-3.8-flash,gemini-flash-latest,gemini-flash-lite-latest')
+      const OCR_MODELS = (process.env.OCR_MODELS || 'gemini-flash-latest,gemini-flash-lite-latest,gemini-3.8-flash')
         .split(',')
         .map((x) => x.trim())
         .filter(Boolean);
@@ -139,7 +139,7 @@ Strict Rules:
             required: ['customerName', 'customerPhone', 'customerAddress', 'memoNumber', 'billDate', 'items'],
           },
         },
-      }), 25000);
+      }), 15000);
 
       let response: any = null;
       let lastErr: any = null;
