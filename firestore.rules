@@ -717,7 +717,8 @@ service cloud.firestore {
         request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 80 &&
         request.resource.data.subtitle is string && request.resource.data.subtitle.size() <= 80 &&
         request.resource.data.openingBalance is number;
-      allow delete: if false;
+      // The app only offers delete for an account with no entries
+      allow delete: if canManageCashBank() && isValidId(accountId);
     }
 
     function isValidCashEntryCreate(data) {
