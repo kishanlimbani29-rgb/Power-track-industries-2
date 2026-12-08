@@ -877,19 +877,11 @@ const EntryDialog: React.FC<{ ctx: Ctx; entry: CashEntry; onClose: () => void }>
           {money(Math.abs(mismatch.difference))}
         </div>
       )}
-      {linked ? (
-        <div className="space-y-2">
-          <div className="font-mono text-2xl font-bold">{money(entry.amount)}</div>
-          <div className="text-xs text-slate-500">
-            {fmtDayMonYear(entry.date)} · {account?.name}
-            {entry.note ? ` · ${entry.note}` : ''}
-          </div>
-          <div className="bg-slate-100 rounded-xl p-2.5 text-[13px] text-slate-600">
-            {entry.linkType === 'customer_payment' ? 'This entry comes from a customer payment (Receive Payments). To change or delete it, do that there.' : entry.linkType === 'supplier_payment' ? 'This entry comes from a supplier payment (Purchase). To change or delete it, do that there.' : entry.linkType === 'staff_payment' ? 'This entry comes from a staff payment (Staff). To change or delete it, do that there.' : 'This entry comes from a payment made in Rides. To change or delete it, do that in Rides.'}
-          </div>
+      {linked && (
+        <div className="bg-amber-50 border border-amber-300 rounded-xl p-2.5 text-[13px] text-slate-700">
+          {entry.linkType === 'customer_payment' ? 'This entry comes from a customer payment (Receive Payments). Changing or deleting it here does not change that payment, so change it there too.' : entry.linkType === 'supplier_payment' ? 'This entry comes from a supplier payment (Purchase). Changing or deleting it here does not change that payment, so change it there too.' : entry.linkType === 'staff_payment' ? 'This entry comes from a staff payment (Staff). Changing or deleting it here does not change that payment, so change it there too.' : 'This entry comes from a payment made in Rides. Changing or deleting it here does not change that payment, so change it there too.'}
         </div>
-      ) : (
-      <>
+      )}
       <label className="block">
         <span className="block text-[11px] font-bold text-slate-600 mb-1">Amount</span>
         <input value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" className={`${inputCls} font-mono font-bold text-lg`} />
@@ -944,8 +936,6 @@ const EntryDialog: React.FC<{ ctx: Ctx; entry: CashEntry; onClose: () => void }>
         <button type="button" onClick={() => setConfirmDelete(true)} className="w-full h-12 rounded-xl bg-white border border-rose-200 text-rose-600 font-bold text-sm cursor-pointer">
           Delete entry
         </button>
-      )}
-      </>
       )}
     </CenterDialog>
   );
