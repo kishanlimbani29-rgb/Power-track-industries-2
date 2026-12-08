@@ -496,7 +496,7 @@ const StatementPage: React.FC<{ ctx: Ctx; id: string; onBack: () => void; onEdit
 
 const entryLabel = (e: CashEntry): string => {
   const base =
-    e.source === 'transfer' ? (e.kind === 'in' ? 'Transfer in' : 'Transfer out') : e.source === 'payment' ? (e.linkType === 'customer_payment' ? 'Customer payment' : 'Driver payment') : e.source === 'interest' ? monthName(e.interestMonth || '') : e.kind === 'in' ? 'Money in' : 'Money out';
+    e.source === 'transfer' ? (e.kind === 'in' ? 'Transfer in' : 'Transfer out') : e.source === 'payment' ? (e.linkType === 'customer_payment' ? 'Customer payment' : e.linkType === 'supplier_payment' ? 'Supplier payment' : e.linkType === 'staff_payment' ? 'Staff payment' : 'Driver payment') : e.source === 'interest' ? monthName(e.interestMonth || '') : e.kind === 'in' ? 'Money in' : 'Money out';
   return e.note ? `${base} · ${e.note}` : base;
 };
 
@@ -885,7 +885,7 @@ const EntryDialog: React.FC<{ ctx: Ctx; entry: CashEntry; onClose: () => void }>
             {entry.note ? ` · ${entry.note}` : ''}
           </div>
           <div className="bg-slate-100 rounded-xl p-2.5 text-[13px] text-slate-600">
-            {entry.linkType === 'customer_payment' ? 'This entry comes from a customer payment (Receive Payments). To change or delete it, do that there.' : 'This entry comes from a payment made in Rides. To change or delete it, do that in Rides.'}
+            {entry.linkType === 'customer_payment' ? 'This entry comes from a customer payment (Receive Payments). To change or delete it, do that there.' : entry.linkType === 'supplier_payment' ? 'This entry comes from a supplier payment (Purchase). To change or delete it, do that there.' : entry.linkType === 'staff_payment' ? 'This entry comes from a staff payment (Staff). To change or delete it, do that there.' : 'This entry comes from a payment made in Rides. To change or delete it, do that in Rides.'}
           </div>
         </div>
       ) : (

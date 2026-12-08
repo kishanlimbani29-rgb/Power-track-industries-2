@@ -34,7 +34,7 @@ export interface CashEntry {
   /** Both sides of one transfer share this id */
   transferId?: string;
   /** source 'payment': the payment in another screen this entry mirrors (edit or delete it there) */
-  linkType?: 'driver_payment' | 'customer_payment';
+  linkType?: 'driver_payment' | 'customer_payment' | 'supplier_payment' | 'staff_payment';
   linkId?: string;
   /** Interest entries only: month the interest is for, "YYYY-MM" */
   interestMonth?: string;

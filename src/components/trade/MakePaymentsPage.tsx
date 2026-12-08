@@ -1,6 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Plus, Search, X } from 'lucide-react';
 import { useTrade } from '../../context/TradeContext';
+import { useAuth } from '../../context/AuthContext';
+import { mirrorPaymentsToCashBank, useCashBank } from '../../hooks/useCashBank';
 import { Purchase } from '../../types/inventory';
 import { formatINR, moneyPosition, round2, todayISODate } from '../../utils/tradeMath';
 import { ErrorBox } from './TradeUI';
@@ -54,6 +56,16 @@ export const MakePaymentsPage: React.FC<{
   onSaved: (count: number, total: number) => void;
 }> = ({ suppliers, purchases, initialKey, onBack, onSaved }) => {
   const { recordPurchasePayment, saveSupplier } = useTrade();
+  const { permissions, realUserUid, realUserName } = useAuth();
+  const cashBank = useCashBank(Boolean(permissions.canManageCashBank));
+  const cashAccounts = cashBank.accounts.filter((a) => a.type === 'cash');
+  const bankAccounts = cashBank.accounts.filter((a) => a.type !== 'cash');
+  const [cashAccountId, setCashAccountId] = useState<string>('');
+  const [bankAccountId, setBankAccountId] = useState<string>('');
+  useEffect(() => {
+    setCashAccountId((v) => v || cashAccounts[0]?.id || '');
+    setBankAccountId((v) => v || bankAccounts[0]?.id || '');
+  }, [cashBank.accounts.length]); // eslint-disable-line react-hooks/exhaustive-deps
   const owing = suppliers.filter((s) => s.balanceToPay > 0.009);
   const [cards, setCards] = useState<Card[]>(() => {
     const s = initialKey ? owing.find((x) => x.key === initialKey) : undefined;
@@ -116,6 +128,14 @@ export const MakePaymentsPage: React.FC<{
           const pay = round2(Math.min(left, moneyPosition(po).balance));
           await recordPurchasePayment(po.id, { amount: pay, date, mode: c.mode, note });
           left = round2(left - pay);
+        }
+        // Also show the money in Cash & Bank (cash -> cash account, other modes -> bank account)
+        const accountId = c.mode === 'cash' ? cashAccountId : bankAccountId;
+        if (accountId) {
+          const msg = await mirrorPaymentsToCashBank({ uid: realUserUid, name: realUserName || 'User' }, [
+            { accountId, date, kind: 'out', amount: amt, title: s.name, note: note || '', linkType: 'supplier_payment', linkId: `${s.key}-${Date.now()}` },
+          ]);
+          if (msg) setError(`Saved, but not added to Cash & Bank: ${msg}`);
         }
         done += 1;
         doneTotal += amt;
@@ -241,6 +261,27 @@ export const MakePaymentsPage: React.FC<{
                 <Plus className="w-4 h-4" /> Add supplier
               </button>
             )
+          )}
+          {permissions.canManageCashBank && cashBank.accounts.length > 0 && (
+            <div className="bg-white border border-slate-200 rounded-2xl p-3 space-y-2">
+              <div className="text-[11px] font-bold tracking-wider text-slate-500 uppercase">Take from Cash &amp; Bank</div>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block">
+                  <span className="block text-[11px] font-semibold text-slate-600 mb-1">Cash payments</span>
+                  <select value={cashAccountId} onChange={(e) => setCashAccountId(e.target.value)} className="w-full px-2 py-2 bg-white border border-slate-200 rounded-xl text-xs">
+                    {cashAccounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                    <option value="">Do not add</option>
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="block text-[11px] font-semibold text-slate-600 mb-1">UPI / bank / cheque</span>
+                  <select value={bankAccountId} onChange={(e) => setBankAccountId(e.target.value)} className="w-full px-2 py-2 bg-white border border-slate-200 rounded-xl text-xs">
+                    {bankAccounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                    <option value="">Do not add</option>
+                  </select>
+                </label>
+              </div>
+            </div>
           )}
           <ErrorBox message={error} />
         </div>

@@ -161,7 +161,7 @@ export interface NewEntry {
   note?: string;
   source?: CashEntrySource;
   interestMonth?: string;
-  linkType?: 'driver_payment' | 'customer_payment';
+  linkType?: 'driver_payment' | 'customer_payment' | 'supplier_payment' | 'staff_payment';
   linkId?: string;
 }
 
@@ -265,7 +265,7 @@ export interface MirrorLine {
   amount: number;
   title: string;
   note?: string;
-  linkType: 'driver_payment' | 'customer_payment';
+  linkType: 'driver_payment' | 'customer_payment' | 'supplier_payment' | 'staff_payment';
   linkId: string;
 }
 
