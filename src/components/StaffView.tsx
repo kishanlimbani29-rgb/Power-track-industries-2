@@ -27,6 +27,7 @@ import {
 } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import { useAuth } from '../context/AuthContext';
+import { mirrorPaymentsToCashBank, useCashBank } from '../hooks/useCashBank';
 import { useInventory, removeUndefinedFields } from '../context/InventoryContext';
 import { formatINR, todayISODate } from '../utils/tradeMath';
 import { canChangeEntry, formatLockReason } from '../utils/changeWindow';
@@ -434,7 +435,7 @@ const WorkerPage: React.FC<{
   const toPay = Math.round(totalSalary - totalPaid);
   const hasPhone = (member.phone || '').replace(/\D/g, '').length >= 6;
 
-  const saveEntry = async (data: Partial<StaffEntry>, edit?: StaffEntry) => {
+  const saveEntry = async (data: Partial<StaffEntry>, edit?: StaffEntry): Promise<string> => {
     if (!isOnline()) throw new Error('No internet connection — nothing was saved.');
     if (edit) {
       const patch: Record<string, any> = { ...data, updatedAt: new Date().toISOString() };
@@ -442,6 +443,7 @@ const WorkerPage: React.FC<{
         if (patch[k] === undefined || patch[k] === '') patch[k] = deleteField();
       });
       await updateDoc(doc(db, 'staff_entries', edit.id), patch);
+      return edit.id;
     } else {
       const ref = doc(collection(db, 'staff_entries'));
       await setDoc(
@@ -455,6 +457,7 @@ const WorkerPage: React.FC<{
           createdByName: userName || undefined,
         })
       );
+      return ref.id;
     }
   };
 
@@ -765,8 +768,14 @@ const WorkerPage: React.FC<{
           currentToPay={toPay}
           showBalance={perms.canSeeSalary}
           onClose={() => setMoneySheet(null)}
-          onSave={async (d) => {
-            await saveEntry(d, moneySheet.edit);
+          onSave={async (d, cashAccountId) => {
+            const savedId = await saveEntry(d, moneySheet.edit);
+            if (!moneySheet.edit && cashAccountId) {
+              const msg = await mirrorPaymentsToCashBank({ uid: userUid, name: userName || 'User' }, [
+                { accountId: cashAccountId, date: d.date || todayISODate(), kind: 'out', amount: d.amount || 0, title: member.name, note: moneySheet.kind === 'advance' ? 'Advance' : 'Salary paid', linkType: 'staff_payment', linkId: savedId },
+              ]);
+              if (msg) toast('Saved, but not added to Cash & Bank', msg, 'error');
+            }
             toast(
               moneySheet.edit ? 'Entry updated' : moneySheet.kind === 'advance' ? 'Advance saved' : 'Salary paid',
               member.name,
@@ -1390,8 +1399,11 @@ const MoneySheet: React.FC<{
   currentToPay: number;
   showBalance: boolean;
   onClose: () => void;
-  onSave: (d: Partial<StaffEntry>) => Promise<void>;
+  onSave: (d: Partial<StaffEntry>, cashAccountId?: string) => Promise<void>;
 }> = ({ member, kind, edit, currentToPay, showBalance, onClose, onSave }) => {
+  const { permissions: authPerms } = useAuth();
+  const cashBank = useCashBank(Boolean(authPerms.canManageCashBank) && !edit);
+
   const [amount, setAmount] = useState(
     edit ? String(edit.amount) : kind === 'payment' && currentToPay > 0 && showBalance ? String(currentToPay) : ''
   );
@@ -1400,6 +1412,11 @@ const MoneySheet: React.FC<{
   const [note, setNote] = useState(edit?.note || '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const matchingAccounts = cashBank.accounts.filter((x) => (mode === 'cash' ? x.type === 'cash' : x.type !== 'cash'));
+  const [cashAccountId, setCashAccountId] = useState<string>('');
+  useEffect(() => {
+    setCashAccountId(matchingAccounts[0]?.id || '');
+  }, [mode, cashBank.accounts.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const a = Number(amount) || 0;
   const nextToPay = Math.round(currentToPay + (edit?.amount || 0) - a);
@@ -1409,7 +1426,7 @@ const MoneySheet: React.FC<{
     setBusy(true);
     setError(null);
     try {
-      await onSave({ kind, amount: Math.round(a * 100) / 100, date: date || todayISODate(), mode, note: note.trim() || undefined });
+      await onSave({ kind, amount: Math.round(a * 100) / 100, date: date || todayISODate(), mode, note: note.trim() || undefined }, cashAccountId || undefined);
       onClose();
     } catch (e: any) {
       setError(e?.message || 'Could not save.');
@@ -1463,6 +1480,16 @@ const MoneySheet: React.FC<{
           ))}
         </div>
       </Field>
+      {!edit && matchingAccounts.length > 0 && (
+        <Field label={mode === 'cash' ? 'Paid from cash account' : 'Paid from bank account'}>
+          <select className={inputCls} value={cashAccountId} onChange={(e) => setCashAccountId(e.target.value)}>
+            {matchingAccounts.map((x) => (
+              <option key={x.id} value={x.id}>{x.name}</option>
+            ))}
+            <option value="">Do not add to Cash & Bank</option>
+          </select>
+        </Field>
+      )}
       <Field label="Note">
         <input className={inputCls} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Optional" />
       </Field>

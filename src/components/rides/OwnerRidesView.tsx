@@ -22,6 +22,7 @@ import { useAuth } from '../../context/AuthContext';
 import { useInventory } from '../../context/InventoryContext';
 import { DriverPayment, DriverPaymentMode, Ride } from '../../types/inventory';
 import { decideRideStatus, recordDriverPayment, useOwnerRides } from '../../hooks/useRides';
+import { mirrorPaymentToCashBank, useCashBank } from '../../hooks/useCashBank';
 import {
   buildDriverStatement,
   buildDriverWhatsAppUrl,
@@ -539,6 +540,13 @@ const PayDriverSheet: React.FC<{
 }> = ({ driver, currentMonth, actor, onClose, onPaid }) => {
   const [amount, setAmount] = useState<string>(driver.due > 0 ? String(Math.round(driver.due)) : '');
   const [mode, setMode] = useState<DriverPaymentMode>('cash');
+  const { permissions } = useAuth();
+  const cashBank = useCashBank(Boolean(permissions.canManageCashBank));
+  const matchingAccounts = cashBank.accounts.filter((a) => (mode === 'cash' ? a.type === 'cash' : a.type !== 'cash'));
+  const [cashAccountId, setCashAccountId] = useState<string>('');
+  useEffect(() => {
+    setCashAccountId(matchingAccounts[0]?.id || '');
+  }, [mode, cashBank.accounts.length]); // eslint-disable-line react-hooks/exhaustive-deps
   const [date, setDate] = useState<string>(istTodayISO());
   const [note, setNote] = useState<string>('');
   const [busy, setBusy] = useState(false);
@@ -566,6 +574,19 @@ const PayDriverSheet: React.FC<{
         note,
         actor,
       });
+      let mirrorMsg: string | null = null;
+      if (cashAccountId) {
+        mirrorMsg = await mirrorPaymentToCashBank(actor, {
+          accountId: cashAccountId,
+          date: date || istTodayISO(),
+          amount: num,
+          title: driver.name,
+          note: `Rides ${fmtMonthLongYear(currentMonth)}`,
+          linkType: 'driver_payment',
+          linkId: id,
+        });
+      }
+      if (mirrorMsg) setError(`Payment saved, but it was not added to Cash & Bank: ${mirrorMsg}`);
       const created: DriverPayment = {
         id,
         driverUid: driver.uid,
@@ -731,6 +752,24 @@ const PayDriverSheet: React.FC<{
           ))}
         </div>
       </Field>
+        </div>
+      </Field>
+      {permissions.canManageCashBank && matchingAccounts.length > 0 && (
+        <Field label={mode === 'cash' ? 'Paid from cash account' : 'Paid from bank account'}>
+          <select
+            value={cashAccountId}
+            onChange={(e) => setCashAccountId(e.target.value)}
+            className={inputCls}
+          >
+            {matchingAccounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name}
+              </option>
+            ))}
+            <option value="">Do not add to Cash & Bank</option>
+          </select>
+        </Field>
+      )}
 
       <Field label="Note">
         <input

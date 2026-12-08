@@ -1,3 +1,48 @@
+// ---------------------------------------------------------------------------
+// Cash & Bank
+// ---------------------------------------------------------------------------
+export type CashAccountType = 'cash' | 'bank' | 'od';
+
+export interface CashAccount {
+  id: string;
+  name: string;
+  type: CashAccountType;
+  subtitle: string; // e.g. "Current · •• 4521"
+  /** Balance before the first entry. For an OD account this is NEGATIVE (money used). */
+  openingBalance: number;
+  /** OD only */
+  creditLimit?: number;
+  interestRate?: number; // % per year
+  interestDay?: number; // day of month the bank adds interest (1-28)
+  createdByUid: string;
+  createdByName: string;
+  createdAt: any; // Firestore serverTimestamp
+}
+
+export type CashEntryKind = 'in' | 'out';
+export type CashEntrySource = 'manual' | 'transfer' | 'interest' | 'payment';
+
+export interface CashEntry {
+  id: string;
+  accountId: string;
+  date: string; // YYYY-MM-DD (Asia/Kolkata)
+  kind: CashEntryKind;
+  amount: number;
+  title: string; // who / what ("Mahadev Traders", "Tea & food", "HDFC Bank")
+  note: string;
+  source: CashEntrySource;
+  /** Both sides of one transfer share this id */
+  transferId?: string;
+  /** source 'payment': the payment in another screen this entry mirrors (edit or delete it there) */
+  linkType?: 'driver_payment' | 'customer_payment' | 'supplier_payment' | 'staff_payment';
+  linkId?: string;
+  /** Interest entries only: month the interest is for, "YYYY-MM" */
+  interestMonth?: string;
+  createdByUid: string;
+  createdByName: string;
+  createdAt: any; // Firestore serverTimestamp
+}
+
 export type ItemType = 'raw_material' | 'semi_finished' | 'finished_good' | 'both' | 'non_stock';
 
 export type UserRole = 'admin' | 'manager' | 'staff' | 'viewer' | 'driver' | (string & {});
@@ -233,6 +278,8 @@ export interface RolePermissions {
   canDeleteStaffEntries: boolean; // Remove staff entries
   // Rides (auto rickshaw drivers & monthly settlement)
   canManageRides: boolean; // Approve/reject driver rides & record driver payments
+  // Cash & Bank
+  canManageCashBank: boolean; // See Cash & Bank, add accounts, record money in/out, transfers & OD interest
   // Time limit for changes
   changeWindow: ChangeWindow;
   canChangeOthersEntries: boolean;
@@ -321,6 +368,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, RolePermissions> = {
     ...tradePermissions(true),
     ...staffPermissions(true),
     canManageRides: true,
+    canManageCashBank: true,
     changeWindow: 'none',
     canChangeOthersEntries: true,
   },
@@ -347,6 +395,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, RolePermissions> = {
     ...tradePermissions(true),
     ...staffPermissions(false),
     canManageRides: false,
+    canManageCashBank: false,
     changeWindow: 'none',
     canChangeOthersEntries: true,
   },
@@ -373,6 +422,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, RolePermissions> = {
     ...tradePermissions(false),
     ...staffPermissions(false),
     canManageRides: false,
+    canManageCashBank: false,
     canViewPurchaseOption: true,
     canReceivePurchase: true,
     changeWindow: '2h',
@@ -401,6 +451,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, RolePermissions> = {
     ...tradePermissions(false),
     ...staffPermissions(false),
     canManageRides: false,
+    canManageCashBank: false,
     changeWindow: '15m',
     canChangeOthersEntries: false,
   },
@@ -427,6 +478,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, RolePermissions> = {
     ...tradePermissions(false),
     ...staffPermissions(false),
     canManageRides: false,
+    canManageCashBank: false,
     changeWindow: '15m',
     canChangeOthersEntries: false,
   },

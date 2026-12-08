@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { CashAccountSelect } from '../cashbank/CashAccountSelect';
 import { X, AlertTriangle, CheckCircle2, FileText, Share2, Loader2 } from 'lucide-react';
 import { PartyInfo, PaymentMode } from '../../types/inventory';
 import { formatINR, round2, todayISODate } from '../../utils/tradeMath';
@@ -353,8 +354,11 @@ export const PaymentSheet: React.FC<{
   maxAmount: number;
   maxLabel: string;
   submitLabel: string;
-  onSubmit: (p: PaymentInput) => Promise<void>;
-}> = ({ open, onClose, title, subtitle, maxAmount, maxLabel, submitLabel, onSubmit }) => {
+  onSubmit: (p: PaymentInput, cashAccountId?: string) => Promise<void>;
+  /** label for the Cash & Bank account choice (cash going out / coming in) */
+  cashBankLabel?: string;
+}> = ({ open, onClose, title, subtitle, maxAmount, maxLabel, submitLabel, onSubmit, cashBankLabel }) => {
+  const [cashAccountId, setCashAccountId] = useState('');
   const [amount, setAmount] = useState('');
   const [date, setDate] = useState(todayISODate());
   const [mode, setMode] = useState<PaymentMode>('upi');
@@ -376,7 +380,7 @@ export const PaymentSheet: React.FC<{
     if (n > maxAmount + 0.009) return setError(`Amount can't be more than ${formatINR(maxAmount)}.`);
     setBusy(true);
     try {
-      await onSubmit({ amount: n, date, mode, note });
+      await onSubmit({ amount: n, date, mode, note }, cashAccountId || undefined);
       onClose();
     } catch (e: any) {
       setError(e?.message || 'Could not save.');
@@ -423,6 +427,7 @@ export const PaymentSheet: React.FC<{
           ))}
         </div>
       </Field>
+      <CashAccountSelect mode={mode} value={cashAccountId} onChange={setCashAccountId} label={cashBankLabel || 'Cash & Bank account'} />
       <Field label="Note">
         <input className={inputCls} value={note} onChange={(e) => setNote(e.target.value)} placeholder="UTR / cheque no. (optional)" />
       </Field>

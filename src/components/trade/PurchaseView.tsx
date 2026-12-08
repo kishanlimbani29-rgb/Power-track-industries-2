@@ -19,6 +19,8 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
+import { mirrorPaymentsToCashBank } from '../../hooks/useCashBank';
+import { CashAccountSelect } from '../cashbank/CashAccountSelect';
 import { useInventory } from '../../context/InventoryContext';
 import { useTrade, PurchaseLineInput } from '../../context/TradeContext';
 import { customerNameKey } from './customerKhata';
@@ -153,7 +155,7 @@ const normPhoneDigits = (phone?: string): string => {
 };
 
 export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode = 'bills' }) => {
-  const { permissions, realUserUid, role } = useAuth();
+  const { permissions, realUserUid, realUserName, role } = useAuth();
   const { showActionToast } = useInventory();
   const trade = useTrade();
   const { purchases, purchaseReturns } = trade;
@@ -1063,7 +1065,8 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
         maxAmount={payFor ? Math.abs(moneyPosition(payFor.po).balance) : 0}
         maxLabel={payFor?.kind === 'refund' ? 'Refund due from supplier' : 'Payable'}
         submitLabel={payFor?.kind === 'refund' ? 'Save Refund Received' : 'Save Payment'}
-        onSubmit={async (p) => {
+        cashBankLabel={payFor?.kind === 'refund' ? 'Refund received into' : 'Paid from'}
+        onSubmit={async (p, cashAccountId) => {
           if (!payFor) return;
           if (typeof navigator !== 'undefined' && !navigator.onLine) {
             throw new Error('No internet connection — nothing was saved. Please try again.');
@@ -1076,7 +1079,13 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
               ? trade.recordPurchaseRefund(target.po.id, p)
               : trade.recordPurchasePayment(target.po.id, p);
           promise
-            .then(() => {
+            .then(async () => {
+              if (cashAccountId) {
+                const msg = await mirrorPaymentsToCashBank({ uid: realUserUid, name: realUserName || 'User' }, [
+                  { accountId: cashAccountId, date: p.date, kind: target.kind === 'refund' ? 'in' : 'out', amount: p.amount, title: target.po.supplier.name || 'Supplier', note: target.po.poNumber, linkType: 'supplier_payment', linkId: `${target.po.id}-${Date.now()}` },
+                ]);
+                if (msg) showActionToast('Saved, but not added to Cash & Bank', msg, 'error');
+              }
               showActionToast(
                 target.kind === 'refund' ? 'Refund saved' : 'Payment saved',
                 `${formatINR(p.amount)} on ${target.po.poNumber}`,
@@ -2802,7 +2811,8 @@ const NewPurchasePage: React.FC<{
 }> = ({ lowStock, initialSupplier, supplierList, purchases, showPrices, onClose, onSaved }) => {
   const { items, showActionToast } = useInventory();
   const { suppliers, createPurchase, receivePurchase, recordPurchasePayment } = useTrade();
-  const { permissions } = useAuth();
+  const { permissions, realUserUid, realUserName } = useAuth();
+  const [payCashAccountId, setPayCashAccountId] = useState('');
 
   const lastRate = useMemo(() => {
     const map = new Map<string, number>();
@@ -2887,6 +2897,12 @@ const NewPurchasePage: React.FC<{
         if (pay > 0.009 && permissions.canRecordPurchasePayments) {
           try {
             await recordPurchasePayment(po.id, { amount: round2(pay), date, mode: mode as any, note: 'Paid at purchase' });
+            if (payCashAccountId) {
+              const msg = await mirrorPaymentsToCashBank({ uid: realUserUid, name: realUserName || 'User' }, [
+                { accountId: payCashAccountId, date, kind: 'out', amount: round2(pay), title: supplier.name.trim() || 'Supplier', note: po.poNumber, linkType: 'supplier_payment', linkId: `${po.id}-${Date.now()}` },
+              ]);
+              if (msg) showActionToast('Saved, but not added to Cash & Bank', msg, 'error');
+            }
           } catch (e: any) {
             showActionToast('Payment not saved', e?.message || 'Add it from the supplier page.', 'error');
           }
@@ -3111,6 +3127,9 @@ const NewPurchasePage: React.FC<{
                 ))}
               </div>
             </Field>
+          )}
+          {payType !== 'none' && (
+            <CashAccountSelect mode={payMode} value={payCashAccountId} onChange={setPayCashAccountId} label="Paid from (Cash & Bank)" />
           )}
           {payType !== 'none' && total - paidNow > 0.009 && (
             <InfoBox>
