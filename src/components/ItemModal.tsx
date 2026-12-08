@@ -235,8 +235,8 @@ export const ItemModal: React.FC<ItemModalProps> = ({
             supplier: supplier.trim(),
             location: location.trim(),
             notes: notes.trim(),
-            photoThumb: pendingThumbPhoto || undefined,
-            photoUpdatedAt: pendingThumbPhoto ? new Date().toISOString() : undefined,
+            photoThumb: pendingThumbPhoto || null,
+            ...(pendingThumbPhoto ? { photoUpdatedAt: new Date().toISOString() } : {}),
           },
           pendingFullPhoto || undefined
         );

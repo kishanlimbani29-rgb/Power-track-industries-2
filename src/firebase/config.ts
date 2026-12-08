@@ -14,6 +14,8 @@ export const db = initializeFirestore(
   app,
   {
     experimentalAutoDetectLongPolling: true,
+    // Skip undefined fields instead of throwing (e.g. optional photoThumb)
+    ignoreUndefinedProperties: true,
   },
   firebaseConfig.firestoreDatabaseId
 );
