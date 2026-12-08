@@ -161,6 +161,8 @@ export interface NewEntry {
   note?: string;
   source?: CashEntrySource;
   interestMonth?: string;
+  linkType?: 'driver_payment';
+  linkId?: string;
 }
 
 const entryData = (actor: CashActor, e: NewEntry, transferId?: string): Record<string, unknown> => {
@@ -178,6 +180,10 @@ const entryData = (actor: CashActor, e: NewEntry, transferId?: string): Record<s
   };
   if (transferId) data.transferId = transferId;
   if (e.interestMonth) data.interestMonth = e.interestMonth;
+  if (e.linkType && e.linkId) {
+    data.linkType = e.linkType;
+    data.linkId = e.linkId;
+  }
   return data;
 };
 
@@ -250,4 +256,22 @@ export async function deleteCashEntry(entry: CashEntry, partner?: CashEntry): Pr
   batch.delete(doc(db, 'cash_entries', entry.id));
   batch.delete(doc(db, 'cash_entries', partner.id));
   await batch.commit();
+}
+
+/**
+ * Mirror a payment made in another screen (e.g. a driver payment) into Cash & Bank.
+ * Never throws: the real payment is already saved, so a failure here only returns a message to show.
+ */
+export async function mirrorPaymentToCashBank(
+  actor: CashActor,
+  input: { accountId: string; date: string; amount: number; title: string; note?: string; linkType: 'driver_payment'; linkId: string }
+): Promise<string | null> {
+  try {
+    await addCashEntries(actor, [
+      { accountId: input.accountId, date: input.date, kind: 'out', amount: input.amount, title: input.title, note: input.note, source: 'payment', linkType: input.linkType, linkId: input.linkId },
+    ]);
+    return null;
+  } catch (err: any) {
+    return friendlyCashError(err);
+  }
 }

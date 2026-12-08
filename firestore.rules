@@ -726,7 +726,7 @@ service cloud.firestore {
           'createdByUid', 'createdByName', 'createdAt'
         ]) &&
         data.keys().hasOnly([
-          'accountId', 'date', 'kind', 'amount', 'title', 'note', 'source', 'transferId', 'interestMonth',
+          'accountId', 'date', 'kind', 'amount', 'title', 'note', 'source', 'transferId', 'interestMonth', 'linkType', 'linkId',
           'createdByUid', 'createdByName', 'createdAt'
         ]) &&
         data.accountId is string && data.accountId.size() > 0 && data.accountId.size() <= 128 &&
@@ -735,7 +735,8 @@ service cloud.firestore {
         data.amount is number && data.amount > 0 &&
         data.title is string && data.title.size() > 0 && data.title.size() <= 120 &&
         data.note is string && data.note.size() <= 300 &&
-        data.source in ['manual', 'transfer', 'interest'] &&
+        data.source in ['manual', 'transfer', 'interest', 'payment'] &&
+        (!data.keys().hasAny(['linkType']) || (data.linkType in ['driver_payment'] && data.linkId is string && data.linkId.size() > 0 && data.linkId.size() <= 128)) &&
         (!data.keys().hasAny(['transferId']) || (data.transferId is string && data.transferId.size() > 0 && data.transferId.size() <= 128)) &&
         (!data.keys().hasAny(['interestMonth']) || (data.interestMonth is string && data.interestMonth.matches('^\\d{4}-\\d{2}$'))) &&
         data.createdByUid == request.auth.uid &&

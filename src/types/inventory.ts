@@ -20,7 +20,7 @@ export interface CashAccount {
 }
 
 export type CashEntryKind = 'in' | 'out';
-export type CashEntrySource = 'manual' | 'transfer' | 'interest';
+export type CashEntrySource = 'manual' | 'transfer' | 'interest' | 'payment';
 
 export interface CashEntry {
   id: string;
@@ -33,6 +33,9 @@ export interface CashEntry {
   source: CashEntrySource;
   /** Both sides of one transfer share this id */
   transferId?: string;
+  /** source 'payment': the payment in another screen this entry mirrors (edit or delete it there) */
+  linkType?: 'driver_payment';
+  linkId?: string;
   /** Interest entries only: month the interest is for, "YYYY-MM" */
   interestMonth?: string;
   createdByUid: string;
