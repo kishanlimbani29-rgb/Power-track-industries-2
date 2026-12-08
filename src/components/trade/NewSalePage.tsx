@@ -407,7 +407,7 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     setSubmitError(null);
 
     try {
-      const { dataUrl, base64, mimeType } = await shrinkImage(file, 1600, 0.8);
+      const { dataUrl, base64, mimeType } = await shrinkImage(file, 1280, 0.75);
       setImageUrl(dataUrl);
 
       const response = await fetch('/api/ocr-bill', {

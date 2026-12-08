@@ -112,6 +112,8 @@ Strict Rules:
           },
         ],
         config: {
+          // Reading a bill is plain OCR: switch the model's "thinking" off so it answers much faster.
+          thinkingConfig: { thinkingBudget: 0 },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -137,7 +139,7 @@ Strict Rules:
             required: ['customerName', 'customerPhone', 'customerAddress', 'memoNumber', 'billDate', 'items'],
           },
         },
-      }), 35000);
+      }), 25000);
 
       let response: any = null;
       let lastErr: any = null;
