@@ -82,7 +82,7 @@ async function startServer() {
         .split(',')
         .map((x) => x.trim())
         .filter(Boolean);
-      const callModel = (model: string) => withTimeout(ai.models.generateContent({
+      const callModel = (model: string, withThinkingOff = true) => withTimeout(ai.models.generateContent({
         model,
         contents: [
           {
@@ -113,7 +113,7 @@ Strict Rules:
         ],
         config: {
           // Reading a bill is plain OCR: switch the model's "thinking" off so it answers much faster.
-          thinkingConfig: { thinkingBudget: 0 },
+          ...(withThinkingOff ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -139,7 +139,7 @@ Strict Rules:
             required: ['customerName', 'customerPhone', 'customerAddress', 'memoNumber', 'billDate', 'items'],
           },
         },
-      }), 15000);
+      }), 20000);
 
       let response: any = null;
       let lastErr: any = null;
@@ -148,9 +148,10 @@ Strict Rules:
       let allBusy = true;
       outer: for (const model of OCR_MODELS) {
         // Gemini often answers "503 high demand" for a few seconds: retry the same model before moving on.
+        let thinkingOff = true;
         for (let attempt = 1; attempt <= 2; attempt++) {
           try {
-            response = await callModel(model);
+            response = await callModel(model, thinkingOff);
             console.log('OCR bill read with model:', model, 'attempt', attempt);
             break outer;
           } catch (e: any) {
@@ -158,6 +159,10 @@ Strict Rules:
             const msg = String(e?.message || e);
             modelErrors.push(model + ' #' + attempt + ': ' + msg.slice(0, 200));
             console.error('OCR model failed:', model, 'attempt', attempt, msg);
+            if (thinkingOff && /INVALID_ARGUMENT|\b400\b/.test(msg)) {
+              thinkingOff = false; // this model doesn't accept the thinking-off setting: retry it plain
+              continue;
+            }
             if (!isBusy(msg)) {
               if (!/no answer within/i.test(msg)) allBusy = false;
               break; // not a "busy" error - try the next model
