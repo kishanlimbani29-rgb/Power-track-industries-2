@@ -520,6 +520,8 @@ const AccountPage: React.FC<{ ctx: Ctx; id?: string; onBack: () => void }> = ({ 
   const save = async () => {
     setErr(null);
     if (!name.trim()) return setErr('Enter an account name');
+    const norm = (v: string) => v.trim().replace(/\s+/g, ' ').toLowerCase();
+    if (ctx.accounts.some((a) => a.id !== existing?.id && norm(a.name) === norm(name))) return setErr('An account with this name already exists. Use a different name.');
     const opening = od ? -Math.abs(toNum(open)) : toNum(open);
     if (!od && opening < 0) return setErr('Opening balance cannot be negative');
     if (od && toNum(limit) <= 0) return setErr('Enter the limit');
