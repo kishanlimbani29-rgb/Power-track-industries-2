@@ -161,7 +161,7 @@ export interface NewEntry {
   note?: string;
   source?: CashEntrySource;
   interestMonth?: string;
-  linkType?: 'driver_payment';
+  linkType?: 'driver_payment' | 'customer_payment';
   linkId?: string;
 }
 
@@ -258,20 +258,35 @@ export async function deleteCashEntry(entry: CashEntry, partner?: CashEntry): Pr
   await batch.commit();
 }
 
+export interface MirrorLine {
+  accountId: string;
+  date: string;
+  kind: 'in' | 'out';
+  amount: number;
+  title: string;
+  note?: string;
+  linkType: 'driver_payment' | 'customer_payment';
+  linkId: string;
+}
+
 /**
- * Mirror a payment made in another screen (e.g. a driver payment) into Cash & Bank.
+ * Mirror payments made in another screen (driver, customer ...) into Cash & Bank.
  * Never throws: the real payment is already saved, so a failure here only returns a message to show.
  */
-export async function mirrorPaymentToCashBank(
-  actor: CashActor,
-  input: { accountId: string; date: string; amount: number; title: string; note?: string; linkType: 'driver_payment'; linkId: string }
-): Promise<string | null> {
+export async function mirrorPaymentsToCashBank(actor: CashActor, lines: MirrorLine[]): Promise<string | null> {
+  if (lines.length === 0) return null;
   try {
-    await addCashEntries(actor, [
-      { accountId: input.accountId, date: input.date, kind: 'out', amount: input.amount, title: input.title, note: input.note, source: 'payment', linkType: input.linkType, linkId: input.linkId },
-    ]);
+    await addCashEntries(
+      actor,
+      lines.map((l) => ({ ...l, source: 'payment' as const }))
+    );
     return null;
   } catch (err: any) {
     return friendlyCashError(err);
   }
 }
+
+export const mirrorPaymentToCashBank = (
+  actor: CashActor,
+  input: { accountId: string; date: string; amount: number; title: string; note?: string; linkType: 'driver_payment'; linkId: string }
+) => mirrorPaymentsToCashBank(actor, [{ ...input, kind: 'out' }]);

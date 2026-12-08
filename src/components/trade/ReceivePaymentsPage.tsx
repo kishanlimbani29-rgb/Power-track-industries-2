@@ -24,6 +24,8 @@ import {
   useTrade,
 } from '../../context/TradeContext';
 import { useInventory } from '../../context/InventoryContext';
+import { useAuth } from '../../context/AuthContext';
+import { mirrorPaymentsToCashBank, useCashBank } from '../../hooks/useCashBank';
 import { istTodayISO } from '../../utils/ridesUtils';
 import { formatINR, newId, round2 } from '../../utils/tradeMath';
 import { CustomerAccount } from './customerKhata';
@@ -189,6 +191,17 @@ export const ReceivePaymentsPage: React.FC<Props> = ({
 }) => {
   const trade = useTrade();
   const { showActionToast } = useInventory();
+  const { permissions, realUserUid, realUserName } = useAuth();
+  const cashBank = useCashBank(Boolean(permissions.canManageCashBank));
+  const cashAccounts = cashBank.accounts.filter((a) => a.type === 'cash');
+  const bankAccounts = cashBank.accounts.filter((a) => a.type !== 'cash');
+  const [cashAccountId, setCashAccountId] = useState<string>('');
+  const [bankAccountId, setBankAccountId] = useState<string>('');
+  // Default to the first account of each kind once they load (blank = do not add to Cash & Bank)
+  useEffect(() => {
+    setCashAccountId((v) => v || cashAccounts[0]?.id || '');
+    setBankAccountId((v) => v || bankAccounts[0]?.id || '');
+  }, [cashBank.accounts.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const todayIST = useMemo(() => istTodayISO(), []);
   const [date, setDate] = useState<string>(() => istTodayISO());
@@ -409,6 +422,27 @@ export const ReceivePaymentsPage: React.FC<Props> = ({
     try {
       const result = await trade.recordBatchCustomerPayments({ date, groups });
       setSavedResult(result);
+      // Also show the money in Cash & Bank (cash lines -> cash account, every other mode -> bank account)
+      const mirror = groups.flatMap((g) =>
+        g.lines.flatMap((l) => {
+          const accountId = l.mode === 'cash' ? cashAccountId : bankAccountId;
+          if (!accountId) return [];
+          return [{
+            accountId,
+            date,
+            kind: 'in' as const,
+            amount: l.amount,
+            title: g.partyName,
+            note: l.note || '',
+            linkType: 'customer_payment' as const,
+            linkId: l.id,
+          }];
+        })
+      );
+      if (mirror.length > 0) {
+        const msg = await mirrorPaymentsToCashBank({ uid: realUserUid, name: realUserName || 'User' }, mirror);
+        if (msg) showActionToast('Saved, but not added to Cash & Bank', msg, 'error');
+      }
       const pLabel = result.totalPaymentsCount === 1 ? 'payment' : 'payments';
       const cLabel = result.customers.length === 1 ? 'party' : 'parties';
       showActionToast(
@@ -671,6 +705,28 @@ export const ReceivePaymentsPage: React.FC<Props> = ({
       </div>
 
       {saveError && <ErrorBox message={saveError} />}
+
+      {permissions.canManageCashBank && cashBank.accounts.length > 0 && (
+        <div className="bg-white border border-slate-200 rounded-2xl p-3 space-y-2">
+          <div className="text-[11px] font-bold tracking-wider text-slate-500 uppercase">Add to Cash &amp; Bank</div>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="block">
+              <span className="block text-[11px] font-semibold text-slate-600 mb-1">Cash payments</span>
+              <select value={cashAccountId} onChange={(e) => setCashAccountId(e.target.value)} className="w-full px-2 py-2 bg-white border border-slate-200 rounded-xl text-xs">
+                {cashAccounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                <option value="">Do not add</option>
+              </select>
+            </label>
+            <label className="block">
+              <span className="block text-[11px] font-semibold text-slate-600 mb-1">UPI / bank / cheque</span>
+              <select value={bankAccountId} onChange={(e) => setBankAccountId(e.target.value)} className="w-full px-2 py-2 bg-white border border-slate-200 rounded-xl text-xs">
+                {bankAccounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                <option value="">Do not add</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      )}
 
       {/* Customer Payment Cards */}
       {activeCards.length > 0 && (
