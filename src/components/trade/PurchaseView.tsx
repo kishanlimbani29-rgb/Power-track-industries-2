@@ -19,15 +19,15 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
-import { mirrorPaymentsToCashBank } from '../../hooks/useCashBank';
+import { mirrorPaymentsToCashBank, syncCashEntryFromPayment } from '../../hooks/useCashBank';
 import { CashAccountSelect } from '../cashbank/CashAccountSelect';
 import { useInventory } from '../../context/InventoryContext';
 import { useTrade, PurchaseLineInput } from '../../context/TradeContext';
 import { customerNameKey } from './customerKhata';
 import { MakePaymentsPage } from './MakePaymentsPage';
-import { PartyInfo, Purchase, PurchaseReturn } from '../../types/inventory';
+import { PartyInfo, PaymentEntry, PaymentMode, Purchase, PurchaseReturn } from '../../types/inventory';
 import { getItemQuantity } from '../../utils/itemResolver';
-import { calcLine, formatINR, formatINRShort, GST_RATES, moneyPosition, round2, sumLines, todayISODate, weightedAverageCost } from '../../utils/tradeMath';
+import { newId, calcLine, formatINR, formatINRShort, GST_RATES, moneyPosition, round2, sumLines, todayISODate, weightedAverageCost } from '../../utils/tradeMath';
 import { purchaseOrderPdf, purchaseReturnPdf, purchaseFileName, purchaseTitle, supplierStatementPdf, SupplierStatementRow } from '../../utils/tradeDocuments';
 import { shareOrDownloadPdf } from '../../utils/tradePdf';
 import { downloadExcelFile } from '../../utils/fileDownload';
@@ -1074,15 +1074,16 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
           const target = payFor;
           setPayFor(null);
           showActionToast('Saving…', `${formatINR(p.amount)} on ${target.po.poNumber}`, 'saving');
+          const linkId = newId();
           const promise =
             target.kind === 'refund'
               ? trade.recordPurchaseRefund(target.po.id, p)
-              : trade.recordPurchasePayment(target.po.id, p);
+              : trade.recordPurchasePayment(target.po.id, { ...p, groupId: linkId });
           promise
             .then(async () => {
               if (cashAccountId) {
                 const msg = await mirrorPaymentsToCashBank({ uid: realUserUid, name: realUserName || 'User' }, [
-                  { accountId: cashAccountId, date: p.date, kind: target.kind === 'refund' ? 'in' : 'out', amount: p.amount, title: target.po.supplier.name || 'Supplier', note: target.po.poNumber, linkType: 'supplier_payment', linkId: `${target.po.id}-${Date.now()}` },
+                  { accountId: cashAccountId, date: p.date, kind: target.kind === 'refund' ? 'in' : 'out', amount: p.amount, title: target.po.supplier.name || 'Supplier', note: target.po.poNumber, linkType: 'supplier_payment', linkId },
                 ]);
                 if (msg) showActionToast('Saved, but not added to Cash & Bank', msg, 'error');
               }
@@ -1922,6 +1923,18 @@ const PurchaseDetailPage: React.FC<{
   onClose: () => void;
 }> = ({ po, returns, showPrices, supplierDue, pdf, menuItems, onReceive, onPay, onRefund, onClose }) => {
   const [menuOpen, setMenuOpen] = useState(false);
+  const { permissions: authPerms } = useAuth();
+  const { showActionToast: toastMsg } = useInventory();
+  const { editPurchasePayment, deletePurchasePayment } = useTrade();
+  const [editPay, setEditPay] = useState<PaymentEntry | null>(null);
+  const [delPay, setDelPay] = useState<PaymentEntry | null>(null);
+  const canChangePay = !!authPerms.canRecordPurchasePayments && po.status !== 'cancelled';
+  // Keep the payment's Cash & Bank entry in step (only for users who can see Cash & Bank)
+  const syncCashBank = async (groupId: string | undefined, change: { date?: string; amountDelta?: number }) => {
+    if (!groupId || !authPerms.canManageCashBank) return;
+    const msg = await syncCashEntryFromPayment('supplier_payment', groupId, change);
+    if (msg) toastMsg('Payment changed, but Cash & Bank was not updated', msg, 'error');
+  };
   const pos = moneyPosition(po);
   const cancelled = po.status === 'cancelled';
   const billNo = poBillNo(po);
@@ -2155,6 +2168,26 @@ const PurchaseDetailPage: React.FC<{
                       {p.refund ? '−' : '+'}
                       {formatINR(p.amount)}
                     </b>
+                    {!p.refund && canChangePay && (
+                      <span className="flex items-center gap-0.5 -my-1">
+                        <button
+                          type="button"
+                          onClick={() => setEditPay(p)}
+                          aria-label="Edit payment"
+                          className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDelPay(p)}
+                          aria-label="Remove payment"
+                          className="w-8 h-8 rounded-lg text-rose-500 hover:bg-rose-50 flex items-center justify-center cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </span>
+                    )}
                   </div>
                 ))}
               {returns.map((r) => (
@@ -2217,7 +2250,132 @@ const PurchaseDetailPage: React.FC<{
           </div>
         </div>
       )}
+
+      {editPay && (
+        <EditSupplierPaymentSheet
+          po={po}
+          payment={editPay}
+          onClose={() => setEditPay(null)}
+          onSave={async (input) => {
+            const old = editPay;
+            await editPurchasePayment(po.id, old.id, { ...input, groupId: old.groupId });
+            await syncCashBank(old.groupId, { date: input.date, amountDelta: round2(input.amount - old.amount) });
+            toastMsg('Payment updated', po.poNumber, 'success');
+          }}
+        />
+      )}
+      <ConfirmDialog
+        open={!!delPay}
+        title="Remove this payment?"
+        message={
+          delPay
+            ? `${formatINR(delPay.amount)} paid on ${fmtDate(delPay.date)} will be removed from ${po.poNumber}, and its Cash & Bank entry too. The amount due goes back up.`
+            : ''
+        }
+        confirmLabel="Remove"
+        onCancel={() => setDelPay(null)}
+        onConfirm={async () => {
+          const old = delPay;
+          if (!old) return;
+          await deletePurchasePayment(po.id, old.id);
+          await syncCashBank(old.groupId, { amountDelta: -round2(old.amount) });
+          setDelPay(null);
+          toastMsg('Payment removed', po.poNumber, 'success');
+        }}
+      />
     </div>
+  );
+};
+
+const SUPPLIER_PAY_MODES: { id: PaymentMode; label: string }[] = [
+  { id: 'cash', label: 'Cash' },
+  { id: 'upi', label: 'UPI' },
+  { id: 'bank', label: 'Bank' },
+  { id: 'cheque', label: 'Cheque' },
+  { id: 'other', label: 'Other' },
+];
+
+/** Change the date, amount, mode or note of one supplier payment. */
+const EditSupplierPaymentSheet: React.FC<{
+  po: Purchase;
+  payment: PaymentEntry;
+  onClose: () => void;
+  onSave: (p: { amount: number; date: string; mode: PaymentMode; note: string }) => Promise<void>;
+}> = ({ po, payment, onClose, onSave }) => {
+  const [amount, setAmount] = useState(String(payment.amount));
+  const [date, setDate] = useState(payment.date || todayISODate());
+  const [mode, setMode] = useState<PaymentMode>(SUPPLIER_PAY_MODES.some((m) => m.id === payment.mode) ? payment.mode : 'other');
+  const [note, setNote] = useState(payment.note || '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const maxAllowed = Math.max(0, round2(moneyPosition(po).balance + payment.amount));
+  const submit = async () => {
+    setError(null);
+    const n = round2(Number(amount));
+    if (!(n > 0)) return setError('Enter an amount more than 0.');
+    if (n > maxAllowed + 0.009) return setError(`Amount can't be more than ${formatINR(maxAllowed)}.`);
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return setError('No internet connection — nothing was saved. Please try again.');
+    setBusy(true);
+    try {
+      await onSave({ amount: n, date: date || todayISODate(), mode, note });
+      onClose();
+    } catch (e: any) {
+      setError(e?.message || 'Could not update the payment.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Sheet
+      open
+      onClose={onClose}
+      tone="emerald"
+      icon={Wallet}
+      title="Edit payment"
+      subtitle={`${po.poNumber} · ${po.supplier.name}`}
+      footer={
+        <PrimaryButton tone="emerald" busy={busy} onClick={submit}>
+          Save changes
+        </PrimaryButton>
+      }
+    >
+      <InfoBox>
+        Most you can enter: <b>{formatINR(maxAllowed)}</b>
+      </InfoBox>
+      <div className="grid grid-cols-2 gap-2">
+        <Field label="Amount (₹) *">
+          <input
+            type="number"
+            inputMode="decimal"
+            min="0"
+            step="any"
+            value={amount}
+            onChange={(e) => {
+              setAmount(e.target.value);
+              setError(null);
+            }}
+            className={inputCls}
+            autoFocus
+          />
+        </Field>
+        <Field label="Date">
+          <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={inputCls} />
+        </Field>
+      </div>
+      <Field label="Mode">
+        <select value={mode} onChange={(e) => setMode(e.target.value as PaymentMode)} className={inputCls}>
+          {SUPPLIER_PAY_MODES.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.label}
+            </option>
+          ))}
+        </select>
+      </Field>
+      <Field label="Note">
+        <input type="text" value={note} onChange={(e) => setNote(e.target.value)} className={inputCls} />
+      </Field>
+      <ErrorBox message={error} />
+    </Sheet>
   );
 };
 
@@ -2896,10 +3054,11 @@ const NewPurchasePage: React.FC<{
         }
         if (pay > 0.009 && permissions.canRecordPurchasePayments) {
           try {
-            await recordPurchasePayment(po.id, { amount: round2(pay), date, mode: mode as any, note: 'Paid at purchase' });
+            const linkId = newId();
+            await recordPurchasePayment(po.id, { amount: round2(pay), date, mode: mode as any, note: 'Paid at purchase', groupId: linkId });
             if (payCashAccountId) {
               const msg = await mirrorPaymentsToCashBank({ uid: realUserUid, name: realUserName || 'User' }, [
-                { accountId: payCashAccountId, date, kind: 'out', amount: round2(pay), title: supplier.name.trim() || 'Supplier', note: po.poNumber, linkType: 'supplier_payment', linkId: `${po.id}-${Date.now()}` },
+                { accountId: payCashAccountId, date, kind: 'out', amount: round2(pay), title: supplier.name.trim() || 'Supplier', note: po.poNumber, linkType: 'supplier_payment', linkId },
               ]);
               if (msg) showActionToast('Saved, but not added to Cash & Bank', msg, 'error');
             }

@@ -4,7 +4,7 @@
 // Firestore rules still guard who may write and what the data looks like.
 
 import { useEffect, useState } from 'react';
-import { collection, deleteDoc, doc, onSnapshot, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { collection, deleteDoc, doc, getDocs, onSnapshot, query, serverTimestamp, where, writeBatch } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import type { CashAccount, CashAccountType, CashEntry, CashEntrySource } from '../types/inventory';
 
@@ -295,3 +295,44 @@ export const mirrorPaymentToCashBank = (
   actor: CashActor,
   input: { accountId: string; date: string; amount: number; title: string; note?: string; linkType: 'driver_payment'; linkId: string }
 ) => mirrorPaymentsToCashBank(actor, [{ ...input, kind: 'out' }]);
+
+
+// ---------------------------------------------------------------------------
+// Keeping a payment and its Cash & Bank entry in step
+// ---------------------------------------------------------------------------
+
+const round2c = (n: number) => Math.round(n * 100) / 100;
+
+/** The Cash & Bank entries made from one payment (same linkType + linkId). */
+export async function findLinkedCashEntries(linkType: MirrorLine['linkType'], linkId: string): Promise<CashEntry[]> {
+  const snap = await getDocs(query(collection(db, 'cash_entries'), where('linkType', '==', linkType), where('linkId', '==', linkId)));
+  return snap.docs.map((d) => ({ ...(d.data() as Record<string, unknown>), id: d.id }) as unknown as CashEntry);
+}
+
+/**
+ * A payment was changed in its own screen: change its Cash & Bank entry the same way.
+ * - date: moves the entry to that date
+ * - amountDelta: added to the entry amount (negative when the payment shrinks or is removed); at 0 the entry is deleted
+ * Never throws: the payment itself is already changed, so a failure only returns a message to show.
+ */
+export async function syncCashEntryFromPayment(
+  linkType: MirrorLine['linkType'],
+  linkId: string,
+  change: { date?: string; amountDelta?: number }
+): Promise<string | null> {
+  try {
+    assertOnline();
+    const entries = await findLinkedCashEntries(linkType, linkId);
+    for (const e of entries) {
+      const nextAmount = round2c((e.amount || 0) + (change.amountDelta || 0));
+      if (nextAmount <= 0.009) {
+        await deleteCashEntry(e);
+      } else {
+        await updateCashEntry(e, { amount: nextAmount, date: change.date || e.date, note: e.note || '', accountId: e.accountId });
+      }
+    }
+    return null;
+  } catch (err: any) {
+    return friendlyCashError(err);
+  }
+}

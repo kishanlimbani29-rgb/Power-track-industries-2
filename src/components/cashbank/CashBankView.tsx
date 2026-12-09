@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
+import { usePaymentLinks } from './usePaymentLinks';
 import { useInventory } from '../../context/InventoryContext';
 import type { CashAccount, CashAccountType, CashEntry } from '../../types/inventory';
 import {
@@ -867,7 +868,10 @@ const EntryDialog: React.FC<{ ctx: Ctx; entry: CashEntry; onClose: () => void }>
 
   const changed = toNum(amount) !== entry.amount || date !== entry.date || note.trim() !== (entry.note || '') || (!entry.transferId && accountId !== entry.accountId);
   const mismatch = account ? interestMismatch(account, entries, entry, today) : null;
-  const linked = entry.source === 'payment';
+  const links = usePaymentLinks();
+  const link = links.find(entry);
+  // A payment whose records we found follows this entry; any other payment entry keeps the old warning
+  const linked = entry.source === 'payment' && !link;
 
   const save = async () => {
     setErr(null);
@@ -883,8 +887,10 @@ const EntryDialog: React.FC<{ ctx: Ctx; entry: CashEntry; onClose: () => void }>
     if (msg) return setErr(msg);
     try {
       setBusy(true);
+      // Change the real payment first, so a payment that is locked or cannot change leaves this entry as it was
+      if (link && (date !== entry.date || amt !== entry.amount)) await links.applyEdit(link, { date, amount: amt });
       await updateCashEntry(entry, { amount: amt, date, note, accountId }, partner);
-      ctx.toast('Entry updated', undefined, 'success');
+      ctx.toast(link ? 'Entry and payment updated' : 'Entry updated', undefined, 'success');
       onClose();
     } catch (e) {
       setErr(friendlyCashError(e));
@@ -897,10 +903,12 @@ const EntryDialog: React.FC<{ ctx: Ctx; entry: CashEntry; onClose: () => void }>
     const gone = new Set([entry.id, ...(partner ? [partner.id] : [])]);
     const msg = checkAccounts(accounts, entries.filter((e) => !gone.has(e.id)), [entry.accountId, ...(partner ? [partner.accountId] : [])]);
     if (msg) return setErr(msg);
+    if (link && !link.canDelete) return setErr('This entry also covers money that is not on a bill, so it cannot be deleted here. Change it from the customer or supplier screen.');
     try {
       setBusy(true);
+      if (link) await links.applyDelete(link);
       await deleteCashEntry(entry, partner);
-      ctx.toast('Entry deleted', undefined, 'success');
+      ctx.toast(link ? 'Entry and payment deleted' : 'Entry deleted', undefined, 'success');
       onClose();
     } catch (e) {
       setErr(friendlyCashError(e));
@@ -923,9 +931,15 @@ const EntryDialog: React.FC<{ ctx: Ctx; entry: CashEntry; onClose: () => void }>
           {entry.linkType === 'customer_payment' ? 'This entry comes from a customer payment (Receive Payments). Changing or deleting it here does not change that payment, so change it there too.' : entry.linkType === 'supplier_payment' ? 'This entry comes from a supplier payment (Purchase). Changing or deleting it here does not change that payment, so change it there too.' : entry.linkType === 'staff_payment' ? 'This entry comes from a staff payment (Staff). Changing or deleting it here does not change that payment, so change it there too.' : 'This entry comes from a payment made in Rides. Changing or deleting it here does not change that payment, so change it there too.'}
         </div>
       )}
+      {link && (
+        <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-2.5 text-[13px] text-slate-700">
+          {link.kind === 'customer' ? 'This entry is linked to a customer payment.' : 'This entry is linked to a supplier payment.'} Changing the date{link.canChangeAmount ? ', amount' : ''} or deleting it here changes that payment too.
+          {!link.canChangeAmount && ' The amount can only be changed from the customer or supplier screen.'}
+        </div>
+      )}
       <label className="block">
         <span className="block text-[11px] font-bold text-slate-600 mb-1">Amount</span>
-        <input value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" className={`${inputCls} font-mono font-bold text-lg`} />
+        <input value={amount} onChange={(e) => setAmount(e.target.value)} disabled={!!link && !link.canChangeAmount} inputMode="decimal" className={`${inputCls} font-mono font-bold text-lg disabled:bg-slate-100 disabled:text-slate-500`} />
       </label>
       <div className="grid grid-cols-2 gap-2.5">
         <label className="block">
@@ -963,7 +977,7 @@ const EntryDialog: React.FC<{ ctx: Ctx; entry: CashEntry; onClose: () => void }>
       {confirmDelete ? (
         <div className="border border-rose-200 bg-rose-50 rounded-xl p-3 space-y-2.5">
           <div className="font-bold text-sm text-slate-900">Delete this entry?</div>
-          <div className="text-xs text-rose-800">{partner ? 'Both sides of the transfer will be removed.' : 'The account balance will change.'}</div>
+          <div className="text-xs text-rose-800">{partner ? 'Both sides of the transfer will be removed.' : link ? (link.kind === 'customer' ? 'The linked customer payment will be removed too, so the amount the customer owes goes back up.' : 'The linked supplier payment will be removed too, so the amount due to the supplier goes back up.') : 'The account balance will change.'}</div>
           <div className="grid grid-cols-2 gap-2">
             <button type="button" onClick={() => setConfirmDelete(false)} className="h-11 rounded-xl bg-white border border-slate-300 text-sm font-semibold cursor-pointer">
               Cancel
