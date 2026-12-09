@@ -4,7 +4,7 @@ import { useTrade } from '../../context/TradeContext';
 import { useAuth } from '../../context/AuthContext';
 import { mirrorPaymentsToCashBank, useCashBank } from '../../hooks/useCashBank';
 import { Purchase } from '../../types/inventory';
-import { formatINR, moneyPosition, round2, todayISODate } from '../../utils/tradeMath';
+import { newId, formatINR, moneyPosition, round2, todayISODate } from '../../utils/tradeMath';
 import { ErrorBox } from './TradeUI';
 
 export interface PayableSupplier {
@@ -110,6 +110,7 @@ export const MakePaymentsPage: React.FC<{
         const amt = round2(Number(c.amount));
         const note = c.ref.trim() ? `${c.mode === 'cheque' ? 'Cheque' : c.mode === 'upi' ? 'UPI ref' : 'UTR'} ${c.ref.trim()}` : undefined;
         let left = amt;
+        const linkId = newId();
         // The opening balance is the oldest amount, so it is cleared first
         const openingPay = round2(Math.min(left, Math.max(0, -s.openingDue)));
         if (openingPay > 0.009) {
@@ -126,14 +127,14 @@ export const MakePaymentsPage: React.FC<{
         for (const po of unpaid) {
           if (left <= 0.009) break;
           const pay = round2(Math.min(left, moneyPosition(po).balance));
-          await recordPurchasePayment(po.id, { amount: pay, date, mode: c.mode, note });
+          await recordPurchasePayment(po.id, { amount: pay, date, mode: c.mode, note, groupId: linkId });
           left = round2(left - pay);
         }
         // Also show the money in Cash & Bank (cash -> cash account, other modes -> bank account)
         const accountId = c.mode === 'cash' ? cashAccountId : bankAccountId;
         if (accountId) {
           const msg = await mirrorPaymentsToCashBank({ uid: realUserUid, name: realUserName || 'User' }, [
-            { accountId, date, kind: 'out', amount: amt, title: s.name, note: note || '', linkType: 'supplier_payment', linkId: `${s.key}-${Date.now()}` },
+            { accountId, date, kind: 'out', amount: amt, title: s.name, note: note || '', linkType: 'supplier_payment', linkId },
           ]);
           if (msg) setError(`Saved, but not added to Cash & Bank: ${msg}`);
         }

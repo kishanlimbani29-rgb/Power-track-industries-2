@@ -638,6 +638,8 @@ export interface CustomerAdvance {
   date: string; // yyyy-mm-dd
   note?: string;
   uses: CustomerAdvanceUse[];
+  /** Same id as the payment line it came from (links it to its Cash & Bank entry) */
+  groupId?: string;
   createdAt: string;
   createdBy: string;
   createdByName?: string;

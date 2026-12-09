@@ -14,6 +14,7 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { useInventory } from '../../context/InventoryContext';
 import { useTrade } from '../../context/TradeContext';
+import { syncCashEntryFromPayment } from '../../hooks/useCashBank';
 import { CustomerAdvance, PartyInfo, PaymentEntry, PaymentMode, Sale } from '../../types/inventory';
 import { CustomerAccount, KhataEntry, getCustomerKey, customerNameKey, customerPhoneKey } from './customerKhata';
 import { CustomerAppCard } from './CustomerAppCard';
@@ -172,6 +173,12 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
 }) => {
   const { permissions, role, realUserUid } = useAuth();
   const { showActionToast } = useInventory();
+  // Keep the payment's Cash & Bank entry in step (only when this user can see Cash & Bank)
+  const syncCashBank = async (groupId: string | undefined, change: { date?: string; amountDelta?: number }) => {
+    if (!groupId || !permissions.canManageCashBank) return;
+    const msg = await syncCashEntryFromPayment('customer_payment', groupId, change);
+    if (msg) showActionToast('Payment changed, but Cash & Bank was not updated', msg, 'error');
+  };
   const {
     editSalePayment,
     deleteSalePayment,
@@ -716,6 +723,11 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
             for (const part of removingGroup) {
               await deleteSalePayment(part.sale.id, part.payment.id);
             }
+            // The whole line is gone: take its amount out of Cash & Bank too
+            const gid = removingGroup[0]?.payment.groupId;
+            if (gid && removingGroup.every((x) => x.payment.groupId === gid)) {
+              await syncCashBank(gid, { amountDelta: -round2(removingGroup.reduce((a, x) => a + (x.payment.amount || 0), 0)) });
+            }
             showActionToast('Payment removed', removingGroup.map((p) => p.sale.invoiceNumber).join(', '), 'success');
           }}
         />
@@ -729,9 +741,17 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
           onSave={async (input) => {
             if (editingTarget.kind === 'sale_payment') {
               await editSalePayment(editingTarget.sale.id, editingTarget.payment.id, input);
+              await syncCashBank(editingTarget.payment.groupId, {
+                date: input.date,
+                amountDelta: round2(input.amount - editingTarget.payment.amount),
+              });
               showActionToast('Payment updated', `${editingTarget.sale.invoiceNumber}`, 'success');
             } else {
               await editCustomerAdvance(editingTarget.advance.id, input);
+              await syncCashBank(editingTarget.advance.groupId, {
+                date: input.date,
+                amountDelta: round2(input.amount - editingTarget.advance.amount),
+              });
               showActionToast('Advance updated', `${account.name}`, 'success');
             }
           }}
@@ -747,9 +767,11 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
           onConfirm={async () => {
             if (removingTarget.kind === 'sale_payment') {
               await deleteSalePayment(removingTarget.sale.id, removingTarget.payment.id);
+              await syncCashBank(removingTarget.payment.groupId, { amountDelta: -round2(removingTarget.payment.amount) });
               showActionToast('Payment removed', `${removingTarget.sale.invoiceNumber}`, 'success');
             } else {
               await deleteCustomerAdvance(removingTarget.advance.id);
+              await syncCashBank(removingTarget.advance.groupId, { amountDelta: -round2(removingTarget.advance.amount) });
               showActionToast('Advance removed', `${account.name}`, 'success');
             }
           }}

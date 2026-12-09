@@ -96,6 +96,8 @@ export interface PaymentInput {
   date: string;
   mode: PaymentMode;
   note?: string;
+  /** Links this payment to its Cash & Bank entry (same id as that entry's linkId) */
+  groupId?: string;
 }
 
 export type ReceivePaymentMode = 'cash' | 'upi' | 'bank' | 'cheque';
@@ -249,6 +251,8 @@ interface TradeContextType {
   ) => Promise<void>;
   recordPurchasePayment: (purchaseId: string, p: PaymentInput) => Promise<void>;
   recordPurchaseRefund: (purchaseId: string, p: PaymentInput) => Promise<void>;
+  editPurchasePayment: (purchaseId: string, paymentId: string, p: PaymentInput) => Promise<void>;
+  deletePurchasePayment: (purchaseId: string, paymentId: string) => Promise<void>;
   createPurchaseReturn: (
     purchaseId: string,
     input: { lines: QtyLineInput[]; reason: string; vehicleNumber?: string; date: string; notes?: string }
@@ -927,6 +931,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       date: p.date,
       mode: p.mode,
       note: p.note?.trim() || undefined,
+      groupId: p.groupId || undefined,
       recordedBy: realUserUid,
       recordedByName: realUserName,
       recordedAt: now,
@@ -2179,7 +2184,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
         for (const line of group.lines) {
           let remaining = line.amount;
-          const groupId = newId();
+          const groupId = line.id || newId();
           customerPaid = round2(customerPaid + line.amount);
           grandTotal = round2(grandTotal + line.amount);
           totalPaymentsCount += 1;
@@ -2226,6 +2231,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               date: cleanDate,
               note: line.note || undefined,
               uses: [],
+              groupId,
               createdAt: now,
               createdBy: realUserUid,
               createdByName: realUserName,
@@ -4235,6 +4241,93 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
+  /** Change one supplier payment (date, amount, mode, note). Refunds are not covered. */
+  const editPurchasePayment: TradeContextType['editPurchasePayment'] = async (purchaseId, paymentId, p) => {
+    assertOnline();
+    if (!permissions.canRecordPurchasePayments) throw new Error('Your role is not allowed to change supplier payments.');
+    const newAmount = round2(p.amount);
+    if (!(newAmount > 0)) throw new Error('Enter an amount more than 0.');
+    const now = new Date().toISOString();
+    const ref = doc(db, 'purchases', purchaseId);
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists()) throw new Error('Purchase order not found.');
+        const po = snap.data() as Purchase;
+        if (po.status === 'cancelled') throw new Error('This order is cancelled.');
+        const old = (po.payments || []).find((x) => x.id === paymentId);
+        if (!old) throw new Error('Payment entry not found.');
+        const chk = canChangeEntry(
+          {
+            createdByUid: old.recordedBy || po.createdBy,
+            createdByName: old.recordedByName || po.createdByName,
+            createdAt: old.recordedAt || old.date || po.createdAt,
+          },
+          realUserUid,
+          permissions,
+          role
+        );
+        if (!chk.allowed) throw new Error(chk.reason || 'Locked: cannot edit this payment.');
+        const pos = moneyPosition(po);
+        const maxAllowed = Math.max(0, round2(pos.balance + old.amount));
+        if (newAmount > maxAllowed + 0.009) throw new Error(`Only ${maxAllowed.toFixed(2)} is payable on this order.`);
+        const next = (po.payments || []).map((x) =>
+          x.id === paymentId
+            ? removeUndefinedFields({ ...x, amount: newAmount, date: p.date, mode: p.mode, note: p.note?.trim() || undefined })
+            : x
+        );
+        const amountPaid = Math.max(0, round2((po.amountPaid || 0) - old.amount + newAmount));
+        tx.update(ref, {
+          payments: next,
+          amountPaid,
+          paymentStatus: moneyPosition({ ...po, amountPaid }).status,
+          updatedAt: now,
+        });
+      });
+    } catch (err) {
+      throw friendly(err, 'The payment could not be updated.');
+    }
+  };
+
+  /** Remove one supplier payment. */
+  const deletePurchasePayment: TradeContextType['deletePurchasePayment'] = async (purchaseId, paymentId) => {
+    assertOnline();
+    if (!permissions.canRecordPurchasePayments) throw new Error('Your role is not allowed to change supplier payments.');
+    const now = new Date().toISOString();
+    const ref = doc(db, 'purchases', purchaseId);
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists()) throw new Error('Purchase order not found.');
+        const po = snap.data() as Purchase;
+        if (po.status === 'cancelled') throw new Error('This order is cancelled.');
+        const old = (po.payments || []).find((x) => x.id === paymentId);
+        if (!old) throw new Error('Payment entry not found.');
+        const chk = canChangeEntry(
+          {
+            createdByUid: old.recordedBy || po.createdBy,
+            createdByName: old.recordedByName || po.createdByName,
+            createdAt: old.recordedAt || old.date || po.createdAt,
+          },
+          realUserUid,
+          permissions,
+          role
+        );
+        if (!chk.allowed) throw new Error(chk.reason || 'Locked: cannot remove this payment.');
+        const next = (po.payments || []).filter((x) => x.id !== paymentId);
+        const amountPaid = Math.max(0, round2((po.amountPaid || 0) - old.amount));
+        tx.update(ref, {
+          payments: next,
+          amountPaid,
+          paymentStatus: moneyPosition({ ...po, amountPaid }).status,
+          updatedAt: now,
+        });
+      });
+    } catch (err) {
+      throw friendly(err, 'The payment could not be removed.');
+    }
+  };
+
   const recordPurchaseMoney = async (purchaseId: string, p: PaymentInput, kind: 'payment' | 'refund') => {
     assertOnline();
     if (!permissions.canRecordPurchasePayments) throw new Error('Your role is not allowed to record supplier payments.');
@@ -5249,6 +5342,8 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         cancelPurchase,
         receivePurchase,
         recordPurchasePayment: (id, p) => recordPurchaseMoney(id, p, 'payment'),
+        editPurchasePayment,
+        deletePurchasePayment,
         recordPurchaseRefund: (id, p) => recordPurchaseMoney(id, p, 'refund'),
         createPurchaseReturn,
         editPurchaseReturn,
