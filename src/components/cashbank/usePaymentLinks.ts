@@ -7,6 +7,7 @@ import { useAuth } from '../../context/AuthContext';
 import { useTrade } from '../../context/TradeContext';
 import type { CashEntry, DriverPayment } from '../../types/inventory';
 import { canChangeEntry } from '../../utils/changeWindow';
+import { buildCustomerAccounts, getCustomerKey } from '../trade/customerKhata';
 import { findLinkedPayment, LinkedPayment, StaffLinkedEntry } from './paymentLinkMatch';
 
 export type { LinkedPayment, StaffLinkedEntry } from './paymentLinkMatch';
@@ -16,6 +17,7 @@ const r2 = (n: number) => Math.round(n * 100) / 100;
 export function usePaymentLinks(extra?: {
   staffEntries?: StaffLinkedEntry[];
   driverPayments?: DriverPayment[];
+  cashEntries?: CashEntry[];
 }) {
   const trade = useTrade();
   const { permissions, realUserUid, role } = useAuth();
@@ -24,21 +26,58 @@ export function usePaymentLinks(extra?: {
     findLinkedPayment(entry, {
       sales: trade.sales,
       customerAdvances: trade.customerAdvances,
+      salesReturns: trade.salesReturns,
       purchases: trade.purchases,
       staffEntries: extra?.staffEntries,
       driverPayments: extra?.driverPayments,
+      cashEntries: extra?.cashEntries,
     });
 
   /** Change the payment records to match an edited entry. Throws when locked or disallowed (the entry is then left alone). */
   const applyEdit = async (link: LinkedPayment, change: { date: string; amount: number }) => {
-    for (const { sale, payment } of link.salePayments) {
-      await trade.editSalePayment(sale.id, payment.id, {
-        amount: link.canChangeAmount ? change.amount : payment.amount,
+    if (link.kind === 'customer' && link.salePayments.length > 0) {
+      if (link.canChangeAmount && Math.abs(change.amount - link.covered) > 0.009 && !trade.tradeFullyLoaded) {
+        throw new Error('Still loading customer bills — please try again.');
+      }
+      const first = link.salePayments[0];
+      const accounts = buildCustomerAccounts(
+        trade.sales,
+        trade.salesReturns,
+        trade.customerAdvances,
+        trade.savedCustomers
+      );
+      const custKeyFromSale = getCustomerKey(first.sale.customer);
+      const account =
+        accounts.find((a) => a.sales.some((s) => s.id === first.sale.id)) ||
+        accounts.find((a) => a.key === custKeyFromSale);
+      const candidateSaleIds = account
+        ? account.sales.filter((s) => s.status !== 'cancelled').map((s) => s.id)
+        : [first.sale.id];
+
+      const primaryMode = first.payment.mode || link.advances[0]?.mode || 'cash';
+      const primaryNote = first.payment.note || link.advances[0]?.note || '';
+
+      await trade.editCustomerPaymentGroup({
+        oldSalePayments: link.salePayments.map((x) => ({
+          saleId: x.sale.id,
+          paymentId: x.payment.id,
+        })),
+        oldAdvanceId: link.advances[0]?.id,
+        customer: {
+          key: account?.key || custKeyFromSale,
+          name: account?.name || first.sale.customer.name || 'Customer',
+          phone: account?.phone || first.sale.customer.phone || undefined,
+        },
+        candidateSaleIds,
+        amount: link.canChangeAmount ? change.amount : link.covered,
         date: change.date,
-        mode: payment.mode,
-        note: payment.note,
+        mode: primaryMode,
+        note: primaryNote,
+        groupId: link.groupId,
       });
+      return;
     }
+
     for (const adv of link.advances) {
       await trade.editCustomerAdvance(adv.id, {
         amount: link.canChangeAmount ? change.amount : adv.amount,

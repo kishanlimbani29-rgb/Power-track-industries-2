@@ -19,6 +19,7 @@ import { useAuth } from './AuthContext';
 import { useInventory, removeUndefinedFields } from './InventoryContext';
 import { getItemQuantity } from '../utils/itemResolver';
 import { canChangeEntry } from '../utils/changeWindow';
+import { planCustomerGroupReallocation } from '../utils/customerPaymentRealloc';
 import {
   BatteryCheck,
   CustomerAdvance,
@@ -115,6 +116,18 @@ export interface PaymentInput {
   mode: PaymentMode;
   note?: string;
   /** Links this payment to its Cash & Bank entry (same id as that entry's linkId) */
+  groupId?: string;
+}
+
+export interface EditCustomerPaymentGroupInput {
+  oldSalePayments: { saleId: string; paymentId: string }[];
+  oldAdvanceId?: string;
+  customer: { key: string; name: string; phone?: string };
+  candidateSaleIds: string[];
+  amount: number;
+  date: string;
+  mode: PaymentMode;
+  note?: string;
   groupId?: string;
 }
 
@@ -240,6 +253,9 @@ interface TradeContextType {
   }) => Promise<BatchPaymentResult>;
   editCustomerAdvance: (advanceId: string, p: PaymentInput) => Promise<void>;
   deleteCustomerAdvance: (advanceId: string) => Promise<void>;
+  editCustomerPaymentGroup: (
+    input: EditCustomerPaymentGroupInput
+  ) => Promise<{ oldTotal: number; nextTotal: number; groupId?: string }>;
   applyCustomerAdvanceToSale: (saleId: string, partyKey: string, date: string) => Promise<number>;
   updateCustomerDetails: (
     saleIds: string[],
@@ -1988,6 +2004,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               date: p.date,
               mode: p.mode,
               note: p.note?.trim() || undefined,
+              editedAt: now,
             })
           : x
       );
@@ -2068,6 +2085,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 date: p.date,
                 mode: p.mode,
                 note: p.note?.trim() || undefined,
+                editedAt: now,
               })
             : x
         );
@@ -2639,6 +2657,263 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     } catch (err) {
       if (opId) revertTradeOp(opId);
       throw friendly(err, 'Could not remove advance entry.');
+    }
+  };
+
+  const editCustomerPaymentGroup: TradeContextType['editCustomerPaymentGroup'] = async (input) => {
+    assertOnline();
+    if (!permissions.canEditPayments) throw new Error('Your role is not allowed to edit payments.');
+    const nextAmt = round2(input.amount);
+    if (!(nextAmt > 0)) throw new Error('Enter an amount more than 0.');
+
+    const now = new Date().toISOString();
+    const distinctSaleIds = Array.from(
+      new Set([
+        ...input.oldSalePayments.map((x) => x.saleId),
+        ...input.candidateSaleIds,
+      ])
+    ).filter(Boolean);
+
+    const verifyChangeRights = (
+      salesMap: Map<string, Sale>,
+      adv: CustomerAdvance | null
+    ) => {
+      for (const ref of input.oldSalePayments) {
+        const s = salesMap.get(ref.saleId);
+        const p = s?.payments?.find((x) => x.id === ref.paymentId);
+        if (!s || !p) continue;
+        const chk = canChangeEntry(
+          {
+            createdByUid: p.recordedBy || s.createdBy,
+            createdByName: p.recordedByName || s.createdByName,
+            createdAt: p.recordedAt || p.date || s.createdAt,
+          },
+          realUserUid,
+          permissions,
+          role
+        );
+        if (!chk.allowed) throw new Error(chk.reason || 'Locked: cannot edit this payment.');
+      }
+      if (adv) {
+        const chk = canChangeEntry(
+          {
+            createdByUid: adv.createdBy,
+            createdByName: adv.createdByName,
+            createdAt: adv.createdAt || adv.date,
+          },
+          realUserUid,
+          permissions,
+          role
+        );
+        if (!chk.allowed) throw new Error(chk.reason || 'Locked: cannot edit this payment.');
+      }
+    };
+
+    const newAdvDocId = doc(collection(db, 'customer_advances')).id;
+
+    // Build optimistic preview from loaded state when available
+    const localSalesMap = new Map<string, Sale>();
+    for (const id of distinctSaleIds) {
+      const found = salesRef.current.find((s) => s.id === id);
+      if (found) localSalesMap.set(id, found);
+    }
+    const localOldAdv = input.oldAdvanceId
+      ? customerAdvancesRef.current.find((a) => a.id === input.oldAdvanceId) || null
+      : null;
+
+    let opId: string | null = null;
+    const allOldSalesLocal = input.oldSalePayments.every((ref) => localSalesMap.has(ref.saleId));
+    if (allOldSalesLocal && (!input.oldAdvanceId || localOldAdv)) {
+      verifyChangeRights(localSalesMap, localOldAdv);
+      const optPlan = planCustomerGroupReallocation({
+        oldSalePaymentRefs: input.oldSalePayments,
+        oldAdvance: localOldAdv,
+        salesById: localSalesMap,
+        salesReturns: salesReturnsRef.current,
+        customer: input.customer,
+        newAmount: nextAmt,
+        date: input.date,
+        mode: input.mode,
+        note: input.note,
+        preferredGroupId: input.groupId,
+        actorUid: realUserUid,
+        actorName: realUserName,
+        now,
+      });
+      if (optPlan.advanceOp?.type === 'create' && !permissions.canRecordPayments) {
+        throw new Error('Your role is not allowed to record advance payments.');
+      }
+      if (optPlan.advanceOp?.type === 'delete' && !permissions.canDeletePayments) {
+        throw new Error('Your role is not allowed to remove advance entries.');
+      }
+      if (optPlan.saleUpdates.length + (optPlan.advanceOp ? 1 : 0) > 450) {
+        throw new Error('Too many bills in one save. Please split this into smaller changes.');
+      }
+
+      const salePatches: Record<string, Partial<Sale>> = {};
+      for (const u of optPlan.saleUpdates) {
+        salePatches[u.saleId] = {
+          payments: u.payments,
+          amountPaid: u.amountPaid,
+          paymentStatus: u.paymentStatus,
+          updatedAt: u.updatedAt,
+        };
+      }
+      const addedAdvances: CustomerAdvance[] = [];
+      const advancePatches: Record<string, Partial<CustomerAdvance>> = {};
+      const deletedAdvanceIds: string[] = [];
+      if (optPlan.advanceOp?.type === 'create') {
+        addedAdvances.push({ ...optPlan.advanceOp.advance, id: newAdvDocId });
+      } else if (optPlan.advanceOp?.type === 'update') {
+        advancePatches[optPlan.advanceOp.advanceId] = removeUndefinedFields({
+          amount: optPlan.advanceOp.amount,
+          remaining: optPlan.advanceOp.remaining,
+          mode: optPlan.advanceOp.mode,
+          date: optPlan.advanceOp.date,
+          note: optPlan.advanceOp.note,
+          groupId: optPlan.advanceOp.groupId,
+        });
+      } else if (optPlan.advanceOp?.type === 'delete') {
+        deletedAdvanceIds.push(optPlan.advanceOp.advanceId);
+      }
+
+      opId = `editCustGrp-${Date.now()}`;
+      registerTradeOp({
+        id: opId,
+        salePatches,
+        addedAdvances,
+        advancePatches,
+        deletedAdvanceIds,
+      });
+    }
+
+    try {
+      const committed = await runTransaction(db, async (tx) => {
+        const freshSalesMap = new Map<string, Sale>();
+        if (distinctSaleIds.length > 0) {
+          const snaps = await Promise.all(
+            distinctSaleIds.map((id) => tx.get(doc(db, 'sales', id)))
+          );
+          snaps.forEach((snap, idx) => {
+            if (snap.exists()) {
+              freshSalesMap.set(distinctSaleIds[idx], {
+                ...(snap.data() as Sale),
+                id: snap.id,
+              });
+            }
+          });
+        }
+
+        let freshOldAdv: CustomerAdvance | null = null;
+        if (input.oldAdvanceId) {
+          const advSnap = await tx.get(doc(db, 'customer_advances', input.oldAdvanceId));
+          if (!advSnap.exists()) throw new Error('Advance entry not found.');
+          freshOldAdv = { ...(advSnap.data() as CustomerAdvance), id: advSnap.id };
+        }
+
+        verifyChangeRights(freshSalesMap, freshOldAdv);
+
+        const finalPlan = planCustomerGroupReallocation({
+          oldSalePaymentRefs: input.oldSalePayments,
+          oldAdvance: freshOldAdv,
+          salesById: freshSalesMap,
+          salesReturns: salesReturnsRef.current,
+          customer: input.customer,
+          newAmount: nextAmt,
+          date: input.date,
+          mode: input.mode,
+          note: input.note,
+          preferredGroupId: input.groupId,
+          actorUid: realUserUid,
+          actorName: realUserName,
+          now,
+        });
+
+        if (finalPlan.advanceOp?.type === 'create' && !permissions.canRecordPayments) {
+          throw new Error('Your role is not allowed to record advance payments.');
+        }
+        if (finalPlan.advanceOp?.type === 'delete' && !permissions.canDeletePayments) {
+          throw new Error('Your role is not allowed to remove advance entries.');
+        }
+        if (finalPlan.saleUpdates.length + (finalPlan.advanceOp ? 1 : 0) > 450) {
+          throw new Error('Too many bills in one save. Please split this into smaller changes.');
+        }
+
+        for (const u of finalPlan.saleUpdates) {
+          tx.update(doc(db, 'sales', u.saleId), {
+            payments: u.payments,
+            amountPaid: u.amountPaid,
+            paymentStatus: u.paymentStatus,
+            updatedAt: u.updatedAt,
+          });
+        }
+
+        if (finalPlan.advanceOp?.type === 'create') {
+          const advData = removeUndefinedFields({
+            ...finalPlan.advanceOp.advance,
+            id: newAdvDocId,
+          });
+          tx.set(doc(db, 'customer_advances', newAdvDocId), advData);
+        } else if (finalPlan.advanceOp?.type === 'update') {
+          const op = finalPlan.advanceOp;
+          tx.update(doc(db, 'customer_advances', op.advanceId), {
+            amount: op.amount,
+            remaining: op.remaining,
+            mode: op.mode,
+            date: op.date,
+            note: op.note ? op.note : deleteField(),
+            ...(op.groupId ? { groupId: op.groupId } : {}),
+          });
+        } else if (finalPlan.advanceOp?.type === 'delete') {
+          tx.delete(doc(db, 'customer_advances', finalPlan.advanceOp.advanceId));
+        }
+
+        return finalPlan;
+      });
+
+      if (opId) {
+        const finalSalePatches: Record<string, Partial<Sale>> = {};
+        for (const u of committed.saleUpdates) {
+          finalSalePatches[u.saleId] = {
+            payments: u.payments,
+            amountPaid: u.amountPaid,
+            paymentStatus: u.paymentStatus,
+            updatedAt: u.updatedAt,
+          };
+        }
+        const finalAddedAdvances: CustomerAdvance[] = [];
+        const finalAdvancePatches: Record<string, Partial<CustomerAdvance>> = {};
+        const finalDeletedAdvanceIds: string[] = [];
+        if (committed.advanceOp?.type === 'create') {
+          finalAddedAdvances.push({ ...committed.advanceOp.advance, id: newAdvDocId });
+        } else if (committed.advanceOp?.type === 'update') {
+          finalAdvancePatches[committed.advanceOp.advanceId] = removeUndefinedFields({
+            amount: committed.advanceOp.amount,
+            remaining: committed.advanceOp.remaining,
+            mode: committed.advanceOp.mode,
+            date: committed.advanceOp.date,
+            note: committed.advanceOp.note,
+            groupId: committed.advanceOp.groupId,
+          });
+        } else if (committed.advanceOp?.type === 'delete') {
+          finalDeletedAdvanceIds.push(committed.advanceOp.advanceId);
+        }
+        confirmTradeOp(opId, {
+          salePatches: finalSalePatches,
+          addedAdvances: finalAddedAdvances,
+          advancePatches: finalAdvancePatches,
+          deletedAdvanceIds: finalDeletedAdvanceIds,
+        });
+      }
+
+      return {
+        oldTotal: committed.oldTotal,
+        nextTotal: committed.nextTotal,
+        groupId: committed.groupId,
+      };
+    } catch (err) {
+      if (opId) revertTradeOp(opId);
+      throw friendly(err, 'Could not update payment.');
     }
   };
 
@@ -5834,6 +6109,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         recordBatchCustomerPayments,
         editCustomerAdvance,
         deleteCustomerAdvance,
+        editCustomerPaymentGroup,
         applyCustomerAdvanceToSale,
         updateCustomerDetails,
         createSalesReturn,

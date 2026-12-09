@@ -1414,6 +1414,7 @@ const EntryDialog: React.FC<{ ctx: Ctx; entry: CashEntry; onClose: () => void }>
   const links = usePaymentLinks({
     staffEntries: ctx.staffEntries,
     driverPayments: ctx.driverPayments,
+    cashEntries: ctx.entries,
   });
   const link = links.find(entry);
 
@@ -1493,7 +1494,7 @@ const EntryDialog: React.FC<{ ctx: Ctx; entry: CashEntry; onClose: () => void }>
         <input value={amount} onChange={(e) => setAmount(e.target.value)} disabled={!!link && !link.canChangeAmount} inputMode="decimal" className={`${inputCls} font-mono font-bold text-lg disabled:bg-slate-100 disabled:text-slate-500`} />
         {link && !link.canChangeAmount && (
           <span className="block text-[11px] text-slate-500 mt-1">
-            Amount can&apos;t be changed here because this payment covers multiple records.
+            {link.amountBlockedReason || "Amount can't be changed here because this payment covers multiple records."}
           </span>
         )}
       </label>

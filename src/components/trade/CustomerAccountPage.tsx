@@ -15,8 +15,10 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { useInventory } from '../../context/InventoryContext';
 import { useTrade } from '../../context/TradeContext';
-import { syncCashEntryFromPayment } from '../../hooks/useCashBank';
-import { CustomerAdvance, PartyInfo, PaymentEntry, PaymentMode, Sale } from '../../types/inventory';
+import { syncCashEntryFromPayment, useCashBank } from '../../hooks/useCashBank';
+import { CashAccount, CashEntry, CustomerAdvance, PartyInfo, PaymentEntry, PaymentMode, Sale, SalesReturn } from '../../types/inventory';
+import { checkCustomerGroupAmountEditable } from '../../utils/customerPaymentRealloc';
+import { findLinkedPayment } from '../cashbank/paymentLinkMatch';
 import { CustomerAccount, KhataEntry, getCustomerKey, customerNameKey, customerPhoneKey } from './customerKhata';
 import { CustomerAppCard } from './CustomerAppCard';
 import { formatINR, moneyPosition, round2, todayISODate } from '../../utils/tradeMath';
@@ -186,21 +188,82 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
 }) => {
   const { permissions, role, realUserUid } = useAuth();
   const { showActionToast } = useInventory();
-  // Keep the payment's Cash & Bank entry in step (only when this user can see Cash & Bank)
-  const syncCashBank = async (groupId: string | undefined, change: { date?: string; amountDelta?: number }) => {
-    if (!groupId || !permissions.canManageCashBank) return;
-    const msg = await syncCashEntryFromPayment('customer_payment', groupId, change);
-    if (msg) showActionToast('Payment changed, but Cash & Bank was not updated', msg, 'error');
-  };
+  const canCashBank = Boolean(permissions.canManageCashBank);
+  const { accounts: cashAccounts, entries: cashEntries } = useCashBank(canCashBank);
+
   const {
+    sales,
+    customerAdvances,
+    salesReturns,
     editSalePayment,
     deleteSalePayment,
     editCustomerAdvance,
     deleteCustomerAdvance,
+    editCustomerPaymentGroup,
     updateCustomerDetails,
     loadAllTrade,
     tradeFullyLoaded,
   } = useTrade();
+
+  // Keep the payment's Cash & Bank entry in step (only when this user can see Cash & Bank)
+  const syncCashBank = async (
+    groupId: string | undefined,
+    change: { date?: string; amountDelta?: number; accountId?: string; entryId?: string }
+  ) => {
+    if ((!groupId && !change.entryId) || !canCashBank) return;
+    const msg = await syncCashEntryFromPayment('customer_payment', groupId || '', change);
+    if (msg) showActionToast('Payment changed, but Cash & Bank was not updated', msg, 'error');
+  };
+
+  const findCashEntryForGroup = (
+    salePayments: { sale: Sale; payment: PaymentEntry }[],
+    advance?: CustomerAdvance
+  ): CashEntry | null => {
+    if (!canCashBank || cashEntries.length === 0) return null;
+    const gids = [
+      ...salePayments.map((x) => x.payment.groupId),
+      advance?.groupId,
+    ].filter(Boolean) as string[];
+    const uniqueGid = gids.length > 0 && gids.every((g) => g === gids[0]) ? gids[0] : undefined;
+    if (uniqueGid) {
+      const byId = cashEntries.filter(
+        (e) => e.linkType === 'customer_payment' && e.linkId === uniqueGid
+      );
+      if (byId.length === 1) return byId[0];
+      if (byId.length > 1) return null;
+    }
+
+    // Fallback: link only when a single Cash & Bank entry maps 1:1 to this exact payment group
+    const targetSalePayIds = new Set(salePayments.map((x) => `${x.sale.id}:${x.payment.id}`));
+    const targetAdvId = advance?.id || '';
+    const matchedEntries: CashEntry[] = [];
+    for (const ce of cashEntries) {
+      if (ce.source !== 'payment' || ce.kind !== 'in') continue;
+      const linked = findLinkedPayment(ce, {
+        sales,
+        customerAdvances,
+        salesReturns,
+        cashEntries,
+      });
+      if (!linked || linked.kind !== 'customer') continue;
+      if (linked.advances.length > 1) continue;
+      const linkedAdvId = linked.advances[0]?.id || '';
+      if (linkedAdvId !== targetAdvId) continue;
+      const linkedSalePayIds = new Set(
+        linked.salePayments.map((x) => `${x.sale.id}:${x.payment.id}`)
+      );
+      if (linkedSalePayIds.size !== targetSalePayIds.size) continue;
+      let allMatch = true;
+      for (const k of targetSalePayIds) {
+        if (!linkedSalePayIds.has(k)) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (allMatch) matchedEntries.push(ce);
+    }
+    return matchedEntries.length === 1 ? matchedEntries[0] : null;
+  };
 
   useEffect(() => {
     loadAllTrade();
@@ -777,130 +840,194 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
       )}
 
       {/* Edit one payment that covered several bills and/or an advance */}
-      {editingGroup && (
-        <EditPaymentGroupSheet
-          group={editingGroup}
-          customerName={account.name}
-          onClose={() => setEditingGroup(null)}
-          onSave={async (input) => {
-            const partsCount = editingGroup.salePayments.length + (editingGroup.advance ? 1 : 0);
-            const prevTotal = round2(
-              editingGroup.salePayments.reduce((a, x) => a + (x.payment.amount || 0), 0) +
-                (editingGroup.advance?.amount || 0)
-            );
-            for (const part of editingGroup.salePayments) {
-              await editSalePayment(part.sale.id, part.payment.id, {
-                amount: partsCount === 1 ? input.amount : part.payment.amount,
+      {editingGroup && (() => {
+        const linkedCash = findCashEntryForGroup(editingGroup.salePayments, editingGroup.advance);
+        const gids = [
+          ...editingGroup.salePayments.map((x) => x.payment.groupId),
+          editingGroup.advance?.groupId,
+        ].filter(Boolean) as string[];
+        const existingGid = gids.length > 0 && gids.every((x) => x === gids[0]) ? gids[0] : undefined;
+        return (
+          <EditPaymentGroupSheet
+            group={editingGroup}
+            customerName={account.name}
+            salesReturns={salesReturns}
+            cashAccounts={cashAccounts}
+            linkedCashEntry={linkedCash}
+            onClose={() => setEditingGroup(null)}
+            onSave={async (input) => {
+              const candidateSaleIds = account.sales
+                .filter((s) => s.status !== 'cancelled')
+                .map((s) => s.id);
+              const res = await editCustomerPaymentGroup({
+                oldSalePayments: editingGroup.salePayments.map((x) => ({
+                  saleId: x.sale.id,
+                  paymentId: x.payment.id,
+                })),
+                oldAdvanceId: editingGroup.advance?.id,
+                customer: {
+                  key: account.key,
+                  name: account.name,
+                  phone: account.phone || undefined,
+                },
+                candidateSaleIds,
+                amount: input.amount,
                 date: input.date,
                 mode: input.mode,
                 note: input.note,
+                groupId: existingGid,
               });
-            }
-            if (editingGroup.advance) {
-              await editCustomerAdvance(editingGroup.advance.id, {
-                amount: partsCount === 1 ? input.amount : editingGroup.advance.amount,
+              await syncCashBank(res.groupId || existingGid, {
                 date: input.date,
-                mode: input.mode,
-                note: input.note,
+                amountDelta: round2(res.nextTotal - res.oldTotal),
+                accountId: input.accountId,
+                entryId: linkedCash?.id,
               });
-            }
-            const gids = [
-              ...editingGroup.salePayments.map((x) => x.payment.groupId),
-              editingGroup.advance?.groupId,
-            ];
-            const gid = gids.find(Boolean);
-            if (gid && gids.every((x) => x === gid)) {
-              await syncCashBank(gid, {
-                date: input.date,
-                ...(partsCount === 1 ? { amountDelta: round2(input.amount - prevTotal) } : {}),
-              });
-            }
-            showActionToast('Payment updated', account.name, 'success');
-          }}
-        />
-      )}
+              showActionToast('Payment updated', account.name, 'success');
+            }}
+          />
+        );
+      })()}
 
       {/* Remove one payment that covered several bills and/or an advance */}
-      {removingGroup && (
-        <RemovePaymentGroupSheet
-          group={removingGroup}
-          currentPartyDue={account.balanceDue}
-          onClose={() => setRemovingGroup(null)}
-          onConfirm={async () => {
-            for (const part of removingGroup.salePayments) {
-              await deleteSalePayment(part.sale.id, part.payment.id);
-            }
-            if (removingGroup.advance) {
-              await deleteCustomerAdvance(removingGroup.advance.id);
-            }
-            const totalAmt = round2(
-              removingGroup.salePayments.reduce((a, x) => a + (x.payment.amount || 0), 0) +
-                (removingGroup.advance?.amount || 0)
-            );
-            const gids = [
-              ...removingGroup.salePayments.map((x) => x.payment.groupId),
-              removingGroup.advance?.groupId,
-            ];
-            const gid = gids.find(Boolean);
-            if (gid && gids.every((x) => x === gid)) {
-              await syncCashBank(gid, { amountDelta: -totalAmt });
-            }
-            const summaryLabel =
-              [
-                removingGroup.salePayments.map((p) => p.sale.invoiceNumber).join(', '),
-                removingGroup.advance ? 'Advance' : '',
-              ]
-                .filter(Boolean)
-                .join(' + ') || account.name;
-            showActionToast('Payment removed', summaryLabel, 'success');
-          }}
-        />
-      )}
+      {removingGroup && (() => {
+        const linkedCash = findCashEntryForGroup(removingGroup.salePayments, removingGroup.advance);
+        return (
+          <RemovePaymentGroupSheet
+            group={removingGroup}
+            currentPartyDue={account.balanceDue}
+            onClose={() => setRemovingGroup(null)}
+            onConfirm={async () => {
+              for (const part of removingGroup.salePayments) {
+                await deleteSalePayment(part.sale.id, part.payment.id);
+              }
+              if (removingGroup.advance) {
+                await deleteCustomerAdvance(removingGroup.advance.id);
+              }
+              const totalAmt = round2(
+                removingGroup.salePayments.reduce((a, x) => a + (x.payment.amount || 0), 0) +
+                  (removingGroup.advance?.amount || 0)
+              );
+              const gids = [
+                ...removingGroup.salePayments.map((x) => x.payment.groupId),
+                removingGroup.advance?.groupId,
+              ].filter(Boolean) as string[];
+              const gid = gids.length > 0 && gids.every((x) => x === gids[0]) ? gids[0] : undefined;
+              await syncCashBank(gid, {
+                amountDelta: -totalAmt,
+                entryId: linkedCash?.id,
+              });
+              const summaryLabel =
+                [
+                  removingGroup.salePayments.map((p) => p.sale.invoiceNumber).join(', '),
+                  removingGroup.advance ? 'Advance' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' + ') || account.name;
+              showActionToast('Payment removed', summaryLabel, 'success');
+            }}
+          />
+        );
+      })()}
 
       {/* Edit Payment / Advance Sheet */}
-      {editingTarget && (
-        <EditPaymentEntrySheet
-          target={editingTarget}
-          onClose={() => setEditingTarget(null)}
-          onSave={async (input) => {
-            if (editingTarget.kind === 'sale_payment') {
-              await editSalePayment(editingTarget.sale.id, editingTarget.payment.id, input);
-              await syncCashBank(editingTarget.payment.groupId, {
-                date: input.date,
-                amountDelta: round2(input.amount - editingTarget.payment.amount),
-              });
-              showActionToast('Payment updated', `${editingTarget.sale.invoiceNumber}`, 'success');
-            } else {
-              await editCustomerAdvance(editingTarget.advance.id, input);
-              await syncCashBank(editingTarget.advance.groupId, {
-                date: input.date,
-                amountDelta: round2(input.amount - editingTarget.advance.amount),
-              });
-              showActionToast('Advance updated', `${account.name}`, 'success');
-            }
-          }}
-        />
-      )}
+      {editingTarget && (() => {
+        const linkedCash =
+          editingTarget.kind === 'sale_payment'
+            ? findCashEntryForGroup([{ sale: editingTarget.sale, payment: editingTarget.payment }])
+            : findCashEntryForGroup([], editingTarget.advance);
+        const canMultiAllocate =
+          editingTarget.kind === 'sale_payment' &&
+          (Boolean(editingTarget.payment.groupId) || Boolean(linkedCash));
+        return (
+          <EditPaymentEntrySheet
+            target={editingTarget}
+            salesReturns={salesReturns}
+            cashAccounts={cashAccounts}
+            linkedCashEntry={linkedCash}
+            canMultiAllocate={canMultiAllocate}
+            onClose={() => setEditingTarget(null)}
+            onSave={async (input) => {
+              if (editingTarget.kind === 'sale_payment' && canMultiAllocate) {
+                const candidateSaleIds = account.sales
+                  .filter((s) => s.status !== 'cancelled')
+                  .map((s) => s.id);
+                const res = await editCustomerPaymentGroup({
+                  oldSalePayments: [{ saleId: editingTarget.sale.id, paymentId: editingTarget.payment.id }],
+                  customer: {
+                    key: account.key,
+                    name: account.name,
+                    phone: account.phone || undefined,
+                  },
+                  candidateSaleIds,
+                  amount: input.amount,
+                  date: input.date,
+                  mode: input.mode,
+                  note: input.note,
+                  groupId: editingTarget.payment.groupId,
+                });
+                await syncCashBank(res.groupId || editingTarget.payment.groupId, {
+                  date: input.date,
+                  amountDelta: round2(res.nextTotal - res.oldTotal),
+                  accountId: input.accountId,
+                  entryId: linkedCash?.id,
+                });
+                showActionToast('Payment updated', account.name, 'success');
+              } else if (editingTarget.kind === 'sale_payment') {
+                await editSalePayment(editingTarget.sale.id, editingTarget.payment.id, input);
+                await syncCashBank(editingTarget.payment.groupId, {
+                  date: input.date,
+                  amountDelta: round2(input.amount - editingTarget.payment.amount),
+                  accountId: input.accountId,
+                  entryId: linkedCash?.id,
+                });
+                showActionToast('Payment updated', `${editingTarget.sale.invoiceNumber}`, 'success');
+              } else {
+                await editCustomerAdvance(editingTarget.advance.id, input);
+                await syncCashBank(editingTarget.advance.groupId, {
+                  date: input.date,
+                  amountDelta: round2(input.amount - editingTarget.advance.amount),
+                  accountId: input.accountId,
+                  entryId: linkedCash?.id,
+                });
+                showActionToast('Advance updated', `${account.name}`, 'success');
+              }
+            }}
+          />
+        );
+      })()}
 
       {/* Remove Payment / Advance Confirm Sheet */}
-      {removingTarget && (
-        <RemovePaymentConfirmSheet
-          target={removingTarget}
-          currentPartyDue={account.balanceDue}
-          onClose={() => setRemovingTarget(null)}
-          onConfirm={async () => {
-            if (removingTarget.kind === 'sale_payment') {
-              await deleteSalePayment(removingTarget.sale.id, removingTarget.payment.id);
-              await syncCashBank(removingTarget.payment.groupId, { amountDelta: -round2(removingTarget.payment.amount) });
-              showActionToast('Payment removed', `${removingTarget.sale.invoiceNumber}`, 'success');
-            } else {
-              await deleteCustomerAdvance(removingTarget.advance.id);
-              await syncCashBank(removingTarget.advance.groupId, { amountDelta: -round2(removingTarget.advance.amount) });
-              showActionToast('Advance removed', `${account.name}`, 'success');
-            }
-          }}
-        />
-      )}
+      {removingTarget && (() => {
+        const linkedCash =
+          removingTarget.kind === 'sale_payment'
+            ? findCashEntryForGroup([{ sale: removingTarget.sale, payment: removingTarget.payment }])
+            : findCashEntryForGroup([], removingTarget.advance);
+        return (
+          <RemovePaymentConfirmSheet
+            target={removingTarget}
+            currentPartyDue={account.balanceDue}
+            onClose={() => setRemovingTarget(null)}
+            onConfirm={async () => {
+              if (removingTarget.kind === 'sale_payment') {
+                await deleteSalePayment(removingTarget.sale.id, removingTarget.payment.id);
+                await syncCashBank(removingTarget.payment.groupId, {
+                  amountDelta: -round2(removingTarget.payment.amount),
+                  entryId: linkedCash?.id,
+                });
+                showActionToast('Payment removed', `${removingTarget.sale.invoiceNumber}`, 'success');
+              } else {
+                await deleteCustomerAdvance(removingTarget.advance.id);
+                await syncCashBank(removingTarget.advance.groupId, {
+                  amountDelta: -round2(removingTarget.advance.amount),
+                  entryId: linkedCash?.id,
+                });
+                showActionToast('Advance removed', `${account.name}`, 'success');
+              }
+            }}
+          />
+        );
+      })()}
     </div>
   );
 };
@@ -1000,24 +1127,68 @@ const EditCustomerSheet: React.FC<{
   );
 };
 
+function pickAccountForMode(
+  nextMode: PaymentMode,
+  currentAccountId: string,
+  cashAccounts: CashAccount[]
+): string {
+  if (cashAccounts.length === 0) return currentAccountId;
+  const wantCash = nextMode === 'cash';
+  const matching = cashAccounts.filter((a) => (wantCash ? a.type === 'cash' : a.type !== 'cash'));
+  if (matching.length === 0) return currentAccountId;
+  if (matching.length === 1 || !matching.some((a) => a.id === currentAccountId)) {
+    return matching[0].id;
+  }
+  return currentAccountId;
+}
+
 const EditPaymentEntrySheet: React.FC<{
   target: PaymentTarget;
+  salesReturns: SalesReturn[];
+  cashAccounts: CashAccount[];
+  linkedCashEntry: CashEntry | null;
+  canMultiAllocate: boolean;
   onClose: () => void;
-  onSave: (p: { amount: number; mode: PaymentMode; date: string; note: string }) => Promise<void>;
-}> = ({ target, onClose, onSave }) => {
+  onSave: (p: {
+    amount: number;
+    mode: PaymentMode;
+    date: string;
+    note: string;
+    accountId?: string;
+  }) => Promise<void>;
+}> = ({
+  target,
+  salesReturns,
+  cashAccounts,
+  linkedCashEntry,
+  canMultiAllocate,
+  onClose,
+  onSave,
+}) => {
   const [amount, setAmount] = useState(String(target.amount));
   const [mode, setMode] = useState<PaymentMode>(
     EDIT_PAYMENT_MODES.some((m) => m.id === target.mode) ? target.mode : 'cash'
   );
+  const [accountId, setAccountId] = useState(linkedCashEntry?.accountId || '');
   const [date, setDate] = useState(target.date || todayISODate());
   const [note, setNote] = useState(target.note || '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const isSalePay = target.kind === 'sale_payment';
-  const maxForInvoice = isSalePay
-    ? Math.max(0, round2(moneyPosition(target.sale).balance + target.payment.amount))
-    : Infinity;
+  const editCheck = isSalePay
+    ? checkCustomerGroupAmountEditable({
+        salePayments: [{ sale: target.sale, payment: target.payment }],
+        advances: [],
+        salesReturns,
+      })
+    : { editable: true };
+  const canEditAmount = isSalePay ? editCheck.editable : true;
+
+  const maxForInvoice =
+    isSalePay && !canMultiAllocate
+      ? Math.max(0, round2(moneyPosition(target.sale).balance + target.payment.amount))
+      : Infinity;
   const usedAdvance =
     target.kind === 'advance'
       ? round2((target.advance.uses || []).reduce((a, u) => a + (u.amount || 0), 0))
@@ -1027,22 +1198,33 @@ const EditPaymentEntrySheet: React.FC<{
       ? Array.from(new Set((target.advance.uses || []).map((u) => u.invoiceNumber))).join(', ')
       : '';
 
+  const showAccountSelect = Boolean(linkedCashEntry && cashAccounts.length > 0);
+
+  const handleModeSelect = (nextMode: PaymentMode) => {
+    setMode(nextMode);
+    if (showAccountSelect) {
+      setAccountId((prev) => pickAccountForMode(nextMode, prev, cashAccounts));
+    }
+  };
+
   const submit = async () => {
     setError(null);
-    const num = round2(Number(amount));
-    if (!(num > 0)) {
-      setError('Enter an amount more than 0.');
-      return;
-    }
-    if (isSalePay && num > maxForInvoice + 0.009) {
-      setError(`Max ${fmtCompactMoney(maxForInvoice)} for ${target.sale.invoiceNumber}`);
-      return;
-    }
-    if (target.kind === 'advance' && num < usedAdvance - 0.009) {
-      setError(
-        `${fmtCompactMoney(usedAdvance)} already used on ${usedInvoicesLabel || 'invoices'}`
-      );
-      return;
+    const num = canEditAmount ? round2(Number(amount)) : target.amount;
+    if (canEditAmount) {
+      if (!(num > 0)) {
+        setError('Enter an amount more than 0.');
+        return;
+      }
+      if (isSalePay && !canMultiAllocate && num > maxForInvoice + 0.009) {
+        setError(`Max ${fmtCompactMoney(maxForInvoice)} for ${target.sale.invoiceNumber}`);
+        return;
+      }
+      if (target.kind === 'advance' && num < usedAdvance - 0.009) {
+        setError(
+          `${fmtCompactMoney(usedAdvance)} already used on ${usedInvoicesLabel || 'invoices'}`
+        );
+        return;
+      }
     }
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setError('No internet connection — nothing was saved. Please try again.');
@@ -1050,7 +1232,13 @@ const EditPaymentEntrySheet: React.FC<{
     }
     setBusy(true);
     try {
-      await onSave({ amount: num, mode, date: date || todayISODate(), note });
+      await onSave({
+        amount: num,
+        mode,
+        date: date || todayISODate(),
+        note,
+        accountId: showAccountSelect ? accountId : undefined,
+      });
       onClose();
     } catch (e: any) {
       setError(e?.message || 'Could not update payment.');
@@ -1068,7 +1256,11 @@ const EditPaymentEntrySheet: React.FC<{
       title={isSalePay ? 'Edit payment' : 'Edit advance payment'}
       subtitle={
         isSalePay
-          ? `${target.sale.invoiceNumber} · ${target.sale.customer.name}`
+          ? canMultiAllocate
+            ? [`Payment ${fmtCompactMoney(target.amount)}`, target.sale.customer.name]
+                .filter(Boolean)
+                .join(' · ')
+            : `${target.sale.invoiceNumber} · ${target.sale.customer.name}`
           : target.advance.partyName
       }
       footer={
@@ -1077,11 +1269,12 @@ const EditPaymentEntrySheet: React.FC<{
         </PrimaryButton>
       }
     >
-      {isSalePay ? (
+      {isSalePay && !canMultiAllocate ? (
         <InfoBox>
-          Max for {target.sale.invoiceNumber}: <b>{formatINR(maxForInvoice, maxForInvoice % 1 !== 0)}</b>
+          Max for {target.sale.invoiceNumber}:{' '}
+          <b>{formatINR(maxForInvoice, maxForInvoice % 1 !== 0)}</b>
         </InfoBox>
-      ) : usedAdvance > 0.009 ? (
+      ) : target.kind === 'advance' && usedAdvance > 0.009 ? (
         <InfoBox>
           Minimum <b>{formatINR(usedAdvance, usedAdvance % 1 !== 0)}</b> (already used on{' '}
           <b>{usedInvoicesLabel || 'invoices'}</b>)
@@ -1095,13 +1288,14 @@ const EditPaymentEntrySheet: React.FC<{
             inputMode="decimal"
             min="0"
             step="any"
+            disabled={!canEditAmount}
             value={amount}
             onChange={(e) => {
               setAmount(e.target.value);
               setError(null);
             }}
-            className={inputCls}
-            autoFocus
+            className={`${inputCls} disabled:bg-slate-100 disabled:text-slate-500`}
+            autoFocus={canEditAmount}
           />
         </Field>
         <Field label="Date">
@@ -1113,6 +1307,9 @@ const EditPaymentEntrySheet: React.FC<{
           />
         </Field>
       </div>
+      {!canEditAmount && editCheck.reason && (
+        <p className="text-[11px] text-slate-500 -mt-1">{editCheck.reason}</p>
+      )}
 
       <Field label="Paid by">
         <div className="grid grid-cols-4 gap-1.5">
@@ -1120,7 +1317,7 @@ const EditPaymentEntrySheet: React.FC<{
             <button
               key={m.id}
               type="button"
-              onClick={() => setMode(m.id)}
+              onClick={() => handleModeSelect(m.id)}
               className={`py-2 rounded-lg text-xs font-bold border cursor-pointer transition ${
                 mode === m.id
                   ? 'bg-slate-900 text-white border-slate-900'
@@ -1132,6 +1329,22 @@ const EditPaymentEntrySheet: React.FC<{
           ))}
         </div>
       </Field>
+
+      {showAccountSelect && (
+        <Field label="Account">
+          <select
+            value={accountId}
+            onChange={(e) => setAccountId(e.target.value)}
+            className={inputCls}
+          >
+            {cashAccounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name}
+              </option>
+            ))}
+          </select>
+        </Field>
+      )}
 
       <Field label="Note">
         <input
@@ -1151,11 +1364,33 @@ const EditPaymentEntrySheet: React.FC<{
 const EditPaymentGroupSheet: React.FC<{
   group: PaymentGroupPayload;
   customerName: string;
+  salesReturns: SalesReturn[];
+  cashAccounts: CashAccount[];
+  linkedCashEntry: CashEntry | null;
   onClose: () => void;
-  onSave: (p: { amount: number; mode: PaymentMode; date: string; note: string }) => Promise<void>;
-}> = ({ group, customerName, onClose, onSave }) => {
-  const partsCount = group.salePayments.length + (group.advance ? 1 : 0);
-  const canEditAmount = partsCount === 1;
+  onSave: (p: {
+    amount: number;
+    mode: PaymentMode;
+    date: string;
+    note: string;
+    accountId?: string;
+  }) => Promise<void>;
+}> = ({
+  group,
+  customerName,
+  salesReturns,
+  cashAccounts,
+  linkedCashEntry,
+  onClose,
+  onSave,
+}) => {
+  const editCheck = checkCustomerGroupAmountEditable({
+    salePayments: group.salePayments,
+    advances: group.advance ? [group.advance] : [],
+    salesReturns,
+  });
+  const canEditAmount = editCheck.editable;
+
   const totalAmt = round2(
     group.salePayments.reduce((a, p) => a + (p.payment.amount || 0), 0) + (group.advance?.amount || 0)
   );
@@ -1171,45 +1406,27 @@ const EditPaymentGroupSheet: React.FC<{
   const [mode, setMode] = useState<PaymentMode>(
     EDIT_PAYMENT_MODES.some((m) => m.id === firstMode) ? firstMode : 'cash'
   );
+  const [accountId, setAccountId] = useState(linkedCashEntry?.accountId || '');
   const [date, setDate] = useState(firstDate || todayISODate());
   const [note, setNote] = useState(firstNote);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const singleSale = partsCount === 1 && group.salePayments.length === 1 ? group.salePayments[0] : null;
-  const maxForInvoice = singleSale
-    ? Math.max(0, round2(moneyPosition(singleSale.sale).balance + singleSale.payment.amount))
-    : Infinity;
-  const usedAdvance = group.advance
-    ? round2((group.advance.uses || []).reduce((a, u) => a + (u.amount || 0), 0))
-    : 0;
-  const usedInvoicesLabel = group.advance
-    ? Array.from(new Set((group.advance.uses || []).map((u) => u.invoiceNumber))).join(', ')
-    : '';
+  const showAccountSelect = Boolean(linkedCashEntry && cashAccounts.length > 0);
 
-  const whereText = [
-    group.salePayments.map((p) => p.sale.invoiceNumber).filter(Boolean).join(', '),
-    group.advance ? `${fmtCompactMoney(group.advance.amount)} advance` : '',
-  ]
-    .filter(Boolean)
-    .join(' + ');
+  const handleModeSelect = (nextMode: PaymentMode) => {
+    setMode(nextMode);
+    if (showAccountSelect) {
+      setAccountId((prev) => pickAccountForMode(nextMode, prev, cashAccounts));
+    }
+  };
 
   const submit = async () => {
     setError(null);
     const num = canEditAmount ? round2(Number(amount)) : totalAmt;
-    if (canEditAmount) {
-      if (!(num > 0)) {
-        setError('Enter an amount more than 0.');
-        return;
-      }
-      if (singleSale && num > maxForInvoice + 0.009) {
-        setError(`Max ${fmtCompactMoney(maxForInvoice)} for ${singleSale.sale.invoiceNumber}`);
-        return;
-      }
-      if (partsCount === 1 && group.advance && num < usedAdvance - 0.009) {
-        setError(`${fmtCompactMoney(usedAdvance)} already used on ${usedInvoicesLabel || 'invoices'}`);
-        return;
-      }
+    if (canEditAmount && !(num > 0)) {
+      setError('Enter an amount more than 0.');
+      return;
     }
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setError('No internet connection — nothing was saved. Please try again.');
@@ -1217,7 +1434,13 @@ const EditPaymentGroupSheet: React.FC<{
     }
     setBusy(true);
     try {
-      await onSave({ amount: num, mode, date: date || todayISODate(), note });
+      await onSave({
+        amount: num,
+        mode,
+        date: date || todayISODate(),
+        note,
+        accountId: showAccountSelect ? accountId : undefined,
+      });
       onClose();
     } catch (e: any) {
       setError(e?.message || 'Could not update payment.');
@@ -1233,7 +1456,7 @@ const EditPaymentGroupSheet: React.FC<{
       tone="emerald"
       icon={CheckCircle2}
       title="Edit payment"
-      subtitle={[whereText, customerName].filter(Boolean).join(' · ')}
+      subtitle={[`Payment ${fmtCompactMoney(totalAmt)}`, customerName].filter(Boolean).join(' · ')}
       footer={
         <PrimaryButton tone="emerald" busy={busy} onClick={submit}>
           Save changes
@@ -1255,11 +1478,6 @@ const EditPaymentGroupSheet: React.FC<{
             }}
             className={`${inputCls} disabled:bg-slate-100 disabled:text-slate-500`}
           />
-          {!canEditAmount && (
-            <div className="text-[11px] text-slate-500 mt-1">
-              Amount cannot be changed when split across multiple parts.
-            </div>
-          )}
         </Field>
         <Field label="Date">
           <input
@@ -1270,6 +1488,9 @@ const EditPaymentGroupSheet: React.FC<{
           />
         </Field>
       </div>
+      {!canEditAmount && editCheck.reason && (
+        <p className="text-[11px] text-slate-500 -mt-1">{editCheck.reason}</p>
+      )}
 
       <Field label="Paid by">
         <div className="grid grid-cols-4 gap-1.5">
@@ -1277,7 +1498,7 @@ const EditPaymentGroupSheet: React.FC<{
             <button
               key={m.id}
               type="button"
-              onClick={() => setMode(m.id)}
+              onClick={() => handleModeSelect(m.id)}
               className={`py-2 rounded-lg text-xs font-bold border cursor-pointer transition ${
                 mode === m.id
                   ? 'bg-slate-900 text-white border-slate-900'
@@ -1289,6 +1510,22 @@ const EditPaymentGroupSheet: React.FC<{
           ))}
         </div>
       </Field>
+
+      {showAccountSelect && (
+        <Field label="Account">
+          <select
+            value={accountId}
+            onChange={(e) => setAccountId(e.target.value)}
+            className={inputCls}
+          >
+            {cashAccounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name}
+              </option>
+            ))}
+          </select>
+        </Field>
+      )}
 
       <Field label="Note">
         <input

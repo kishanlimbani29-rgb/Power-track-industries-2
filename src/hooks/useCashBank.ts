@@ -4,7 +4,7 @@
 // Firestore rules still guard who may write and what the data looks like.
 
 import { useEffect, useState } from 'react';
-import { collection, deleteDoc, doc, getDocs, onSnapshot, query, serverTimestamp, where, writeBatch } from 'firebase/firestore';
+import { collection, deleteDoc, doc, getDoc, getDocs, onSnapshot, query, serverTimestamp, where, writeBatch } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import type { CashAccount, CashAccountType, CashEntry, CashEntrySource } from '../types/inventory';
 
@@ -348,17 +348,28 @@ export async function findLinkedCashEntries(linkType: MirrorLine['linkType'], li
 export async function syncCashEntryFromPayment(
   linkType: MirrorLine['linkType'],
   linkId: string,
-  change: { date?: string; amountDelta?: number }
+  change: { date?: string; amountDelta?: number; accountId?: string; entryId?: string }
 ): Promise<string | null> {
   try {
     assertOnline();
-    const entries = await findLinkedCashEntries(linkType, linkId);
+    let entries = linkId ? await findLinkedCashEntries(linkType, linkId) : [];
+    if (entries.length === 0 && change.entryId) {
+      const snap = await getDoc(doc(db, 'cash_entries', change.entryId));
+      if (snap.exists()) {
+        entries = [{ ...(snap.data() as Record<string, unknown>), id: snap.id } as unknown as CashEntry];
+      }
+    }
     for (const e of entries) {
       const nextAmount = round2c((e.amount || 0) + (change.amountDelta || 0));
       if (nextAmount <= 0.009) {
         await deleteCashEntry(e);
       } else {
-        await updateCashEntry(e, { amount: nextAmount, date: change.date || e.date, note: e.note || '', accountId: e.accountId });
+        await updateCashEntry(e, {
+          amount: nextAmount,
+          date: change.date || e.date,
+          note: e.note || '',
+          accountId: change.accountId || e.accountId,
+        });
       }
     }
     return null;

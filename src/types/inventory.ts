@@ -618,6 +618,7 @@ export interface PaymentEntry {
   recordedBy: string;
   recordedByName?: string;
   recordedAt: string;
+  editedAt?: string;
 }
 
 export interface CustomerAdvanceUse {

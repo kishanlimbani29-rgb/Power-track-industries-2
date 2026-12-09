@@ -9,9 +9,14 @@ import {
   interestMismatch,
   interestPeriod,
 } from '../src/utils/cashBankUtils';
-import type { CashAccount, CashEntry, CustomerAdvance, DriverPayment, Purchase, Sale } from '../src/types/inventory';
+import type { CashAccount, CashEntry, CustomerAdvance, DriverPayment, Purchase, Sale, SalesReturn } from '../src/types/inventory';
 import { buildCustomerAccounts } from '../src/components/trade/customerKhata';
 import { findLinkedPayment, StaffLinkedEntry } from '../src/components/cashbank/paymentLinkMatch';
+import {
+  BILL_CHANGED_BLOCK_MSG,
+  checkCustomerGroupAmountEditable,
+  planCustomerGroupReallocation,
+} from '../src/utils/customerPaymentRealloc';
 
 const acct = (over: Partial<CashAccount>): CashAccount => ({
   id: 'a1', name: 'Cash in hand', type: 'cash', subtitle: '', openingBalance: 0,
@@ -276,6 +281,8 @@ test('customer khata merges bill payment + advance sharing groupId into one row 
 test('findLinkedPayment resolves customer, supplier, staff, driver by linkId and fallback safely', () => {
   const gid = 'g-cust-1';
   const sale = mkSale({
+    amountPaid: 23100,
+    paymentStatus: 'paid',
     payments: [{ id: 'p1', amount: 23100, date: '2026-12-01', mode: 'cash', groupId: gid, recordedBy: 'u1', recordedAt: '2026-12-01T10:00:00.000Z' }],
   });
   const adv = mkAdv({ id: 'adv1', amount: 26900, remaining: 26900, groupId: gid });
@@ -287,7 +294,7 @@ test('findLinkedPayment resolves customer, supplier, staff, driver by linkId and
   assert.equal(custLink?.parts, 2);
   assert.equal(custLink?.covered, 50000);
   assert.equal(custLink?.canChangeDate, true);
-  assert.equal(custLink?.canChangeAmount, false);
+  assert.equal(custLink?.canChangeAmount, true);
   assert.equal(custLink?.canDelete, true);
 
   // Single-part supplier link -> canChangeAmount is true
@@ -344,4 +351,332 @@ test('findLinkedPayment resolves customer, supplier, staff, driver by linkId and
     { sales: [legacySale, dupSale] }
   );
   assert.equal(fbAmbig, null);
+});
+
+test('Rule A: duplicate Cash & Bank entries matching same payment are never fallback-linked', () => {
+  const legacySale = mkSale({
+    id: 's-fb-1',
+    payments: [{ id: 'p-fb-1', amount: 12000, date: '2026-12-06', mode: 'cash', recordedBy: 'u1', recordedAt: '2026-12-06T10:00:00.000Z' }],
+  });
+  const e1 = entry({ id: 'cb1', source: 'payment', kind: 'in', amount: 12000, title: 'Abdul bhai', date: '2026-12-06' });
+  const e2 = entry({ id: 'cb2', source: 'payment', kind: 'in', amount: 12000, title: '  abdul   bhai ', date: '2026-12-06' });
+
+  // Two matching Cash & Bank entries -> neither is treated as linked
+  assert.equal(
+    findLinkedPayment(e1, { sales: [legacySale], cashEntries: [e1, e2] }),
+    null
+  );
+  assert.equal(
+    findLinkedPayment(e2, { sales: [legacySale], cashEntries: [e1, e2] }),
+    null
+  );
+
+  // When only one Cash & Bank entry exists and matches one payment -> linked
+  const single = findLinkedPayment(e1, { sales: [legacySale], cashEntries: [e1] });
+  assert.equal(single?.kind, 'customer');
+  assert.equal(single?.parts, 1);
+  assert.equal(single?.canChangeAmount, true);
+
+  // Same duplicate safety rule for supplier payments
+  const legacyPo = mkPurchase({
+    id: 'po-fb-1',
+    payments: [{ id: 'pp-fb-1', amount: 9000, date: '2026-12-06', mode: 'bank', recordedBy: 'u1', recordedAt: '2026-12-06T10:00:00.000Z' }],
+  });
+  const se1 = entry({ id: 'cb-s1', source: 'payment', kind: 'out', amount: 9000, title: 'Raza Traders', date: '2026-12-06' });
+  const se2 = entry({ id: 'cb-s2', source: 'payment', kind: 'out', amount: 9000, title: 'raza traders', date: '2026-12-06' });
+  assert.equal(findLinkedPayment(se1, { purchases: [legacyPo], cashEntries: [se1, se2] }), null);
+  assert.equal(findLinkedPayment(se2, { purchases: [legacyPo], cashEntries: [se1, se2] }), null);
+  assert.equal(findLinkedPayment(se1, { purchases: [legacyPo], cashEntries: [se1] })?.kind, 'supplier');
+});
+
+function applyPlan(
+  sales: Sale[],
+  advances: CustomerAdvance[],
+  plan: ReturnType<typeof planCustomerGroupReallocation>
+): { sales: Sale[]; advances: CustomerAdvance[] } {
+  const nextSales = sales.map((s) => {
+    const upd = plan.saleUpdates.find((u) => u.saleId === s.id);
+    return upd
+      ? {
+          ...s,
+          payments: upd.payments,
+          amountPaid: upd.amountPaid,
+          paymentStatus: upd.paymentStatus,
+          updatedAt: upd.updatedAt,
+        }
+      : s;
+  });
+  let nextAdvances = [...advances];
+  if (plan.advanceOp?.type === 'create') {
+    nextAdvances.push(plan.advanceOp.advance);
+  } else if (plan.advanceOp?.type === 'update') {
+    const op = plan.advanceOp;
+    nextAdvances = nextAdvances.map((a) =>
+      a.id === op.advanceId
+        ? { ...a, amount: op.amount, remaining: op.remaining, mode: op.mode, date: op.date, note: op.note, groupId: op.groupId }
+        : a
+    );
+  } else if (plan.advanceOp?.type === 'delete') {
+    const delId = plan.advanceOp.advanceId;
+    nextAdvances = nextAdvances.filter((a) => a.id !== delId);
+  }
+  return { sales: nextSales, advances: nextAdvances };
+}
+
+test('Rule B: multi-part customer payment reallocation (increase, decrease, below advance) preserves exact balance', () => {
+  const gid = 'grp-multi-1';
+  const recAt = '2026-12-01T10:00:00.000Z';
+  const s1 = mkSale({
+    id: 's1',
+    invoiceNumber: 'INV-001',
+    grandTotal: 10000,
+    amountPaid: 10000,
+    paymentStatus: 'paid',
+    createdAt: '2026-11-10T10:00:00.000Z',
+    updatedAt: recAt,
+    payments: [{ id: 'p1', amount: 10000, date: '2026-12-01', mode: 'cash', groupId: gid, recordedBy: 'u1', recordedAt: recAt }],
+  });
+  const s2 = mkSale({
+    id: 's2',
+    invoiceNumber: 'INV-002',
+    grandTotal: 13100,
+    amountPaid: 13100,
+    paymentStatus: 'paid',
+    createdAt: '2026-11-20T10:00:00.000Z',
+    updatedAt: recAt,
+    payments: [{ id: 'p2', amount: 13100, date: '2026-12-01', mode: 'cash', groupId: gid, recordedBy: 'u1', recordedAt: recAt }],
+  });
+  // Newer unpaid bill added after the payment
+  const s3 = mkSale({
+    id: 's3',
+    invoiceNumber: 'INV-003',
+    grandTotal: 8000,
+    amountPaid: 0,
+    paymentStatus: 'unpaid',
+    createdAt: '2026-12-03T10:00:00.000Z',
+    updatedAt: '2026-12-03T10:00:00.000Z',
+    payments: [],
+  });
+  const adv = mkAdv({ id: 'adv1', amount: 26900, remaining: 26900, date: '2026-12-01', groupId: gid });
+  const oldTotal = 50000;
+  const oldBal = buildCustomerAccounts([s1, s2, s3], [], [adv])[0].balanceDue;
+  assert.equal(oldBal, -18900); // +8000 (INV-003) - 26900 advance
+
+  // 1) Increase 50,000 -> 65,000: clears INV-003 (8,000) + leaves 33,900 advance
+  const incPlan = planCustomerGroupReallocation({
+    oldSalePaymentRefs: [
+      { saleId: 's1', paymentId: 'p1' },
+      { saleId: 's2', paymentId: 'p2' },
+    ],
+    oldAdvance: adv,
+    salesById: new Map([['s1', s1], ['s2', s2], ['s3', s3]]),
+    customer: { key: 'phone:9876543210', name: 'Abdul bhai', phone: '9876543210' },
+    newAmount: 65000,
+    date: '2026-12-01',
+    mode: 'cash',
+    actorUid: 'u1',
+    actorName: 'Test',
+    now: '2026-12-05T10:00:00.000Z',
+  });
+  const incState = applyPlan([s1, s2, s3], [adv], incPlan);
+  const incAcc = buildCustomerAccounts(incState.sales, [], incState.advances)[0];
+  assert.equal(incAcc.balanceDue, oldBal + oldTotal - 65000);
+  assert.equal(incState.sales.find((s) => s.id === 's3')?.paymentStatus, 'paid');
+  assert.equal(incState.advances[0].amount, 33900);
+  assert.equal(incAcc.khataRows.filter((r) => r.kind === 'payment').length, 1);
+
+  // 2) Decrease 50,000 -> 35,000 (still above bills): shrinks advance 26,900 -> 11,900
+  const decAdvPlan = planCustomerGroupReallocation({
+    oldSalePaymentRefs: [
+      { saleId: 's1', paymentId: 'p1' },
+      { saleId: 's2', paymentId: 'p2' },
+    ],
+    oldAdvance: adv,
+    salesById: new Map([['s1', s1], ['s2', s2], ['s3', s3]]),
+    customer: { key: 'phone:9876543210', name: 'Abdul bhai', phone: '9876543210' },
+    newAmount: 35000,
+    date: '2026-12-01',
+    mode: 'cash',
+    actorUid: 'u1',
+    actorName: 'Test',
+    now: '2026-12-05T10:00:00.000Z',
+  });
+  const decAdvState = applyPlan([s1, s2, s3], [adv], decAdvPlan);
+  const decAdvAcc = buildCustomerAccounts(decAdvState.sales, [], decAdvState.advances)[0];
+  assert.equal(decAdvAcc.balanceDue, oldBal + oldTotal - 35000);
+  assert.equal(decAdvState.advances[0].amount, 3900); // s1(10k)+s2(13.1k)+s3(8k)=31.1k paid, 3.9k adv left
+
+  // 3) Decrease below advance: 50,000 -> 15,000 deletes advance, keeps s1 paid (10k), reduces newest bill payment s2 (5k)
+  const decBelowPlan = planCustomerGroupReallocation({
+    oldSalePaymentRefs: [
+      { saleId: 's1', paymentId: 'p1' },
+      { saleId: 's2', paymentId: 'p2' },
+    ],
+    oldAdvance: adv,
+    salesById: new Map([['s1', s1], ['s2', s2], ['s3', s3]]),
+    customer: { key: 'phone:9876543210', name: 'Abdul bhai', phone: '9876543210' },
+    newAmount: 15000,
+    date: '2026-12-01',
+    mode: 'cash',
+    actorUid: 'u1',
+    actorName: 'Test',
+    now: '2026-12-05T10:00:00.000Z',
+  });
+  assert.equal(decBelowPlan.advanceOp?.type, 'delete');
+  const decBelowState = applyPlan([s1, s2, s3], [adv], decBelowPlan);
+  const decBelowAcc = buildCustomerAccounts(decBelowState.sales, [], decBelowState.advances)[0];
+  assert.equal(decBelowAcc.balanceDue, oldBal + oldTotal - 15000);
+  assert.equal(decBelowState.advances.length, 0);
+  assert.equal(decBelowState.sales.find((s) => s.id === 's1')?.amountPaid, 10000);
+  assert.equal(decBelowState.sales.find((s) => s.id === 's2')?.amountPaid, 5000);
+  assert.equal(decBelowState.sales.find((s) => s.id === 's2')?.paymentStatus, 'partly_paid');
+  assert.equal(decBelowState.sales.find((s) => s.id === 's3')?.amountPaid, 0);
+});
+
+test('Rule B: blocks amount edit if bill changed after payment, while allowing date/note edits and subsequent amount edits', () => {
+  const recAt = '2026-12-01T10:00:00.000Z';
+  const pay: Sale['payments'][number] = {
+    id: 'p1',
+    amount: 23100,
+    date: '2026-12-01',
+    mode: 'cash',
+    groupId: 'gid-1',
+    recordedBy: 'u1',
+    recordedAt: recAt,
+  };
+  const adv = mkAdv({ id: 'adv1', amount: 26900, remaining: 26900, groupId: 'gid-1' });
+
+  // Clean bill (updatedAt == recordedAt) -> editable
+  const cleanSale = mkSale({ id: 's1', amountPaid: 23100, paymentStatus: 'paid', updatedAt: recAt, payments: [pay] });
+  assert.equal(
+    checkCustomerGroupAmountEditable({ salePayments: [{ sale: cleanSale, payment: pay }], advances: [adv] }).editable,
+    true
+  );
+
+  // Bill edited after payment (sale.updatedAt > recordedAt) -> blocked with exact message
+  const editedBill = mkSale({ id: 's1', updatedAt: '2026-12-02T09:00:00.000Z', payments: [pay] });
+  const editedRes = checkCustomerGroupAmountEditable({
+    salePayments: [{ sale: editedBill, payment: pay }],
+    advances: [adv],
+  });
+  assert.equal(editedRes.editable, false);
+  assert.equal(editedRes.reason, BILL_CHANGED_BLOCK_MSG);
+
+  // Changing amount throws BILL_CHANGED_BLOCK_MSG, while date-only change succeeds
+  assert.throws(
+    () =>
+      planCustomerGroupReallocation({
+        oldSalePaymentRefs: [{ saleId: 's1', paymentId: 'p1' }],
+        oldAdvance: adv,
+        salesById: new Map([['s1', editedBill]]),
+        customer: { key: 'phone:9876543210', name: 'Abdul bhai' },
+        newAmount: 55000,
+        date: '2026-12-02',
+        mode: 'cash',
+        actorUid: 'u1',
+        actorName: 'Test',
+        now: '2026-12-05T10:00:00.000Z',
+      }),
+    new RegExp(BILL_CHANGED_BLOCK_MSG.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  );
+
+  const dateOnly = planCustomerGroupReallocation({
+    oldSalePaymentRefs: [{ saleId: 's1', paymentId: 'p1' }],
+    oldAdvance: adv,
+    salesById: new Map([['s1', editedBill]]),
+    customer: { key: 'phone:9876543210', name: 'Abdul bhai' },
+    newAmount: 50000,
+    date: '2026-12-02',
+    mode: 'upi',
+    note: 'Updated date',
+    actorUid: 'u1',
+    actorName: 'Test',
+    now: '2026-12-05T10:00:00.000Z',
+  });
+  assert.equal(dateOnly.amountChanged, false);
+  assert.equal(dateOnly.saleUpdates[0].payments[0].date, '2026-12-02');
+
+  // After a payment metadata edit, payment.editedAt keeps pace with sale.updatedAt so amount remains editable
+  const touchedPay = { ...pay, editedAt: '2026-12-04T12:00:00.000Z' };
+  const touchedSale = mkSale({ id: 's1', updatedAt: '2026-12-04T12:00:00.000Z', payments: [touchedPay] });
+  assert.equal(
+    checkCustomerGroupAmountEditable({ salePayments: [{ sale: touchedSale, payment: touchedPay }], advances: [adv] }).editable,
+    true
+  );
+
+  // Another payment after this payment -> blocked
+  const payLaterSale = mkSale({
+    id: 's1',
+    updatedAt: recAt,
+    payments: [
+      pay,
+      { id: 'p-later', amount: 100, date: '2026-12-02', mode: 'cash', recordedBy: 'u1', recordedAt: '2026-12-02T10:00:00.000Z' },
+    ],
+  });
+  assert.equal(
+    checkCustomerGroupAmountEditable({ salePayments: [{ sale: payLaterSale, payment: pay }], advances: [] }).reason,
+    BILL_CHANGED_BLOCK_MSG
+  );
+
+  // Return after this payment -> blocked
+  const retAfter: SalesReturn = {
+    id: 'sr1',
+    returnNumber: 'SR-001',
+    saleId: 's1',
+    invoiceNumber: 'INV-001',
+    customerName: 'Abdul bhai',
+    lines: [],
+    total: 1000,
+    reason: 'Damaged',
+    condition: 'damaged',
+    date: '2026-12-02',
+    createdBy: 'u1',
+    createdAt: '2026-12-02T11:00:00.000Z',
+  };
+  assert.equal(
+    checkCustomerGroupAmountEditable({
+      salePayments: [{ sale: cleanSale, payment: pay }],
+      advances: [],
+      salesReturns: [retAfter],
+    }).reason,
+    BILL_CHANGED_BLOCK_MSG
+  );
+
+  // Refund after this payment -> blocked
+  const refundSale = mkSale({
+    id: 's1',
+    updatedAt: recAt,
+    refundedTotal: 500,
+    refunds: [{ id: 'rf1', amount: 500, date: '2026-12-02', mode: 'cash', recordedBy: 'u1', recordedAt: '2026-12-02T12:00:00.000Z' }],
+    payments: [pay],
+  });
+  assert.equal(
+    checkCustomerGroupAmountEditable({ salePayments: [{ sale: refundSale, payment: pay }], advances: [] }).reason,
+    BILL_CHANGED_BLOCK_MSG
+  );
+
+  // Partially used advance cannot be reduced below what was already used on another bill
+  const usedAdv = mkAdv({
+    id: 'adv-used',
+    amount: 26900,
+    remaining: 16900,
+    groupId: 'gid-1',
+    uses: [{ saleId: 's-other', invoiceNumber: 'INV-009', amount: 10000, date: '2026-12-02' }],
+  });
+  assert.throws(
+    () =>
+      planCustomerGroupReallocation({
+        oldSalePaymentRefs: [{ saleId: 's1', paymentId: 'p1' }],
+        oldAdvance: usedAdv,
+        salesById: new Map([['s1', cleanSale]]),
+        customer: { key: 'phone:9876543210', name: 'Abdul bhai' },
+        newAmount: 30000, // 23100 to s1 + 6900 advance < 10000 already used
+        date: '2026-12-01',
+        mode: 'cash',
+        actorUid: 'u1',
+        actorName: 'Test',
+        now: '2026-12-05T10:00:00.000Z',
+      }),
+    /already used on INV-009/
+  );
 });
