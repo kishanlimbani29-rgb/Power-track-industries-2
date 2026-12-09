@@ -472,7 +472,7 @@ export const ItemModal: React.FC<ItemModalProps> = ({
 
           {/* Name, SKU & Unit */}
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-            <div className="sm:col-span-2">
+            <div className="sm:col-span-4">
               <label className="block text-xs font-medium text-slate-700 mb-1">
                 Item Name <span className="text-rose-500">*</span>
               </label>
@@ -498,7 +498,7 @@ export const ItemModal: React.FC<ItemModalProps> = ({
                 </p>
               )}
             </div>
-            <div>
+            <div className="sm:col-span-2">
               <div className="flex items-center justify-between mb-1">
                 <label className="text-xs font-medium text-slate-700">
                   SKU / Code <span className="text-rose-500">*</span>
@@ -533,7 +533,7 @@ export const ItemModal: React.FC<ItemModalProps> = ({
                 </p>
               )}
             </div>
-            <div>
+            <div className="sm:col-span-2">
               <label className="block text-xs font-medium text-slate-700 mb-1">
                 Unit of Measure <span className="text-rose-500">*</span>
               </label>
@@ -557,7 +557,7 @@ export const ItemModal: React.FC<ItemModalProps> = ({
           {/* Stock Quantities: Read-Only for Existing Items with Adjust Stock Button */}
           <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200">
             {itemToEdit ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start">
+              <div className="grid grid-cols-1 gap-3 items-start">
                 <div>
                   <div className="flex items-center justify-between mb-1">
                     <label className="text-xs font-medium text-slate-700 flex items-center gap-1">
