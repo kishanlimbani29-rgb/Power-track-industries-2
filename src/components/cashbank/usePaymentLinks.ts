@@ -5,7 +5,7 @@ import { deleteDoc, doc, updateDoc } from 'firebase/firestore';
 import { db } from '../../firebase/config';
 import { useAuth } from '../../context/AuthContext';
 import { useTrade } from '../../context/TradeContext';
-import type { CashEntry, DriverPayment } from '../../types/inventory';
+import type { CashEntry, DriverPayment, PaymentMode } from '../../types/inventory';
 import { canChangeEntry } from '../../utils/changeWindow';
 import { buildCustomerAccounts, getCustomerKey } from '../trade/customerKhata';
 import { findLinkedPayment, LinkedPayment, StaffLinkedEntry } from './paymentLinkMatch';
@@ -34,7 +34,10 @@ export function usePaymentLinks(extra?: {
     });
 
   /** Change the payment records to match an edited entry. Throws when locked or disallowed (the entry is then left alone). */
-  const applyEdit = async (link: LinkedPayment, change: { date: string; amount: number }) => {
+  const applyEdit = async (
+    link: LinkedPayment,
+    change: { date: string; amount: number; mode?: PaymentMode }
+  ) => {
     if (link.kind === 'customer' && link.salePayments.length > 0) {
       if (link.canChangeAmount && Math.abs(change.amount - link.covered) > 0.009 && !trade.tradeFullyLoaded) {
         throw new Error('Still loading customer bills — please try again.');
@@ -54,7 +57,7 @@ export function usePaymentLinks(extra?: {
         ? account.sales.filter((s) => s.status !== 'cancelled').map((s) => s.id)
         : [first.sale.id];
 
-      const primaryMode = first.payment.mode || link.advances[0]?.mode || 'cash';
+      const primaryMode = change.mode ?? (first.payment.mode || link.advances[0]?.mode || 'cash');
       const primaryNote = first.payment.note || link.advances[0]?.note || '';
 
       await trade.editCustomerPaymentGroup({
@@ -82,7 +85,7 @@ export function usePaymentLinks(extra?: {
       await trade.editCustomerAdvance(adv.id, {
         amount: link.canChangeAmount ? change.amount : adv.amount,
         date: change.date,
-        mode: adv.mode,
+        mode: change.mode ?? adv.mode,
         note: adv.note,
       });
     }
@@ -90,7 +93,7 @@ export function usePaymentLinks(extra?: {
       await trade.editPurchasePayment(po.id, payment.id, {
         amount: link.canChangeAmount ? change.amount : payment.amount,
         date: change.date,
-        mode: payment.mode,
+        mode: change.mode ?? payment.mode,
         note: payment.note,
         groupId: payment.groupId,
       });
@@ -114,6 +117,7 @@ export function usePaymentLinks(extra?: {
       await updateDoc(doc(db, 'staff_entries', se.id), {
         date: change.date,
         ...(link.canChangeAmount ? { amount: r2(change.amount) } : {}),
+        ...(change.mode ? { mode: change.mode } : {}),
         updatedAt: new Date().toISOString(),
       });
     }
@@ -131,6 +135,7 @@ export function usePaymentLinks(extra?: {
         date: change.date,
         month: change.date.slice(0, 7),
         amount: nextAmt,
+        ...(change.mode && (change.mode === 'cash' || change.mode === 'bank') ? { mode: change.mode } : {}),
       });
     }
   };

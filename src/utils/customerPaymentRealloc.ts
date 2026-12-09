@@ -13,6 +13,63 @@ const toIsoMs = (iso?: string): number => {
   return Number.isFinite(t) ? t : 0;
 };
 
+const toDateKey = (dateStr?: string, fallbackIso?: string): string => {
+  const raw = (dateStr || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw.slice(0, 10);
+  const fb = (fallbackIso || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(fb)) return fb.slice(0, 10);
+  return '';
+};
+
+const fmtShortDate = (iso?: string): string => {
+  if (!iso) return '';
+  const raw = String(iso).trim();
+  if (!raw) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    return `${raw.slice(8, 10)}-${raw.slice(5, 7)}-${raw.slice(2, 4)}`;
+  }
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw.slice(0, 10);
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yy = String(d.getFullYear()).slice(-2);
+  return `${dd}-${mm}-${yy}`;
+};
+
+const fmtCompactMoney = (n: number): string => {
+  const v = round2(n);
+  return formatINR(v, v % 1 !== 0);
+};
+
+const saleBillLabel = (sale: Sale): string => {
+  for (const part of String(sale.notes || '').split(' • ')) {
+    const p = part.trim();
+    if (p.startsWith('Memo / Bill No:')) {
+      const no = p.slice('Memo / Bill No:'.length).trim();
+      if (no) return `Bill #${no}`;
+    }
+  }
+  return sale.invoiceNumber ? `Bill ${sale.invoiceNumber}` : 'Bill';
+};
+
+function isRecordAfterPayment(
+  recDateRaw: string | undefined,
+  recCreatedIso: string | undefined,
+  recEditedIso: string | undefined,
+  payDateKey: string,
+  payRecordedMs: number
+): boolean {
+  const recDateKey = toDateKey(recDateRaw, recCreatedIso);
+  if (recDateKey && payDateKey) {
+    if (recDateKey < payDateKey) return false;
+    if (recDateKey > payDateKey) return true;
+    const recMs = Math.max(toIsoMs(recCreatedIso), toIsoMs(recEditedIso));
+    return payRecordedMs > 0 && recMs > payRecordedMs + 1000;
+  }
+  const recMs = Math.max(toIsoMs(recCreatedIso || recDateRaw), toIsoMs(recEditedIso));
+  return payRecordedMs > 0 && recMs > payRecordedMs + 1000;
+}
+
 const stripUndefined = <T extends Record<string, any>>(obj: T): T => {
   const out: Record<string, any> = {};
   for (const [k, v] of Object.entries(obj)) {
@@ -28,14 +85,14 @@ export interface CustomerGroupEditableResult {
 
 /**
  * Checks whether a customer payment (1 bill or multi-part bill(s)+advance) can still have
- * its total amount edited without breaking bills that changed after the payment was recorded.
+ * its total amount edited without breaking bills changed or settled by records dated after it.
  */
 export function checkCustomerGroupAmountEditable(params: {
   salePayments: { sale: Sale; payment: PaymentEntry }[];
   advances?: CustomerAdvance[];
   salesReturns?: SalesReturn[];
 }): CustomerGroupEditableResult {
-  const { salePayments, advances = [], salesReturns = [] } = params;
+  const { salePayments, salesReturns = [] } = params;
   if (salePayments.length === 0) return { editable: true };
 
   const groupPayIdsBySale = new Map<string, Set<string>>();
@@ -49,69 +106,123 @@ export function checkCustomerGroupAmountEditable(params: {
   }
 
   for (const { sale, payment } of salePayments) {
+    const bill = saleBillLabel(sale);
     if (sale.status === 'cancelled') {
-      return { editable: false, reason: BILL_CHANGED_BLOCK_MSG };
+      return { editable: false, reason: `${bill} is cancelled.` };
     }
 
-    const payMs = toIsoMs(payment.recordedAt || payment.date);
-    const latestPayActivityMs = Math.max(payMs, toIsoMs(payment.editedAt));
+    const payDateKey = toDateKey(payment.date, payment.recordedAt);
+    const payRecordedMs = toIsoMs(payment.recordedAt);
+    const latestPayActivityMs = Math.max(payRecordedMs, toIsoMs(payment.editedAt));
     const groupIds = groupPayIdsBySale.get(sale.id)!;
 
-    // 1. Another payment recorded/edited on this bill after this payment
-    for (const op of sale.payments || []) {
-      if (groupIds.has(op.id)) continue;
-      const opMs = Math.max(toIsoMs(op.recordedAt || op.date), toIsoMs(op.editedAt));
-      if (payMs > 0 && opMs > payMs + 1000) {
-        return { editable: false, reason: BILL_CHANGED_BLOCK_MSG };
-      }
-    }
+    const paidByEntries = round2((sale.payments || []).reduce((a, p) => a + (p.amount || 0), 0));
+    const effectivePaid = Math.max(sale.amountPaid || 0, paidByEntries);
+    const netTotal = round2((sale.grandTotal || 0) - (sale.returnsTotal || 0));
+    const netPaid = round2(effectivePaid - (sale.refundedTotal || 0));
+    const currentBalance = round2(netTotal - netPaid);
+    const stillUnpaidOrPartlyPaid = currentBalance > 0.009;
 
-    // 2. Refund recorded on this bill after this payment (or bill left over-refunded)
-    for (const rf of sale.refunds || []) {
-      const rfMs = Math.max(toIsoMs(rf.recordedAt || rf.date), toIsoMs(rf.editedAt));
-      if (payMs > 0 && rfMs > payMs + 1000) {
-        return { editable: false, reason: BILL_CHANGED_BLOCK_MSG };
-      }
-    }
-    const pos = moneyPosition(sale);
-    if ((sale.refundedTotal || 0) > 0.009 && pos.balance < -0.009) {
-      return { editable: false, reason: BILL_CHANGED_BLOCK_MSG };
-    }
+    const groupPayOnSale = round2(
+      (sale.payments || [])
+        .filter((p) => groupIds.has(p.id))
+        .reduce((a, p) => a + (p.amount || 0), 0)
+    );
+    const otherPaid = round2(effectivePaid - groupPayOnSale);
+    const strippedBalance = round2(netTotal - (otherPaid - (sale.refundedTotal || 0)));
 
-    // 3. Sales return against this bill after this payment
+    // 1. Sales return on this bill dated AFTER this payment
     const returnsForSale = salesReturns.filter((r) => r.saleId === sale.id);
+    const laterReturns = returnsForSale.filter((ret) =>
+      isRecordAfterPayment(ret.date, ret.createdAt, ret.updatedAt, payDateKey, payRecordedMs)
+    );
+    if (laterReturns.length > 0) {
+      const ret = laterReturns[0];
+      const retTag = ret.returnNo?.trim()
+        ? `return #${ret.returnNo.trim()}`
+        : ret.returnNumber
+        ? `return ${ret.returnNumber}`
+        : 'return';
+      const d = fmtShortDate(ret.date || ret.createdAt);
+      return {
+        editable: false,
+        reason: `${bill} has ${retTag}${d ? ` (${d})` : ''} after this payment.`,
+      };
+    }
+
+    // 2. Refund on this bill dated AFTER this payment
+    const laterRefunds = (sale.refunds || []).filter((rf) =>
+      isRecordAfterPayment(rf.date, rf.recordedAt, rf.editedAt, payDateKey, payRecordedMs)
+    );
+    if (laterRefunds.length > 0) {
+      const rf = laterRefunds[0];
+      const d = fmtShortDate(rf.date || rf.recordedAt);
+      return {
+        editable: false,
+        reason: `${bill} has ${fmtCompactMoney(rf.amount)} refund${d ? ` (${d})` : ''} after this payment.`,
+      };
+    }
+
+    // 3. Another payment dated AFTER this payment when bill is settled (not unpaid/partly paid)
+    const laterPayments = (sale.payments || []).filter(
+      (op) =>
+        !groupIds.has(op.id) &&
+        isRecordAfterPayment(op.date, op.recordedAt, op.editedAt, payDateKey, payRecordedMs)
+    );
+    if (laterPayments.length > 0 && !stillUnpaidOrPartlyPaid) {
+      const op = laterPayments[laterPayments.length - 1];
+      const d = fmtShortDate(op.date || op.recordedAt);
+      return {
+        editable: false,
+        reason: `${bill} settled by ${fmtCompactMoney(op.amount)} payment${d ? ` (${d})` : ''} after this payment.`,
+      };
+    }
+
+    // 4. Other records/returns already over-cover the bill without this payment
+    if (strippedBalance < -0.009) {
+      if ((sale.refundedTotal || 0) > 0.009 && (sale.refunds || []).length > 0) {
+        const rf = sale.refunds![sale.refunds!.length - 1];
+        const d = fmtShortDate(rf.date || rf.recordedAt);
+        return {
+          editable: false,
+          reason: `${bill} has ${fmtCompactMoney(rf.amount)} refund${d ? ` (${d})` : ''} over-covering it.`,
+        };
+      }
+      if ((sale.returnsTotal || 0) > 0.009) {
+        return {
+          editable: false,
+          reason: `${bill} returns (${fmtCompactMoney(sale.returnsTotal || 0)}) leave no balance to edit.`,
+        };
+      }
+      return {
+        editable: false,
+        reason: `${bill} is already settled by other records.`,
+      };
+    }
+
+    // 5. Direct bill edit after this payment (exclude timestamps explained by payments/returns/refunds/delivery)
+    //    and do not block if the bill is still unpaid/partly paid and can take a new amount.
+    const knownTimes: number[] = [latestPayActivityMs];
+    for (const op of sale.payments || []) {
+      knownTimes.push(toIsoMs(op.recordedAt), toIsoMs(op.editedAt));
+    }
+    for (const rf of sale.refunds || []) {
+      knownTimes.push(toIsoMs(rf.recordedAt), toIsoMs(rf.editedAt));
+    }
     for (const ret of returnsForSale) {
-      const retMs = Math.max(toIsoMs(ret.createdAt || ret.date), toIsoMs(ret.updatedAt));
-      if (payMs > 0 && retMs > payMs + 1000) {
-        return { editable: false, reason: BILL_CHANGED_BLOCK_MSG };
-      }
+      knownTimes.push(toIsoMs(ret.createdAt), toIsoMs(ret.updatedAt));
     }
-    if ((sale.returnsTotal || 0) > 0.009) {
-      if (pos.balance < -0.009) {
-        return { editable: false, reason: BILL_CHANGED_BLOCK_MSG };
-      }
-      if (returnsForSale.length === 0 && toIsoMs(sale.updatedAt) > latestPayActivityMs + 1000) {
-        return { editable: false, reason: BILL_CHANGED_BLOCK_MSG };
-      }
-    }
+    if (sale.dispatchedAt) knownTimes.push(toIsoMs(sale.dispatchedAt));
+    if (sale.deliveredAt) knownTimes.push(toIsoMs(sale.deliveredAt));
 
-    // 4. Bill edited after this payment (grandTotal/lines changed -> sale.updatedAt > latestPayActivityMs)
+    const latestKnownMs = Math.max(0, ...knownTimes);
     const saleUpdatedMs = toIsoMs(sale.updatedAt);
-    if (latestPayActivityMs > 0 && saleUpdatedMs > latestPayActivityMs + 1000) {
-      return { editable: false, reason: BILL_CHANGED_BLOCK_MSG };
-    }
-
-    // 5. Advance in the group implies every bill in this group was cleared at payment time;
-    // if a bill now has unpaid balance, the bill increased after payment.
-    if (advances.length > 0) {
-      const paidByEntries = round2((sale.payments || []).reduce((a, p) => a + (p.amount || 0), 0));
-      const effectivePaid = Math.max(sale.amountPaid || 0, paidByEntries);
-      const effectiveBal = round2(
-        (sale.grandTotal || 0) - (sale.returnsTotal || 0) - (effectivePaid - (sale.refundedTotal || 0))
-      );
-      if (effectiveBal > 0.009) {
-        return { editable: false, reason: BILL_CHANGED_BLOCK_MSG };
-      }
+    if (!stillUnpaidOrPartlyPaid && latestKnownMs > 0 && saleUpdatedMs > latestKnownMs + 2000) {
+      const d = fmtShortDate(sale.updatedAt);
+      return {
+        editable: false,
+        reason: `${bill} was edited${d ? ` (${d})` : ''} after this payment.`,
+      };
     }
   }
 

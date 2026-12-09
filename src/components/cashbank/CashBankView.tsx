@@ -1435,7 +1435,12 @@ const EntryDialog: React.FC<{ ctx: Ctx; entry: CashEntry; onClose: () => void }>
       busyRef.current = true;
       setBusy(true);
       // Change the real payment first, so a payment that is locked or cannot change leaves this entry as it was
-      if (link && (date !== entry.date || amt !== entry.amount)) await links.applyEdit(link, { date, amount: amt });
+      const accountChanged = !entry.transferId && accountId !== entry.accountId;
+      const nextAcct = accountChanged ? accounts.find((a) => a.id === accountId) : undefined;
+      const nextMode = nextAcct ? (nextAcct.type === 'cash' ? ('cash' as const) : ('bank' as const)) : undefined;
+      if (link && (date !== entry.date || amt !== entry.amount || nextMode)) {
+        await links.applyEdit(link, { date, amount: amt, mode: nextMode });
+      }
       await updateCashEntry(entry, { amount: amt, date, note, accountId }, partner);
       ctx.toast(link ? 'Entry and payment updated' : 'Entry updated', undefined, 'success');
       onClose();

@@ -107,13 +107,6 @@ const buildWhatsAppPhone = (phone: string): string => {
   return digits;
 };
 
-const EDIT_PAYMENT_MODES: { id: PaymentMode; label: string }[] = [
-  { id: 'cash', label: 'Cash' },
-  { id: 'upi', label: 'UPI' },
-  { id: 'bank', label: 'Bank' },
-  { id: 'cheque', label: 'Cheque' },
-];
-
 type PaymentTarget =
   | {
       kind: 'sale_payment';
@@ -1127,21 +1120,6 @@ const EditCustomerSheet: React.FC<{
   );
 };
 
-function pickAccountForMode(
-  nextMode: PaymentMode,
-  currentAccountId: string,
-  cashAccounts: CashAccount[]
-): string {
-  if (cashAccounts.length === 0) return currentAccountId;
-  const wantCash = nextMode === 'cash';
-  const matching = cashAccounts.filter((a) => (wantCash ? a.type === 'cash' : a.type !== 'cash'));
-  if (matching.length === 0) return currentAccountId;
-  if (matching.length === 1 || !matching.some((a) => a.id === currentAccountId)) {
-    return matching[0].id;
-  }
-  return currentAccountId;
-}
-
 const EditPaymentEntrySheet: React.FC<{
   target: PaymentTarget;
   salesReturns: SalesReturn[];
@@ -1166,15 +1144,13 @@ const EditPaymentEntrySheet: React.FC<{
   onSave,
 }) => {
   const [amount, setAmount] = useState(String(target.amount));
-  const [mode, setMode] = useState<PaymentMode>(
-    EDIT_PAYMENT_MODES.some((m) => m.id === target.mode) ? target.mode : 'cash'
-  );
   const [accountId, setAccountId] = useState(linkedCashEntry?.accountId || '');
   const [date, setDate] = useState(target.date || todayISODate());
   const [note, setNote] = useState(target.note || '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const initialMode: PaymentMode = target.mode || 'cash';
   const isSalePay = target.kind === 'sale_payment';
   const editCheck = isSalePay
     ? checkCustomerGroupAmountEditable({
@@ -1200,13 +1176,6 @@ const EditPaymentEntrySheet: React.FC<{
 
   const showAccountSelect = Boolean(linkedCashEntry && cashAccounts.length > 0);
 
-  const handleModeSelect = (nextMode: PaymentMode) => {
-    setMode(nextMode);
-    if (showAccountSelect) {
-      setAccountId((prev) => pickAccountForMode(nextMode, prev, cashAccounts));
-    }
-  };
-
   const submit = async () => {
     setError(null);
     const num = canEditAmount ? round2(Number(amount)) : target.amount;
@@ -1230,11 +1199,23 @@ const EditPaymentEntrySheet: React.FC<{
       setError('No internet connection — nothing was saved. Please try again.');
       return;
     }
+    const accountChanged = Boolean(
+      showAccountSelect && linkedCashEntry && accountId && accountId !== linkedCashEntry.accountId
+    );
+    const chosenAccount = accountChanged
+      ? cashAccounts.find((a) => a.id === accountId)
+      : undefined;
+    const resolvedMode: PaymentMode = chosenAccount
+      ? chosenAccount.type === 'cash'
+        ? 'cash'
+        : 'bank'
+      : initialMode;
+
     setBusy(true);
     try {
       await onSave({
         amount: num,
-        mode,
+        mode: resolvedMode,
         date: date || todayISODate(),
         note,
         accountId: showAccountSelect ? accountId : undefined,
@@ -1308,27 +1289,8 @@ const EditPaymentEntrySheet: React.FC<{
         </Field>
       </div>
       {!canEditAmount && editCheck.reason && (
-        <p className="text-[11px] text-slate-500 -mt-1">{editCheck.reason}</p>
+        <p className="text-[11px] text-slate-500 -mt-1 leading-snug">{editCheck.reason}</p>
       )}
-
-      <Field label="Paid by">
-        <div className="grid grid-cols-4 gap-1.5">
-          {EDIT_PAYMENT_MODES.map((m) => (
-            <button
-              key={m.id}
-              type="button"
-              onClick={() => handleModeSelect(m.id)}
-              className={`py-2 rounded-lg text-xs font-bold border cursor-pointer transition ${
-                mode === m.id
-                  ? 'bg-slate-900 text-white border-slate-900'
-                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-              }`}
-            >
-              {m.label}
-            </button>
-          ))}
-        </div>
-      </Field>
 
       {showAccountSelect && (
         <Field label="Account">
@@ -1403,9 +1365,6 @@ const EditPaymentGroupSheet: React.FC<{
   const firstNote = group.salePayments[0]?.payment.note || group.advance?.note || '';
 
   const [amount, setAmount] = useState(String(totalAmt));
-  const [mode, setMode] = useState<PaymentMode>(
-    EDIT_PAYMENT_MODES.some((m) => m.id === firstMode) ? firstMode : 'cash'
-  );
   const [accountId, setAccountId] = useState(linkedCashEntry?.accountId || '');
   const [date, setDate] = useState(firstDate || todayISODate());
   const [note, setNote] = useState(firstNote);
@@ -1413,13 +1372,6 @@ const EditPaymentGroupSheet: React.FC<{
   const [error, setError] = useState<string | null>(null);
 
   const showAccountSelect = Boolean(linkedCashEntry && cashAccounts.length > 0);
-
-  const handleModeSelect = (nextMode: PaymentMode) => {
-    setMode(nextMode);
-    if (showAccountSelect) {
-      setAccountId((prev) => pickAccountForMode(nextMode, prev, cashAccounts));
-    }
-  };
 
   const submit = async () => {
     setError(null);
@@ -1432,11 +1384,23 @@ const EditPaymentGroupSheet: React.FC<{
       setError('No internet connection — nothing was saved. Please try again.');
       return;
     }
+    const accountChanged = Boolean(
+      showAccountSelect && linkedCashEntry && accountId && accountId !== linkedCashEntry.accountId
+    );
+    const chosenAccount = accountChanged
+      ? cashAccounts.find((a) => a.id === accountId)
+      : undefined;
+    const resolvedMode: PaymentMode = chosenAccount
+      ? chosenAccount.type === 'cash'
+        ? 'cash'
+        : 'bank'
+      : firstMode;
+
     setBusy(true);
     try {
       await onSave({
         amount: num,
-        mode,
+        mode: resolvedMode,
         date: date || todayISODate(),
         note,
         accountId: showAccountSelect ? accountId : undefined,
@@ -1489,27 +1453,8 @@ const EditPaymentGroupSheet: React.FC<{
         </Field>
       </div>
       {!canEditAmount && editCheck.reason && (
-        <p className="text-[11px] text-slate-500 -mt-1">{editCheck.reason}</p>
+        <p className="text-[11px] text-slate-500 -mt-1 leading-snug">{editCheck.reason}</p>
       )}
-
-      <Field label="Paid by">
-        <div className="grid grid-cols-4 gap-1.5">
-          {EDIT_PAYMENT_MODES.map((m) => (
-            <button
-              key={m.id}
-              type="button"
-              onClick={() => handleModeSelect(m.id)}
-              className={`py-2 rounded-lg text-xs font-bold border cursor-pointer transition ${
-                mode === m.id
-                  ? 'bg-slate-900 text-white border-slate-900'
-                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-              }`}
-            >
-              {m.label}
-            </button>
-          ))}
-        </div>
-      </Field>
 
       {showAccountSelect && (
         <Field label="Account">

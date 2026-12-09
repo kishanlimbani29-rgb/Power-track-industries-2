@@ -13,7 +13,6 @@ import type { CashAccount, CashEntry, CustomerAdvance, DriverPayment, Purchase, 
 import { buildCustomerAccounts } from '../src/components/trade/customerKhata';
 import { findLinkedPayment, StaffLinkedEntry } from '../src/components/cashbank/paymentLinkMatch';
 import {
-  BILL_CHANGED_BLOCK_MSG,
   checkCustomerGroupAmountEditable,
   planCustomerGroupReallocation,
 } from '../src/utils/customerPaymentRealloc';
@@ -533,7 +532,7 @@ test('Rule B: multi-part customer payment reallocation (increase, decrease, belo
   assert.equal(decBelowState.sales.find((s) => s.id === 's3')?.amountPaid, 0);
 });
 
-test('Rule B: blocks amount edit if bill changed after payment, while allowing date/note edits and subsequent amount edits', () => {
+test('Rule B: blocks amount edit with specific reason if settled/changed after payment, while allowing date/note edits and subsequent edits', () => {
   const recAt = '2026-12-01T10:00:00.000Z';
   const pay: Sale['payments'][number] = {
     id: 'p1',
@@ -553,16 +552,17 @@ test('Rule B: blocks amount edit if bill changed after payment, while allowing d
     true
   );
 
-  // Bill edited after payment (sale.updatedAt > recordedAt) -> blocked with exact message
-  const editedBill = mkSale({ id: 's1', updatedAt: '2026-12-02T09:00:00.000Z', payments: [pay] });
+  // Settled bill edited after payment (sale.updatedAt > recordedAt) -> blocked with specific bill + edit date
+  const editedBill = mkSale({ id: 's1', amountPaid: 23100, paymentStatus: 'paid', updatedAt: '2026-12-02T09:00:00.000Z', payments: [pay] });
   const editedRes = checkCustomerGroupAmountEditable({
     salePayments: [{ sale: editedBill, payment: pay }],
     advances: [adv],
   });
   assert.equal(editedRes.editable, false);
-  assert.equal(editedRes.reason, BILL_CHANGED_BLOCK_MSG);
+  assert.match(editedRes.reason || '', /Bill INV-001/);
+  assert.match(editedRes.reason || '', /edited \(02-12-26\)/);
 
-  // Changing amount throws BILL_CHANGED_BLOCK_MSG, while date-only change succeeds
+  // Changing amount throws the specific reason, while date-only change succeeds
   assert.throws(
     () =>
       planCustomerGroupReallocation({
@@ -577,7 +577,7 @@ test('Rule B: blocks amount edit if bill changed after payment, while allowing d
         actorName: 'Test',
         now: '2026-12-05T10:00:00.000Z',
       }),
-    new RegExp(BILL_CHANGED_BLOCK_MSG.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    /Bill INV-001 was edited \(02-12-26\)/
   );
 
   const dateOnly = planCustomerGroupReallocation({
@@ -598,62 +598,62 @@ test('Rule B: blocks amount edit if bill changed after payment, while allowing d
 
   // After a payment metadata edit, payment.editedAt keeps pace with sale.updatedAt so amount remains editable
   const touchedPay = { ...pay, editedAt: '2026-12-04T12:00:00.000Z' };
-  const touchedSale = mkSale({ id: 's1', updatedAt: '2026-12-04T12:00:00.000Z', payments: [touchedPay] });
+  const touchedSale = mkSale({ id: 's1', amountPaid: 23100, paymentStatus: 'paid', updatedAt: '2026-12-04T12:00:00.000Z', payments: [touchedPay] });
   assert.equal(
     checkCustomerGroupAmountEditable({ salePayments: [{ sale: touchedSale, payment: touchedPay }], advances: [adv] }).editable,
     true
   );
 
-  // Another payment after this payment -> blocked
+  // Another payment after this payment settling the bill -> blocked naming bill + settling payment
   const payLaterSale = mkSale({
     id: 's1',
+    grandTotal: 23200,
+    amountPaid: 23200,
+    paymentStatus: 'paid',
     updatedAt: recAt,
     payments: [
       pay,
       { id: 'p-later', amount: 100, date: '2026-12-02', mode: 'cash', recordedBy: 'u1', recordedAt: '2026-12-02T10:00:00.000Z' },
     ],
   });
+  const payLaterRes = checkCustomerGroupAmountEditable({
+    salePayments: [{ sale: payLaterSale, payment: pay }],
+    advances: [],
+  });
+  assert.equal(payLaterRes.editable, false);
+  assert.match(payLaterRes.reason || '', /Bill INV-001/);
+  assert.match(payLaterRes.reason || '', /100 payment \(02-12-26\)/);
+
+  // Another payment after this payment when bill is STILL partly paid -> allowed
+  const stillPartPaid = mkSale({
+    id: 's1',
+    grandTotal: 30000,
+    amountPaid: 25100,
+    paymentStatus: 'partly_paid',
+    updatedAt: '2026-12-02T10:00:00.000Z',
+    payments: [
+      pay,
+      { id: 'p-later', amount: 2000, date: '2026-12-02', mode: 'cash', recordedBy: 'u1', recordedAt: '2026-12-02T10:00:00.000Z' },
+    ],
+  });
   assert.equal(
-    checkCustomerGroupAmountEditable({ salePayments: [{ sale: payLaterSale, payment: pay }], advances: [] }).reason,
-    BILL_CHANGED_BLOCK_MSG
+    checkCustomerGroupAmountEditable({ salePayments: [{ sale: stillPartPaid, payment: pay }], advances: [] }).editable,
+    true
   );
 
-  // Return after this payment -> blocked
-  const retAfter: SalesReturn = {
-    id: 'sr1',
-    returnNumber: 'SR-001',
-    saleId: 's1',
-    invoiceNumber: 'INV-001',
-    customerName: 'Abdul bhai',
-    lines: [],
-    total: 1000,
-    reason: 'Damaged',
-    condition: 'damaged',
-    date: '2026-12-02',
-    createdBy: 'u1',
-    createdAt: '2026-12-02T11:00:00.000Z',
-  };
-  assert.equal(
-    checkCustomerGroupAmountEditable({
-      salePayments: [{ sale: cleanSale, payment: pay }],
-      advances: [],
-      salesReturns: [retAfter],
-    }).reason,
-    BILL_CHANGED_BLOCK_MSG
-  );
-
-  // Refund after this payment -> blocked
+  // Refund after this payment -> blocked naming bill + refund
   const refundSale = mkSale({
     id: 's1',
+    amountPaid: 23100,
     updatedAt: recAt,
     refundedTotal: 500,
     refunds: [{ id: 'rf1', amount: 500, date: '2026-12-02', mode: 'cash', recordedBy: 'u1', recordedAt: '2026-12-02T12:00:00.000Z' }],
     payments: [pay],
   });
-  assert.equal(
-    checkCustomerGroupAmountEditable({ salePayments: [{ sale: refundSale, payment: pay }], advances: [] }).reason,
-    BILL_CHANGED_BLOCK_MSG
-  );
+  const refundRes = checkCustomerGroupAmountEditable({ salePayments: [{ sale: refundSale, payment: pay }], advances: [] });
+  assert.equal(refundRes.editable, false);
+  assert.match(refundRes.reason || '', /Bill INV-001/);
+  assert.match(refundRes.reason || '', /refund \(02-12-26\)/);
 
   // Partially used advance cannot be reduced below what was already used on another bill
   const usedAdv = mkAdv({
@@ -679,4 +679,156 @@ test('Rule B: blocks amount edit if bill changed after payment, while allowing d
       }),
     /already used on INV-009/
   );
+});
+
+test('amount edit lock: return dated before payment allows edit; return dated after blocks with bill and return reason', () => {
+  const pay: Sale['payments'][number] = {
+    id: 'p-abdul',
+    amount: 3500,
+    date: '2026-12-01',
+    mode: 'bank',
+    groupId: 'gid-abdul',
+    recordedBy: 'u1',
+    recordedAt: '2026-12-01T11:00:00.000Z',
+  };
+  const bill1195 = mkSale({
+    id: 's-1195',
+    invoiceNumber: 'INV-2026-0095',
+    notes: 'Memo / Bill No: 1195 • Bill Date: 2026-11-20',
+    grandTotal: 10000,
+    returnsTotal: 1379,
+    amountPaid: 3500,
+    paymentStatus: 'partly_paid',
+    createdAt: '2026-11-20T10:00:00.000Z',
+    // Even if backdated return was entered later (updating sale.updatedAt after payment)
+    updatedAt: '2026-12-04T09:00:00.000Z',
+    payments: [pay],
+  });
+
+  // 1. Return dated BEFORE the payment (22-11-26 < 01-12-26) -> MUST ALLOW
+  const retBefore: SalesReturn = {
+    id: 'sr-before',
+    returnNumber: 'SR-001',
+    returnNo: '12',
+    saleId: 's-1195',
+    invoiceNumber: 'INV-2026-0095',
+    customerName: 'Abdul bhai',
+    lines: [],
+    total: 1379,
+    reason: 'Returned',
+    condition: 'good',
+    date: '2026-11-22',
+    createdBy: 'u1',
+    createdAt: '2026-12-04T09:00:00.000Z',
+  };
+  const beforeRes = checkCustomerGroupAmountEditable({
+    salePayments: [{ sale: bill1195, payment: pay }],
+    advances: [],
+    salesReturns: [retBefore],
+  });
+  assert.equal(beforeRes.editable, true);
+
+  // 2. Return dated AFTER the payment (03-12-26 > 01-12-26) -> MUST BLOCK naming bill + return + date
+  const retAfter: SalesReturn = {
+    id: 'sr-after',
+    returnNumber: 'SR-002',
+    returnNo: '15',
+    saleId: 's-1195',
+    invoiceNumber: 'INV-2026-0095',
+    customerName: 'Abdul bhai',
+    lines: [],
+    total: 1379,
+    reason: 'Damaged',
+    condition: 'damaged',
+    date: '2026-12-03',
+    createdBy: 'u1',
+    createdAt: '2026-12-03T11:00:00.000Z',
+  };
+  const afterRes = checkCustomerGroupAmountEditable({
+    salePayments: [{ sale: bill1195, payment: pay }],
+    advances: [],
+    salesReturns: [retAfter],
+  });
+  assert.equal(afterRes.editable, false);
+  assert.match(afterRes.reason || '', /Bill #1195/);
+  assert.match(afterRes.reason || '', /return #15 \(03-12-26\)/);
+});
+
+test('single-part payment increase and decrease both succeed and keep exact party balance', () => {
+  const pay: Sale['payments'][number] = {
+    id: 'p-single',
+    amount: 3500,
+    date: '2026-12-01',
+    mode: 'bank',
+    groupId: 'gid-single',
+    recordedBy: 'u1',
+    recordedAt: '2026-12-01T11:00:00.000Z',
+  };
+  const retBefore: SalesReturn = {
+    id: 'sr-prior',
+    returnNumber: 'SR-010',
+    saleId: 's-single',
+    invoiceNumber: 'INV-2026-0095',
+    customerName: 'Abdul bhai',
+    lines: [],
+    total: 1500,
+    reason: 'Good',
+    condition: 'good',
+    date: '2026-11-22',
+    createdBy: 'u1',
+    createdAt: '2026-11-22T12:00:00.000Z',
+  };
+  const bill = mkSale({
+    id: 's-single',
+    invoiceNumber: 'INV-2026-0095',
+    notes: 'Memo / Bill No: 1195 • Bill Date: 2026-11-20',
+    grandTotal: 10000,
+    returnsTotal: 1500,
+    amountPaid: 3500,
+    paymentStatus: 'partly_paid',
+    createdAt: '2026-11-20T10:00:00.000Z',
+    updatedAt: '2026-12-01T11:00:00.000Z',
+    payments: [pay],
+  });
+  // Net bill = 8,500; paid = 3,500 -> balance due = 5,000
+  const oldBal = buildCustomerAccounts([bill], [retBefore], [])[0].balanceDue;
+  assert.equal(oldBal, 5000);
+
+  // Increase 3,500 -> 5,200 on the same single bill
+  const incPlan = planCustomerGroupReallocation({
+    oldSalePaymentRefs: [{ saleId: 's-single', paymentId: 'p-single' }],
+    oldAdvance: null,
+    salesById: new Map([['s-single', bill]]),
+    salesReturns: [retBefore],
+    customer: { key: 'phone:9876543210', name: 'Abdul bhai', phone: '9876543210' },
+    newAmount: 5200,
+    date: '2026-12-01',
+    mode: 'bank',
+    actorUid: 'u1',
+    actorName: 'Test',
+    now: '2026-12-05T10:00:00.000Z',
+  });
+  const incState = applyPlan([bill], [], incPlan);
+  assert.equal(incState.sales[0].amountPaid, 5200);
+  assert.equal(incState.sales[0].paymentStatus, 'partly_paid');
+  assert.equal(buildCustomerAccounts(incState.sales, [retBefore], incState.advances)[0].balanceDue, 3300);
+
+  // Decrease 3,500 -> 2,000 on the same single bill
+  const decPlan = planCustomerGroupReallocation({
+    oldSalePaymentRefs: [{ saleId: 's-single', paymentId: 'p-single' }],
+    oldAdvance: null,
+    salesById: new Map([['s-single', bill]]),
+    salesReturns: [retBefore],
+    customer: { key: 'phone:9876543210', name: 'Abdul bhai', phone: '9876543210' },
+    newAmount: 2000,
+    date: '2026-12-01',
+    mode: 'bank',
+    actorUid: 'u1',
+    actorName: 'Test',
+    now: '2026-12-05T10:00:00.000Z',
+  });
+  const decState = applyPlan([bill], [], decPlan);
+  assert.equal(decState.sales[0].amountPaid, 2000);
+  assert.equal(decState.sales[0].paymentStatus, 'partly_paid');
+  assert.equal(buildCustomerAccounts(decState.sales, [retBefore], decState.advances)[0].balanceDue, 6500);
 });
