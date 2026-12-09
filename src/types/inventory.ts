@@ -720,7 +720,12 @@ export interface SalesReturn {
   returnNumber: string; // SR-2026-0001
   saleId: string;
   invoiceNumber: string;
+  freeReturn?: boolean;
+  returnNo?: string;
   customerName: string;
+  customerPhone?: string;
+  customerKey?: string;
+  savedCustomerId?: string;
   lines: TradeReturnLine[];
   total: number;
   reason: string;
@@ -730,6 +735,9 @@ export interface SalesReturn {
   createdBy: string;
   createdByName?: string;
   createdAt: string;
+  updatedAt?: string;
+  updatedBy?: string;
+  updatedByName?: string;
 }
 
 export type BatteryCheckStatus =

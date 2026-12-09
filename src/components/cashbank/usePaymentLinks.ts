@@ -1,66 +1,35 @@
-// Finds the customer or supplier payment behind a Cash & Bank entry, and applies a change to it.
-// Payments only know their Cash & Bank entry through the shared id (payment.groupId = entry.linkId),
-// so older payments made before this link existed simply have no match and stay as they were.
+// Finds the payment record(s) behind a Cash & Bank entry (customer, supplier, staff, driver),
+// and applies edits or deletions back to the original record(s).
 
+import { deleteDoc, doc, updateDoc } from 'firebase/firestore';
+import { db } from '../../firebase/config';
+import { useAuth } from '../../context/AuthContext';
 import { useTrade } from '../../context/TradeContext';
-import type { CashEntry, CustomerAdvance, PaymentEntry, Purchase, Sale } from '../../types/inventory';
+import type { CashEntry, DriverPayment } from '../../types/inventory';
+import { canChangeEntry } from '../../utils/changeWindow';
+import { findLinkedPayment, LinkedPayment, StaffLinkedEntry } from './paymentLinkMatch';
+
+export type { LinkedPayment, StaffLinkedEntry } from './paymentLinkMatch';
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
-export interface LinkedPayment {
-  kind: 'customer' | 'supplier';
-  salePayments: { sale: Sale; payment: PaymentEntry }[];
-  advances: CustomerAdvance[];
-  poPayments: { po: Purchase; payment: PaymentEntry }[];
-  /** How many separate records the entry stands for */
-  parts: number;
-  /** Total of those records */
-  covered: number;
-  /** The date can always follow. */
-  canChangeDate: boolean;
-  /** The amount can follow only when there is one record and it adds up to the entry. */
-  canChangeAmount: boolean;
-  /** Deleting can follow only when the records add up to the entry. */
-  canDelete: boolean;
-}
-
-export function usePaymentLinks() {
+export function usePaymentLinks(extra?: {
+  staffEntries?: StaffLinkedEntry[];
+  driverPayments?: DriverPayment[];
+}) {
   const trade = useTrade();
+  const { permissions, realUserUid, role } = useAuth();
 
-  const find = (entry: CashEntry): LinkedPayment | null => {
-    if (entry.source !== 'payment' || !entry.linkId) return null;
-    const id = entry.linkId;
-    if (entry.linkType === 'customer_payment') {
-      const salePayments: LinkedPayment['salePayments'] = [];
-      for (const sale of trade.sales || []) {
-        for (const payment of sale.payments || []) {
-          if (payment.groupId === id && payment.mode !== 'advance') salePayments.push({ sale, payment });
-        }
-      }
-      const advances = (trade.customerAdvances || []).filter((a) => a.groupId === id);
-      const parts = salePayments.length + advances.length;
-      if (parts === 0) return null;
-      const covered = r2(salePayments.reduce((a, x) => a + x.payment.amount, 0) + advances.reduce((a, x) => a + x.amount, 0));
-      const adds = Math.abs(covered - entry.amount) <= 0.009;
-      return { kind: 'customer', salePayments, advances, poPayments: [], parts, covered, canChangeDate: true, canChangeAmount: parts === 1 && adds, canDelete: adds };
-    }
-    if (entry.linkType === 'supplier_payment') {
-      const poPayments: LinkedPayment['poPayments'] = [];
-      for (const po of trade.purchases || []) {
-        for (const payment of po.payments || []) {
-          if (payment.groupId === id) poPayments.push({ po, payment });
-        }
-      }
-      const parts = poPayments.length;
-      if (parts === 0) return null;
-      const covered = r2(poPayments.reduce((a, x) => a + x.payment.amount, 0));
-      const adds = Math.abs(covered - entry.amount) <= 0.009;
-      return { kind: 'supplier', salePayments: [], advances: [], poPayments, parts, covered, canChangeDate: true, canChangeAmount: parts === 1 && adds, canDelete: adds };
-    }
-    return null;
-  };
+  const find = (entry: CashEntry): LinkedPayment | null =>
+    findLinkedPayment(entry, {
+      sales: trade.sales,
+      customerAdvances: trade.customerAdvances,
+      purchases: trade.purchases,
+      staffEntries: extra?.staffEntries,
+      driverPayments: extra?.driverPayments,
+    });
 
-  /** Change the payment records to match an edited entry. Throws when a record cannot be changed (the entry is then left alone). */
+  /** Change the payment records to match an edited entry. Throws when locked or disallowed (the entry is then left alone). */
   const applyEdit = async (link: LinkedPayment, change: { date: string; amount: number }) => {
     for (const { sale, payment } of link.salePayments) {
       await trade.editSalePayment(sale.id, payment.id, {
@@ -87,13 +56,75 @@ export function usePaymentLinks() {
         groupId: payment.groupId,
       });
     }
+    if (link.kind === 'staff' && link.staffEntry) {
+      if (!(permissions as any).canEditStaffEntries) {
+        throw new Error('Your role is not allowed to edit staff payments.');
+      }
+      const se = link.staffEntry;
+      const chk = canChangeEntry(
+        {
+          createdByUid: se.createdBy,
+          createdByName: se.createdByName,
+          createdAt: se.createdAt || se.date,
+        },
+        realUserUid,
+        permissions,
+        role
+      );
+      if (!chk.allowed) throw new Error(chk.reason || 'Locked: cannot edit this staff payment.');
+      await updateDoc(doc(db, 'staff_entries', se.id), {
+        date: change.date,
+        ...(link.canChangeAmount ? { amount: r2(change.amount) } : {}),
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    if (link.kind === 'driver' && link.driverPayment) {
+      if (!permissions.canManageRides) {
+        throw new Error('Your role is not allowed to edit driver payments.');
+      }
+      const dp = link.driverPayment;
+      const nextAmt = link.canChangeAmount ? Math.round(change.amount) : dp.amount;
+      if (link.canChangeAmount && Math.abs(change.amount - nextAmt) > 0.001) {
+        throw new Error('Driver payments must be in whole rupees.');
+      }
+      if (!(nextAmt > 0)) throw new Error('Enter an amount more than ₹0.');
+      await updateDoc(doc(db, 'driver_payments', dp.id), {
+        date: change.date,
+        month: change.date.slice(0, 7),
+        amount: nextAmt,
+      });
+    }
   };
 
-  /** Remove the payment records behind a deleted entry. */
+  /** Remove the payment records behind a deleted entry. Throws when locked or disallowed. */
   const applyDelete = async (link: LinkedPayment) => {
     for (const { sale, payment } of link.salePayments) await trade.deleteSalePayment(sale.id, payment.id);
     for (const adv of link.advances) await trade.deleteCustomerAdvance(adv.id);
     for (const { po, payment } of link.poPayments) await trade.deletePurchasePayment(po.id, payment.id);
+    if (link.kind === 'staff' && link.staffEntry) {
+      if (!(permissions as any).canDeleteStaffEntries) {
+        throw new Error('Your role is not allowed to remove staff payments.');
+      }
+      const se = link.staffEntry;
+      const chk = canChangeEntry(
+        {
+          createdByUid: se.createdBy,
+          createdByName: se.createdByName,
+          createdAt: se.createdAt || se.date,
+        },
+        realUserUid,
+        permissions,
+        role
+      );
+      if (!chk.allowed) throw new Error(chk.reason || 'Locked: cannot remove this staff payment.');
+      await deleteDoc(doc(db, 'staff_entries', se.id));
+    }
+    if (link.kind === 'driver' && link.driverPayment) {
+      if (!permissions.canManageRides) {
+        throw new Error('Your role is not allowed to remove driver payments.');
+      }
+      await deleteDoc(doc(db, 'driver_payments', link.driverPayment.id));
+    }
   };
 
   return { find, applyEdit, applyDelete };

@@ -23,10 +23,14 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
+import { collection, doc, onSnapshot, orderBy, query, setDoc } from 'firebase/firestore';
+import { db } from '../../firebase/config';
 import { useAuth } from '../../context/AuthContext';
-import { usePaymentLinks } from './usePaymentLinks';
-import { useInventory } from '../../context/InventoryContext';
-import type { CashAccount, CashAccountType, CashEntry } from '../../types/inventory';
+import { StaffLinkedEntry, usePaymentLinks } from './usePaymentLinks';
+import { removeUndefinedFields, useInventory } from '../../context/InventoryContext';
+import { useTrade } from '../../context/TradeContext';
+import { recordDriverPayment, useOwnerRides } from '../../hooks/useRides';
+import type { CashAccount, CashAccountType, CashEntry, DriverPayment, Purchase } from '../../types/inventory';
 import {
   addCashAccount,
   addCashEntries,
@@ -48,8 +52,10 @@ import {
   monthName,
   statementMonths,
 } from '../../utils/cashBankUtils';
-import { fmtDayMonYear, fmtMonthLongYear, istTodayISO } from '../../utils/ridesUtils';
-import { formatINR } from '../../utils/tradeMath';
+import { computeDriverDue, fmtDayMonYear, fmtMonthLongYear, istTodayISO } from '../../utils/ridesUtils';
+import { formatINR, moneyPosition, newId, round2 } from '../../utils/tradeMath';
+import { buildCustomerAccounts, CustomerAccount } from '../trade/customerKhata';
+import { buildSupplierSummaries, SupplierSummary } from '../trade/supplierKhata';
 import { ErrorBox, useBackClose } from '../trade/TradeUI';
 
 // ---------------------------------------------------------------------------
@@ -86,9 +92,27 @@ type Screen =
   | { name: 'account'; id?: string }
   | { name: 'interest'; id: string };
 
+interface StaffPartyItem {
+  id: string;
+  name: string;
+  toPay?: number;
+}
+
+interface DriverPartyItem {
+  uid: string;
+  name: string;
+  due: number;
+}
+
 interface Ctx {
   accounts: CashAccount[];
   entries: CashEntry[];
+  customers: CustomerAccount[];
+  suppliers: SupplierSummary[];
+  staffList: StaffPartyItem[];
+  drivers: DriverPartyItem[];
+  staffEntries: StaffLinkedEntry[];
+  driverPayments: DriverPayment[];
   actor: { uid: string; name: string };
   today: string;
   toast: (title: string, message?: string, tone?: 'saving' | 'success' | 'error') => void;
@@ -191,10 +215,118 @@ const DateButton: React.FC<{ value: string; max: string; onChange: (v: string) =
 // ---------------------------------------------------------------------------
 
 export const CashBankView: React.FC = () => {
-  const { permissions, realUserUid, realUserName } = useAuth();
+  const { permissions, teamMembers, role, realUserUid, realUserName } = useAuth();
   const { showActionToast } = useInventory();
+  const trade = useTrade();
   const canManage = Boolean(permissions.canManageCashBank);
+  const pAny = permissions as any;
+  const canSeeSales = Boolean(permissions.canViewSalesOption);
+  const canSeePurchases = Boolean(permissions.canViewPurchaseOption || permissions.canReceivePurchase);
+  const canSeeStaff = Boolean(pAny.canViewStaffOption);
+  const canSeeStaffSalary = Boolean(pAny.canViewStaffSalary);
+  const canManageRides = Boolean(permissions.canManageRides);
+
   const { accounts, entries, loaded, error } = useCashBank(canManage);
+  const { rides, payments: driverPayments } = useOwnerRides(canManage && canManageRides);
+  const [rawStaff, setRawStaff] = useState<{ id: string; name: string }[]>([]);
+  const [staffEntries, setStaffEntries] = useState<StaffLinkedEntry[]>([]);
+
+  useEffect(() => {
+    if (canManage && canSeeSales) trade.loadAllTrade();
+  }, [canManage, canSeeSales, trade.loadAllTrade]);
+
+  useEffect(() => {
+    if (!canManage || !canSeeStaff) {
+      setRawStaff([]);
+      return;
+    }
+    const unsub = onSnapshot(
+      query(collection(db, 'staff'), orderBy('nameKey')),
+      (snap) => {
+        const list: { id: string; name: string }[] = [];
+        snap.forEach((d) => {
+          const data = d.data() as { name?: string };
+          list.push({ id: d.id, name: (data.name || 'Staff').trim() });
+        });
+        setRawStaff(list);
+      },
+      (e) => console.warn('CashBank staff listener error:', e?.message || e)
+    );
+    return () => unsub();
+  }, [canManage, canSeeStaff, role]);
+
+  useEffect(() => {
+    if (!canManage || !canSeeStaff || !canSeeStaffSalary) {
+      setStaffEntries([]);
+      return;
+    }
+    const unsub = onSnapshot(
+      query(collection(db, 'staff_entries'), orderBy('date')),
+      (snap) => {
+        const list: StaffLinkedEntry[] = [];
+        snap.forEach((d) => list.push({ ...(d.data() as StaffLinkedEntry), id: d.id }));
+        setStaffEntries(list);
+      },
+      (e) => console.warn('CashBank staff entries listener error:', e?.message || e)
+    );
+    return () => unsub();
+  }, [canManage, canSeeStaff, canSeeStaffSalary, role]);
+
+  const customers = useMemo<CustomerAccount[]>(() => {
+    if (!canSeeSales) return [];
+    return buildCustomerAccounts(
+      trade.sales,
+      trade.salesReturns,
+      trade.customerAdvances,
+      trade.savedCustomers
+    ).sort((a, b) => b.balanceDue - a.balanceDue || a.name.localeCompare(b.name));
+  }, [canSeeSales, trade.sales, trade.salesReturns, trade.customerAdvances, trade.savedCustomers]);
+
+  const suppliers = useMemo<SupplierSummary[]>(() => {
+    if (!canSeePurchases) return [];
+    return buildSupplierSummaries(trade.purchases, trade.savedSuppliers);
+  }, [canSeePurchases, trade.purchases, trade.savedSuppliers]);
+
+  const staffList = useMemo<StaffPartyItem[]>(() => {
+    if (!canSeeStaff) return [];
+    return rawStaff.map((s) => {
+      if (!canSeeStaffSalary) return { id: s.id, name: s.name };
+      const mine = staffEntries.filter((e) => e.staffId === s.id);
+      const earn = mine.filter((e) => e.kind === 'salary' || e.kind === 'work').reduce((a, e) => a + (e.amount || 0), 0);
+      const paid = mine.filter((e) => e.kind !== 'salary' && e.kind !== 'work').reduce((a, e) => a + (e.amount || 0), 0);
+      return { id: s.id, name: s.name, toPay: Math.round(earn - paid) };
+    });
+  }, [canSeeStaff, canSeeStaffSalary, rawStaff, staffEntries]);
+
+  const drivers = useMemo<DriverPartyItem[]>(() => {
+    if (!canManageRides) return [];
+    const map = new Map<string, { uid: string; name: string }>();
+    for (const m of teamMembers) {
+      if (m.role === 'driver' && m.status === 'active') {
+        map.set(m.uid, { uid: m.uid, name: m.displayName || m.email || 'Driver' });
+      }
+    }
+    for (const r of rides) {
+      if (r.driverUid && !map.has(r.driverUid)) {
+        map.set(r.driverUid, { uid: r.driverUid, name: r.driverName || 'Driver' });
+      }
+    }
+    for (const dp of driverPayments) {
+      if (dp.driverUid && !map.has(dp.driverUid)) {
+        map.set(dp.driverUid, { uid: dp.driverUid, name: dp.driverName || 'Driver' });
+      }
+    }
+    const list: DriverPartyItem[] = [];
+    map.forEach(({ uid, name }) => {
+      const due = computeDriverDue(
+        rides.filter((r) => r.driverUid === uid),
+        driverPayments.filter((dp) => dp.driverUid === uid)
+      );
+      list.push({ uid, name, due });
+    });
+    return list.sort((a, b) => b.due - a.due || a.name.localeCompare(b.name));
+  }, [canManageRides, teamMembers, rides, driverPayments]);
+
   const [stack, setStack] = useState<Screen[]>([{ name: 'home' }]);
   const [openEntryId, setOpenEntryId] = useState<string | null>(null);
   const today = istTodayISO();
@@ -206,6 +338,12 @@ export const CashBankView: React.FC = () => {
   const ctx: Ctx = {
     accounts,
     entries,
+    customers,
+    suppliers,
+    staffList,
+    drivers,
+    staffEntries,
+    driverPayments,
     actor: { uid: realUserUid, name: realUserName || 'User' },
     today,
     toast: showActionToast,
@@ -646,7 +784,27 @@ const AccountPage: React.FC<{ ctx: Ctx; id?: string; onBack: () => void }> = ({ 
 // Receive / Pay
 // ---------------------------------------------------------------------------
 
-type Party = { kind: 'account'; id: string; name: string } | { kind: 'name'; name: string };
+type Party =
+  | { kind: 'customer'; key: string; name: string }
+  | { kind: 'supplier'; key: string; name: string }
+  | { kind: 'staff'; id: string; name: string }
+  | { kind: 'driver'; id: string; name: string }
+  | { kind: 'account'; id: string; name: string }
+  | { kind: 'name'; name: string };
+
+const supBillTime = (p: Purchase) => {
+  const d = (p.receipts || []).find((r) => r.billDate)?.billDate || p.createdAt;
+  const t = new Date(d && d.length === 10 ? `${d}T12:00:00` : d).getTime();
+  return isNaN(t) ? 0 : t;
+};
+
+const ROLE_TAG: Record<Exclude<Party['kind'], 'name'>, { label: string; cls: string }> = {
+  customer: { label: 'Customer', cls: 'bg-indigo-50 text-indigo-700' },
+  supplier: { label: 'Supplier', cls: 'bg-amber-50 text-amber-800' },
+  staff: { label: 'Staff', cls: 'bg-violet-50 text-violet-700' },
+  driver: { label: 'Driver', cls: 'bg-sky-50 text-sky-700' },
+  account: { label: 'Account', cls: 'bg-slate-100 text-slate-600' },
+};
 
 const PartyPicker: React.FC<{ ctx: Ctx; onPick: (p: Party) => void; onClose: () => void }> = ({ ctx, onPick, onClose }) => {
   const [q, setQ] = useState('');
@@ -654,9 +812,43 @@ const PartyPicker: React.FC<{ ctx: Ctx; onPick: (p: Party) => void; onClose: () 
   useEffect(() => {
     ref.current?.focus();
   }, []);
-  const query = q.trim().toLowerCase();
-  const list = ctx.accounts.filter((a) => a.name.toLowerCase().includes(query));
-  const exact = ctx.accounts.some((a) => a.name.toLowerCase() === query);
+  const qTrim = q.trim();
+  const queryLower = qTrim.toLowerCase();
+  const matches = (name: string, extra?: string) =>
+    !queryLower || name.toLowerCase().includes(queryLower) || Boolean(extra && extra.toLowerCase().includes(queryLower));
+
+  const customerItems = ctx.customers.filter((c) => matches(c.name, c.phone));
+  const supplierItems = ctx.suppliers.filter((s) => matches(s.name, s.phone));
+  const staffItems = ctx.staffList.filter((s) => matches(s.name));
+  const driverItems = ctx.drivers.filter((d) => matches(d.name));
+  const accountItems = ctx.accounts.filter((a) => matches(a.name));
+
+  const exact =
+    Boolean(queryLower) &&
+    (customerItems.some((c) => c.name.trim().toLowerCase() === queryLower) ||
+      supplierItems.some((s) => s.name.trim().toLowerCase() === queryLower) ||
+      staffItems.some((s) => s.name.trim().toLowerCase() === queryLower) ||
+      driverItems.some((d) => d.name.trim().toLowerCase() === queryLower) ||
+      accountItems.some((a) => a.name.trim().toLowerCase() === queryLower));
+
+  const totalMatches =
+    customerItems.length + supplierItems.length + staffItems.length + driverItems.length + accountItems.length;
+
+  const GroupHeader: React.FC<{ title: string }> = ({ title }) => (
+    <div className="px-1 pt-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+      {title}
+    </div>
+  );
+
+  const RoleBadge: React.FC<{ kind: Exclude<Party['kind'], 'name'> }> = ({ kind }) => {
+    const tag = ROLE_TAG[kind];
+    return (
+      <span className={`inline-block shrink-0 px-1.5 py-0.5 rounded-md text-[10px] font-semibold ${tag.cls}`}>
+        {tag.label}
+      </span>
+    );
+  };
+
   return (
     <CenterDialog title="Select party" onClose={onClose}>
       <div className="relative">
@@ -665,28 +857,165 @@ const PartyPicker: React.FC<{ ctx: Ctx; onPick: (p: Party) => void; onClose: () 
           ref={ref}
           value={q}
           onChange={(e) => setQ(e.target.value)}
-          placeholder="Search account or type a name"
+          placeholder="Search party or type a name"
           className={`${inputCls} pl-9`}
           autoComplete="off"
         />
       </div>
-      <div className="max-h-[50vh] overflow-y-auto -mx-1">
-        {q.trim() && !exact && (
-          <button type="button" onClick={() => onPick({ kind: 'name', name: q.trim() })} className="w-full text-left px-1 py-3 border-t border-slate-100 cursor-pointer">
-            <div className="text-sm font-semibold text-slate-900">Use “{q.trim()}”</div>
-            <div className="text-xs text-slate-500">A name that is not one of your accounts</div>
+      <div className="max-h-[55vh] overflow-y-auto -mx-1">
+        {qTrim && !exact && (
+          <button
+            type="button"
+            onClick={() => onPick({ kind: 'name', name: qTrim })}
+            className="w-full text-left px-1 py-3 border-t border-slate-100 cursor-pointer"
+          >
+            <div className="text-sm font-semibold text-slate-900">Use “{qTrim}”</div>
+            <div className="text-xs text-slate-500">Other name</div>
           </button>
         )}
-        {list.map((a) => (
-          <button key={a.id} type="button" onClick={() => onPick({ kind: 'account', id: a.id, name: a.name })} className="w-full text-left px-1 py-3 border-t border-slate-100 flex items-center gap-2 cursor-pointer">
-            <span className="flex-1 min-w-0">
-              <span className="block text-sm font-semibold text-slate-900 truncate">{a.name}</span>
-              <span className="block text-xs text-slate-500">{typeLabel(a.type)}</span>
-            </span>
-            <span className="font-mono text-xs font-semibold text-slate-500">bal {moneyShort(accountBalance(a, ctx.entries))}</span>
-          </button>
-        ))}
-        {!list.length && !q.trim() && <div className="text-sm text-slate-500 py-4">No accounts yet</div>}
+
+        {customerItems.length > 0 && (
+          <div>
+            <GroupHeader title="Customers" />
+            {customerItems.map((c) => (
+              <button
+                key={`cust-${c.key}`}
+                type="button"
+                onClick={() => onPick({ kind: 'customer', key: c.key, name: c.name })}
+                className="w-full text-left px-1 py-2.5 border-t border-slate-100 flex items-center gap-2 cursor-pointer hover:bg-slate-50"
+              >
+                <span className="flex-1 min-w-0 flex items-center gap-1.5">
+                  <span className="text-sm font-semibold text-slate-900 truncate">{c.name}</span>
+                  <RoleBadge kind="customer" />
+                </span>
+                <span
+                  className={`font-mono text-xs font-semibold shrink-0 whitespace-nowrap ${
+                    c.balanceDue > 0.009 ? 'text-rose-600' : c.balanceDue < -0.009 ? 'text-emerald-700' : 'text-slate-400'
+                  }`}
+                >
+                  {c.balanceDue > 0.009
+                    ? `due ${moneyShort(c.balanceDue)}`
+                    : c.balanceDue < -0.009
+                    ? `adv ${moneyShort(-c.balanceDue)}`
+                    : 'Settled'}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {supplierItems.length > 0 && (
+          <div>
+            <GroupHeader title="Suppliers" />
+            {supplierItems.map((s) => (
+              <button
+                key={`sup-${s.key}`}
+                type="button"
+                onClick={() => onPick({ kind: 'supplier', key: s.key, name: s.name })}
+                className="w-full text-left px-1 py-2.5 border-t border-slate-100 flex items-center gap-2 cursor-pointer hover:bg-slate-50"
+              >
+                <span className="flex-1 min-w-0 flex items-center gap-1.5">
+                  <span className="text-sm font-semibold text-slate-900 truncate">{s.name}</span>
+                  <RoleBadge kind="supplier" />
+                </span>
+                <span
+                  className={`font-mono text-xs font-semibold shrink-0 whitespace-nowrap ${
+                    s.balanceToPay > 0.009 ? 'text-rose-600' : 'text-slate-400'
+                  }`}
+                >
+                  {s.balanceToPay > 0.009 ? `due ${moneyShort(s.balanceToPay)}` : 'Settled'}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {staffItems.length > 0 && (
+          <div>
+            <GroupHeader title="Staff" />
+            {staffItems.map((s) => (
+              <button
+                key={`staff-${s.id}`}
+                type="button"
+                onClick={() => onPick({ kind: 'staff', id: s.id, name: s.name })}
+                className="w-full text-left px-1 py-2.5 border-t border-slate-100 flex items-center gap-2 cursor-pointer hover:bg-slate-50"
+              >
+                <span className="flex-1 min-w-0 flex items-center gap-1.5">
+                  <span className="text-sm font-semibold text-slate-900 truncate">{s.name}</span>
+                  <RoleBadge kind="staff" />
+                </span>
+                {s.toPay !== undefined && (
+                  <span
+                    className={`font-mono text-xs font-semibold shrink-0 whitespace-nowrap ${
+                      s.toPay > 0 ? 'text-rose-600' : s.toPay < 0 ? 'text-amber-700' : 'text-slate-400'
+                    }`}
+                  >
+                    {s.toPay > 0
+                      ? `to pay ${moneyShort(s.toPay)}`
+                      : s.toPay < 0
+                      ? `adv ${moneyShort(-s.toPay)}`
+                      : 'Settled'}
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {driverItems.length > 0 && (
+          <div>
+            <GroupHeader title="Drivers" />
+            {driverItems.map((d) => (
+              <button
+                key={`drv-${d.uid}`}
+                type="button"
+                onClick={() => onPick({ kind: 'driver', id: d.uid, name: d.name })}
+                className="w-full text-left px-1 py-2.5 border-t border-slate-100 flex items-center gap-2 cursor-pointer hover:bg-slate-50"
+              >
+                <span className="flex-1 min-w-0 flex items-center gap-1.5">
+                  <span className="text-sm font-semibold text-slate-900 truncate">{d.name}</span>
+                  <RoleBadge kind="driver" />
+                </span>
+                <span
+                  className={`font-mono text-xs font-semibold shrink-0 whitespace-nowrap ${
+                    d.due > 0 ? 'text-rose-600' : 'text-slate-400'
+                  }`}
+                >
+                  {d.due > 0 ? `due ${moneyShort(d.due)}` : 'Settled'}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {accountItems.length > 0 && (
+          <div>
+            <GroupHeader title="My accounts" />
+            {accountItems.map((a) => (
+              <button
+                key={a.id}
+                type="button"
+                onClick={() => onPick({ kind: 'account', id: a.id, name: a.name })}
+                className="w-full text-left px-1 py-2.5 border-t border-slate-100 flex items-center gap-2 cursor-pointer hover:bg-slate-50"
+              >
+                <span className="flex-1 min-w-0">
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-sm font-semibold text-slate-900 truncate">{a.name}</span>
+                    <RoleBadge kind="account" />
+                  </span>
+                  <span className="block text-[11px] text-slate-500">{typeLabel(a.type)}</span>
+                </span>
+                <span className="font-mono text-xs font-semibold text-slate-500 shrink-0 whitespace-nowrap">
+                  bal {moneyShort(accountBalance(a, ctx.entries))}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {totalMatches === 0 && !qTrim && (
+          <div className="text-sm text-slate-500 py-4">No parties or accounts yet</div>
+        )}
       </div>
     </CenterDialog>
   );
@@ -694,6 +1023,8 @@ const PartyPicker: React.FC<{ ctx: Ctx; onPick: (p: Party) => void; onClose: () 
 
 const MoneyPage: React.FC<{ ctx: Ctx; kind: 'receive' | 'pay'; onBack: () => void }> = ({ ctx, kind, onBack }) => {
   const { accounts, entries, today } = ctx;
+  const { permissions } = useAuth();
+  const trade = useTrade();
   const rec = kind === 'receive';
   const [date, setDate] = useState(today);
   const [mode, setMode] = useState<'Cash' | 'Bank'>('Cash');
@@ -703,6 +1034,7 @@ const MoneyPage: React.FC<{ ctx: Ctx; kind: 'receive' | 'pay'; onBack: () => voi
   const [picking, setPicking] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
 
   const modeAccounts = accounts.filter((a) => (mode === 'Cash' ? isCashType(a) : !isCashType(a)));
   const chosen = modeAccounts.find((a) => a.id === accountId) || modeAccounts[0];
@@ -717,14 +1049,35 @@ const MoneyPage: React.FC<{ ctx: Ctx; kind: 'receive' | 'pay'; onBack: () => voi
   const amt = toNum(amount);
 
   const save = async () => {
+    if (busy || busyRef.current) return;
     setErr(null);
     if (!party) return setErr('Choose a party');
     if (amt <= 0) return setErr('Enter an amount');
     if (!chosen) return setErr('Choose an account');
     if (party.kind === 'account' && party.id === chosen.id) return setErr('Choose a different account');
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return setErr('No internet connection — nothing was saved. Please try again.');
+    }
+
+    const isPayDriver = !rec && party.kind === 'driver';
+    const saveAmt = isPayDriver ? Math.round(amt) : round2(amt);
+    if (isPayDriver) {
+      if (!(saveAmt > 0)) return setErr('Enter an amount more than ₹0');
+      if (Math.abs(amt - saveAmt) > 0.001) return setErr('Driver payments must be in whole rupees.');
+    }
+
     const stub = (accountId2: string, k: 'in' | 'out'): CashEntry => ({
-      id: 'new-' + accountId2 + k, accountId: accountId2, date, kind: k, amount: amt, title: '', note: '', source: 'manual',
-      createdByUid: '', createdByName: '', createdAt: null,
+      id: 'new-' + accountId2 + k,
+      accountId: accountId2,
+      date,
+      kind: k,
+      amount: saveAmt,
+      title: '',
+      note: '',
+      source: 'manual',
+      createdByUid: '',
+      createdByName: '',
+      createdAt: null,
     });
     const proposed = [...entries];
     const touched: string[] = [chosen.id];
@@ -738,22 +1091,204 @@ const MoneyPage: React.FC<{ ctx: Ctx; kind: 'receive' | 'pay'; onBack: () => voi
     }
     const msg = checkAccounts(accounts, proposed, touched);
     if (msg) return setErr(msg);
+
+    const payMode = isCashType(chosen) ? 'cash' : 'bank';
+
+    const finishWithCashEntry = async (
+      entryData: {
+        kind: 'in' | 'out';
+        title: string;
+        note?: string;
+        source?: 'manual' | 'payment';
+        linkType?: 'customer_payment' | 'supplier_payment' | 'staff_payment' | 'driver_payment';
+        linkId?: string;
+      },
+      savedPaymentFirst: boolean
+    ) => {
+      try {
+        await addCashEntries(ctx.actor, [
+          {
+            accountId: chosen.id,
+            date,
+            kind: entryData.kind,
+            amount: saveAmt,
+            title: entryData.title,
+            note: entryData.note || '',
+            source: entryData.source,
+            linkType: entryData.linkType,
+            linkId: entryData.linkId,
+          },
+        ]);
+      } catch (cbErr) {
+        if (savedPaymentFirst) {
+          setErr('Saved, but not added to Cash & Bank');
+          ctx.toast('Saved, but not added to Cash & Bank', friendlyCashError(cbErr), 'error');
+          setParty(null);
+          setAmount('');
+          return false;
+        }
+        throw cbErr;
+      }
+      return true;
+    };
+
     try {
+      busyRef.current = true;
       setBusy(true);
+
       if (party.kind === 'account') {
         const from = accounts.find((a) => a.id === (rec ? party.id : chosen.id));
         const to = accounts.find((a) => a.id === (rec ? chosen.id : party.id));
         if (!from || !to) throw new Error('Account not found');
-        await addCashTransfers(ctx.actor, [{ fromId: from.id, fromName: from.name, toId: to.id, toName: to.name, amount: amt, date }]);
+        await addCashTransfers(ctx.actor, [
+          { fromId: from.id, fromName: from.name, toId: to.id, toName: to.name, amount: saveAmt, date },
+        ]);
+      } else if (rec && party.kind === 'customer') {
+        if (!permissions.canRecordPayments) {
+          throw new Error('Your role is not allowed to record payments.');
+        }
+        if (!trade.tradeFullyLoaded) {
+          throw new Error('Still loading customer bills — please try again.');
+        }
+        const customer = ctx.customers.find((c) => c.key === party.key);
+        if (!customer) throw new Error('Customer not found.');
+        const linkId = newId();
+        await trade.recordBatchCustomerPayments({
+          date,
+          groups: [
+            {
+              partyKey: customer.key,
+              partyName: customer.name,
+              partyPhone: customer.phone || undefined,
+              unpaidSaleIds: customer.unpaidBills.map((b) => b.id),
+              balanceDueBefore: customer.balanceDue,
+              lines: [{ id: linkId, mode: payMode, amount: saveAmt }],
+            },
+          ],
+        });
+        const ok = await finishWithCashEntry(
+          {
+            kind: 'in',
+            title: customer.name,
+            source: 'payment',
+            linkType: 'customer_payment',
+            linkId,
+          },
+          true
+        );
+        if (!ok) return;
+      } else if (!rec && party.kind === 'supplier') {
+        if (!permissions.canRecordPurchasePayments) {
+          throw new Error('Your role is not allowed to record supplier payments.');
+        }
+        const s = ctx.suppliers.find((x) => x.key === party.key);
+        if (!s) throw new Error('Supplier not found.');
+        if (saveAmt > s.balanceToPay + 0.009) {
+          throw new Error(`${s.name}: only ${moneyShort(s.balanceToPay)} is due.`);
+        }
+        const linkId = newId();
+        let left = saveAmt;
+        const openingPay = round2(Math.min(left, Math.max(0, -s.openingDue)));
+        if (openingPay > 0.009) {
+          await trade.saveSupplier({
+            docId: s.savedId,
+            details: { name: s.name, phone: s.phone, address: s.address, gstin: s.gstin },
+            openingDue: round2(s.openingDue + openingPay),
+          });
+          left = round2(left - openingPay);
+        }
+        const unpaid = trade.purchases
+          .filter((po) => s.purchaseIds.includes(po.id) && po.status !== 'cancelled' && moneyPosition(po).balance > 0.009)
+          .sort((a, b) => supBillTime(a) - supBillTime(b));
+        for (const po of unpaid) {
+          if (left <= 0.009) break;
+          const pay = round2(Math.min(left, moneyPosition(po).balance));
+          await trade.recordPurchasePayment(po.id, { amount: pay, date, mode: payMode, groupId: linkId });
+          left = round2(left - pay);
+        }
+        const ok = await finishWithCashEntry(
+          {
+            kind: 'out',
+            title: s.name,
+            source: 'payment',
+            linkType: 'supplier_payment',
+            linkId,
+          },
+          true
+        );
+        if (!ok) return;
+      } else if (!rec && party.kind === 'staff') {
+        if (!(permissions as any).canPayStaffSalary) {
+          throw new Error('Your role is not allowed to pay staff salary.');
+        }
+        const staffRef = doc(collection(db, 'staff_entries'));
+        await setDoc(
+          staffRef,
+          removeUndefinedFields({
+            id: staffRef.id,
+            staffId: party.id,
+            kind: 'payment',
+            amount: saveAmt,
+            date,
+            mode: payMode,
+            createdAt: new Date().toISOString(),
+            createdBy: ctx.actor.uid || undefined,
+            createdByName: ctx.actor.name || undefined,
+          })
+        );
+        const ok = await finishWithCashEntry(
+          {
+            kind: 'out',
+            title: party.name,
+            note: 'Salary paid',
+            source: 'payment',
+            linkType: 'staff_payment',
+            linkId: staffRef.id,
+          },
+          true
+        );
+        if (!ok) return;
+      } else if (!rec && party.kind === 'driver') {
+        if (!permissions.canManageRides) {
+          throw new Error('Your role is not allowed to pay drivers.');
+        }
+        const month = date.slice(0, 7);
+        const savedDriverPayId = await recordDriverPayment({
+          driverUid: party.id,
+          driverName: party.name,
+          type: 'payment',
+          amount: saveAmt,
+          mode: payMode,
+          date,
+          month,
+          note: '',
+          actor: ctx.actor,
+        });
+        const ok = await finishWithCashEntry(
+          {
+            kind: 'out',
+            title: party.name,
+            note: `Rides ${fmtMonthLongYear(month)}`,
+            source: 'payment',
+            linkType: 'driver_payment',
+            linkId: savedDriverPayId,
+          },
+          true
+        );
+        if (!ok) return;
       } else {
-        await addCashEntries(ctx.actor, [{ accountId: chosen.id, date, kind: rec ? 'in' : 'out', amount: amt, title: party.name }]);
+        await addCashEntries(ctx.actor, [
+          { accountId: chosen.id, date, kind: rec ? 'in' : 'out', amount: saveAmt, title: party.name },
+        ]);
       }
-      ctx.toast(rec ? 'Received' : 'Paid', moneyShort(amt), 'success');
+
+      ctx.toast(rec ? 'Received' : 'Paid', moneyShort(saveAmt), 'success');
       setParty(null);
       setAmount('');
     } catch (e) {
       setErr(friendlyCashError(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -800,10 +1335,17 @@ const MoneyPage: React.FC<{ ctx: Ctx; kind: 'receive' | 'pay'; onBack: () => voi
         <button
           type="button"
           onClick={() => setPicking(true)}
-          className={`${inputCls} flex items-center justify-between text-left font-semibold cursor-pointer`}
+          className={`${inputCls} flex items-center justify-between gap-2 text-left font-semibold cursor-pointer`}
           aria-label="Party"
         >
-          <span className={`truncate ${party ? '' : 'text-slate-400'}`}>{party ? party.name : 'Select party…'}</span>
+          <span className="flex-1 min-w-0 flex items-center gap-1.5">
+            <span className={`truncate ${party ? '' : 'text-slate-400'}`}>{party ? party.name : 'Select party…'}</span>
+            {party && party.kind !== 'name' && (
+              <span className={`shrink-0 px-1.5 py-0.5 rounded-md text-[10px] font-semibold ${ROLE_TAG[party.kind].cls}`}>
+                {ROLE_TAG[party.kind].label}
+              </span>
+            )}
+          </span>
           <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
         </button>
         <div className="flex gap-2.5">
@@ -865,15 +1407,18 @@ const EntryDialog: React.FC<{ ctx: Ctx; entry: CashEntry; onClose: () => void }>
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
 
   const changed = toNum(amount) !== entry.amount || date !== entry.date || note.trim() !== (entry.note || '') || (!entry.transferId && accountId !== entry.accountId);
   const mismatch = account ? interestMismatch(account, entries, entry, today) : null;
-  const links = usePaymentLinks();
+  const links = usePaymentLinks({
+    staffEntries: ctx.staffEntries,
+    driverPayments: ctx.driverPayments,
+  });
   const link = links.find(entry);
-  // A payment whose records we found follows this entry; any other payment entry keeps the old warning
-  const linked = entry.source === 'payment' && !link;
 
   const save = async () => {
+    if (busy || busyRef.current) return;
     setErr(null);
     const amt = toNum(amount);
     if (amt <= 0) return setErr('Enter an amount');
@@ -886,6 +1431,7 @@ const EntryDialog: React.FC<{ ctx: Ctx; entry: CashEntry; onClose: () => void }>
     const msg = checkAccounts(accounts, proposed, touched);
     if (msg) return setErr(msg);
     try {
+      busyRef.current = true;
       setBusy(true);
       // Change the real payment first, so a payment that is locked or cannot change leaves this entry as it was
       if (link && (date !== entry.date || amt !== entry.amount)) await links.applyEdit(link, { date, amount: amt });
@@ -894,17 +1440,20 @@ const EntryDialog: React.FC<{ ctx: Ctx; entry: CashEntry; onClose: () => void }>
       onClose();
     } catch (e) {
       setErr(friendlyCashError(e));
+      busyRef.current = false;
       setBusy(false);
     }
   };
 
   const remove = async () => {
+    if (busy || busyRef.current) return;
     setErr(null);
     const gone = new Set([entry.id, ...(partner ? [partner.id] : [])]);
     const msg = checkAccounts(accounts, entries.filter((e) => !gone.has(e.id)), [entry.accountId, ...(partner ? [partner.accountId] : [])]);
     if (msg) return setErr(msg);
-    if (link && !link.canDelete) return setErr('This entry also covers money that is not on a bill, so it cannot be deleted here. Change it from the customer or supplier screen.');
+    if (link && !link.canDelete) return setErr('This entry does not match the linked payment total, so it cannot be deleted here. Change it from the party screen.');
     try {
+      busyRef.current = true;
       setBusy(true);
       if (link) await links.applyDelete(link);
       await deleteCashEntry(entry, partner);
@@ -912,9 +1461,22 @@ const EntryDialog: React.FC<{ ctx: Ctx; entry: CashEntry; onClose: () => void }>
       onClose();
     } catch (e) {
       setErr(friendlyCashError(e));
+      busyRef.current = false;
       setBusy(false);
     }
   };
+
+  const deleteConfirmHint = partner
+    ? 'Both sides of the transfer will be removed.'
+    : link
+    ? link.kind === 'customer'
+      ? 'The linked customer payment will be removed too, so the amount the customer owes goes back up.'
+      : link.kind === 'supplier'
+      ? 'The linked supplier payment will be removed too, so the amount due to the supplier goes back up.'
+      : link.kind === 'staff'
+      ? 'The linked staff payment will be removed too.'
+      : 'The linked driver payment will be removed too, so the amount due to the driver goes back up.'
+    : 'The account balance will change.';
 
   return (
     <CenterDialog title={entry.kind === 'in' ? 'Money in' : 'Money out'} subtitle={entry.title} onClose={onClose}>
@@ -926,20 +1488,14 @@ const EntryDialog: React.FC<{ ctx: Ctx; entry: CashEntry; onClose: () => void }>
           {money(Math.abs(mismatch.difference))}
         </div>
       )}
-      {linked && (
-        <div className="bg-amber-50 border border-amber-300 rounded-xl p-2.5 text-[13px] text-slate-700">
-          {entry.linkType === 'customer_payment' ? 'This entry comes from a customer payment (Receive Payments). Changing or deleting it here does not change that payment, so change it there too.' : entry.linkType === 'supplier_payment' ? 'This entry comes from a supplier payment (Purchase). Changing or deleting it here does not change that payment, so change it there too.' : entry.linkType === 'staff_payment' ? 'This entry comes from a staff payment (Staff). Changing or deleting it here does not change that payment, so change it there too.' : 'This entry comes from a payment made in Rides. Changing or deleting it here does not change that payment, so change it there too.'}
-        </div>
-      )}
-      {link && (
-        <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-2.5 text-[13px] text-slate-700">
-          {link.kind === 'customer' ? 'This entry is linked to a customer payment.' : 'This entry is linked to a supplier payment.'} Changing the date{link.canChangeAmount ? ', amount' : ''} or deleting it here changes that payment too.
-          {!link.canChangeAmount && ' The amount can only be changed from the customer or supplier screen.'}
-        </div>
-      )}
       <label className="block">
         <span className="block text-[11px] font-bold text-slate-600 mb-1">Amount</span>
         <input value={amount} onChange={(e) => setAmount(e.target.value)} disabled={!!link && !link.canChangeAmount} inputMode="decimal" className={`${inputCls} font-mono font-bold text-lg disabled:bg-slate-100 disabled:text-slate-500`} />
+        {link && !link.canChangeAmount && (
+          <span className="block text-[11px] text-slate-500 mt-1">
+            Amount can&apos;t be changed here because this payment covers multiple records.
+          </span>
+        )}
       </label>
       <div className="grid grid-cols-2 gap-2.5">
         <label className="block">
@@ -977,7 +1533,7 @@ const EntryDialog: React.FC<{ ctx: Ctx; entry: CashEntry; onClose: () => void }>
       {confirmDelete ? (
         <div className="border border-rose-200 bg-rose-50 rounded-xl p-3 space-y-2.5">
           <div className="font-bold text-sm text-slate-900">Delete this entry?</div>
-          <div className="text-xs text-rose-800">{partner ? 'Both sides of the transfer will be removed.' : link ? (link.kind === 'customer' ? 'The linked customer payment will be removed too, so the amount the customer owes goes back up.' : 'The linked supplier payment will be removed too, so the amount due to the supplier goes back up.') : 'The account balance will change.'}</div>
+          <div className="text-xs text-rose-800">{deleteConfirmHint}</div>
           <div className="grid grid-cols-2 gap-2">
             <button type="button" onClick={() => setConfirmDelete(false)} className="h-11 rounded-xl bg-white border border-slate-300 text-sm font-semibold cursor-pointer">
               Cancel

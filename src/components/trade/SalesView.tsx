@@ -16,6 +16,7 @@ import {
   BatteryCharging,
   Receipt,
   UserPlus,
+  Loader2,
   X,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
@@ -31,14 +32,23 @@ import {
   sumLines,
   todayISODate,
 } from '../../utils/tradeMath';
-import { saleInvoiceFileName, saleInvoicePdf, saleInvoiceTitle, salesReturnPdf } from '../../utils/tradeDocuments';
+import {
+  saleInvoiceFileName,
+  saleInvoicePdf,
+  saleInvoiceTitle,
+  salesReturnFileName,
+  salesReturnPdf,
+  salesReturnTitle,
+} from '../../utils/tradeDocuments';
 import { downloadExcelFile } from '../../utils/fileDownload';
 import { formatShortDate } from '../../utils/numberFormat';
 import { canChangeEntry, formatLockReason } from '../../utils/changeWindow';
 import { NewSalePage } from './NewSalePage';
+import { NewSalesReturnPage } from './NewSalesReturnPage';
 import { buildCustomerAccounts, CustomerAccount, customerNameKey, customerPhoneKey, getCustomerKey } from './customerKhata';
 import { CustomerAccountPage } from './CustomerAccountPage';
 import { ReceivePaymentsPage } from './ReceivePaymentsPage';
+import { CustomerReceivePaymentPage } from './CustomerReceivePaymentPage';
 import { BatteryCheckView } from './BatteryCheckView';
 import {
   Chip,
@@ -143,6 +153,12 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
   const activeTab: SalesTab = mode;
   const [menuOpen, setMenuOpen] = useState(false);
 
+  useEffect(() => {
+    if (mode === 'customers') {
+      trade.loadAllTrade();
+    }
+  }, [mode, trade.loadAllTrade]);
+
   // Invoices tab filters & pagination (50 at a time)
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [periodFilter, setPeriodFilter] = useState<PeriodFilter>('30d');
@@ -160,6 +176,7 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
     startWithPhoto?: boolean;
     editingSale?: Sale | null;
   } | null>(null);
+  const [freeReturnPage, setFreeReturnPage] = useState<{ editingReturn?: SalesReturn | null } | null>(null);
   const [detailId, setDetailId] = useState<string | null>(null);
   const [savedPrompt, setSavedPrompt] = useState<Sale | null>(null);
   const [returnDetail, setReturnDetail] = useState<SalesReturn | null>(null);
@@ -176,6 +193,7 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
   const menuRef = useRef<HTMLDivElement>(null);
   const ignoreNextPopRef = useRef(false);
   const newSaleBackRef = useRef<(() => void) | null>(null);
+  const freeReturnBackRef = useRef<(() => void) | null>(null);
   const batteryCheckBackRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -226,6 +244,19 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
     }
   }, []);
 
+  const handleOpenFreeReturn = useCallback((opts?: { editingReturn?: SalesReturn | null }) => {
+    setFreeReturnPage({ editingReturn: opts?.editingReturn ?? null });
+    window.history.pushState({ view: 'new_sales_return' }, '');
+  }, []);
+
+  const handleCloseFreeReturn = useCallback(() => {
+    setFreeReturnPage(null);
+    if (window.history.state?.view === 'new_sales_return') {
+      ignoreNextPopRef.current = true;
+      window.history.back();
+    }
+  }, []);
+
   const handleOpenBatteryCheck = useCallback(() => {
     setBatteryCheckOpen(true);
     window.history.pushState({ view: 'battery_check' }, '');
@@ -271,6 +302,15 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
         }
         return;
       }
+      if (freeReturnPage && window.history.state?.view !== 'new_sales_return') {
+        window.history.pushState({ view: 'new_sales_return' }, '');
+        if (freeReturnBackRef.current) {
+          freeReturnBackRef.current();
+        } else {
+          setFreeReturnPage(null);
+        }
+        return;
+      }
       if (batteryCheckOpen && window.history.state?.view !== 'battery_check') {
         if (batteryCheckBackRef.current) {
           window.history.pushState({ view: 'battery_check' }, '');
@@ -290,7 +330,7 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, [newSalePage, batteryCheckOpen, receivePayOpen, selectedCustomerKey]);
+  }, [newSalePage, freeReturnPage, batteryCheckOpen, receivePayOpen, selectedCustomerKey]);
 
   // Reset pagination slice when filter/period/search changes
   useEffect(() => {
@@ -358,7 +398,8 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
       if (!q) return true;
       return (
         r.returnNumber.toLowerCase().includes(q) ||
-        r.invoiceNumber.toLowerCase().includes(q) ||
+        (r.returnNo || '').toLowerCase().includes(q) ||
+        (r.invoiceNumber || '').toLowerCase().includes(q) ||
         r.customerName.toLowerCase().includes(q) ||
         r.lines.some((l) => l.itemName.toLowerCase().includes(q))
       );
@@ -459,7 +500,8 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
           if (!q) return true;
           return (
             r.returnNumber.toLowerCase().includes(q) ||
-            r.invoiceNumber.toLowerCase().includes(q) ||
+            (r.returnNo || '').toLowerCase().includes(q) ||
+            (r.invoiceNumber || '').toLowerCase().includes(q) ||
             r.customerName.toLowerCase().includes(q) ||
             r.lines.some((l) => l.itemName.toLowerCase().includes(q))
           );
@@ -528,9 +570,9 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
       downloadExcelFile(
         matchingReturns.map((r) => ({
           'Document Type': 'Sales Return',
-          'Return No.': r.returnNumber,
+          'Return No.': r.returnNo?.trim() || r.returnNumber,
           Date: fmtDate(r.date || r.createdAt),
-          'Against Invoice': r.invoiceNumber,
+          'Against Invoice': r.freeReturn || !r.invoiceNumber ? '' : r.invoiceNumber,
           Customer: r.customerName,
           Items: r.lines.map((l) => `${l.itemName} x ${l.quantity}`).join(', '),
           Reason: r.reason,
@@ -553,6 +595,7 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
             return {
               'Document Type': 'Sale Invoice',
               'Doc No.': s.invoiceNumber,
+              'Return No.': '',
               Date: fmtDate(saleBillDay(s) || s.createdAt),
               Customer: s.customer.name,
               Phone: s.customer.phone || '',
@@ -567,18 +610,20 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
             };
           }
           const r = item.data;
+          const isFree = Boolean(r.freeReturn || !r.invoiceNumber);
           return {
             'Document Type': 'Sales Return',
-            'Doc No.': r.returnNumber,
+            'Doc No.': isFree ? '' : r.invoiceNumber,
+            'Return No.': r.returnNo?.trim() || r.returnNumber,
             Date: fmtDate(r.date || r.createdAt),
             Customer: r.customerName,
-            Phone: '',
+            Phone: r.customerPhone || '',
             Items: r.lines.map((l) => `${l.itemName} x ${l.quantity}`).join(', '),
             'Total (₹)': -r.total,
             'Returns (₹)': r.total,
             'Paid (₹)': '',
             'Balance (₹)': '',
-            Status: `Against ${r.invoiceNumber}`,
+            Status: isFree ? '' : `Against ${r.invoiceNumber}`,
             Payment: 'Credit Note',
             'Created by': r.createdByName || '',
           };
@@ -819,7 +864,7 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
       {returnDetail && (
         <ReturnDetailSheet
           r={returnDetail}
-          sale={sales.find((s) => s.id === returnDetail.saleId)}
+          sale={returnDetail.saleId ? sales.find((s) => s.id === returnDetail.saleId) : undefined}
           canEdit={permissions.canEditSalesReturn}
           canDelete={permissions.canDeleteSalesReturn}
           onClose={() => setReturnDetail(null)}
@@ -828,6 +873,11 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
             setDetailId(saleId);
           }}
           onEdit={(ret) => {
+            if (ret.freeReturn || !ret.saleId) {
+              setReturnDetail(null);
+              handleOpenFreeReturn({ editingReturn: ret });
+              return;
+            }
             const parent = sales.find((s) => s.id === ret.saleId);
             if (parent) {
               setReturnDetail(null);
@@ -916,7 +966,11 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
 
       <ConfirmDialog
         open={!!deleteReturnFor}
-        title={`Delete Sales Return ${deleteReturnFor?.returnNumber || ''}?`}
+        title={`Delete Sales Return ${
+          deleteReturnFor?.returnNo?.trim()
+            ? `R ${deleteReturnFor.returnNo.trim()}`
+            : deleteReturnFor?.returnNumber || ''
+        }?`}
         message={`Permanently delete this credit note (${formatINR(deleteReturnFor?.total || 0)}). Any stock that was added back into inventory will be reversed out.`}
         confirmLabel="Delete Return & Adjust Stock"
         withReason
@@ -975,6 +1029,32 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
   }
 
   // ============================================================================
+  // FULL-PAGE NEW / EDIT SALE RETURN (Unlinked return)
+  // ============================================================================
+  if (freeReturnPage) {
+    return (
+      <>
+        <NewSalesReturnPage
+          editingReturn={freeReturnPage.editingReturn}
+          customerAccounts={allCustomers}
+          backHandlerRef={freeReturnBackRef}
+          onCancel={handleCloseFreeReturn}
+          onSaved={() => {
+            if (window.history.state?.view === 'new_sales_return') {
+              window.history.replaceState(
+                selectedCustomerKey ? { view: 'customer_account', customerKey: selectedCustomerKey } : null,
+                ''
+              );
+            }
+            setFreeReturnPage(null);
+          }}
+        />
+        {sharedModals}
+      </>
+    );
+  }
+
+  // ============================================================================
   // FULL-PAGE BATTERY CHECK
   // ============================================================================
   if (batteryCheckOpen) {
@@ -996,11 +1076,19 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
   if (receivePayOpen && permissions.canRecordPayments) {
     return (
       <>
-        <ReceivePaymentsPage
-          initialCustomerKey={receivePayOpen.customerKey || null}
-          customerAccounts={allCustomers}
-          onBack={handleCloseReceivePayments}
-        />
+        {receivePayOpen.customerKey ? (
+          <CustomerReceivePaymentPage
+            customerKey={receivePayOpen.customerKey}
+            customerAccounts={allCustomers}
+            onBack={handleCloseReceivePayments}
+          />
+        ) : (
+          <ReceivePaymentsPage
+            initialCustomerKey={null}
+            customerAccounts={allCustomers}
+            onBack={handleCloseReceivePayments}
+          />
+        )}
         {sharedModals}
       </>
     );
@@ -1216,7 +1304,9 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
                               className="w-full text-left grid gap-2 items-center px-3.5 py-1.5 min-h-[44px] hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer"
                               style={BILL_ROW_GRID}
                             >
-                              <span className="text-[11px] font-bold text-purple-700">Return</span>
+                              <span className="text-[11px] font-bold text-purple-700 leading-tight break-all">
+                                {r.returnNo?.trim() ? `R ${r.returnNo.trim()}` : 'Return'}
+                              </span>
                               <span className="text-sm font-semibold text-slate-900 leading-snug" style={CLAMP_2_LINES}>
                                 {r.customerName}
                               </span>
@@ -1335,19 +1425,31 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
             <div className="px-2.5 sm:px-3.5 py-2.5 min-w-0">
               <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Customers</div>
               <div className="text-[clamp(13px,4vw,17px)] sm:text-[17px] font-bold tabular-nums text-slate-900 mt-0.5 leading-tight whitespace-nowrap">
-                {allCustomers.length}
+                {trade.tradeFullyLoaded ? (
+                  allCustomers.length
+                ) : (
+                  <Loader2 className="w-4 h-4 animate-spin text-slate-400 my-0.5" aria-label="Loading" />
+                )}
               </div>
             </div>
             <div className="px-2.5 sm:px-3.5 py-2.5 min-w-0">
               <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">To collect</div>
               <div className="text-[clamp(13px,4vw,17px)] sm:text-[17px] font-bold tabular-nums text-[#BE123C] mt-0.5 leading-tight whitespace-nowrap">
-                {fmtMoney(totalToCollect)}
+                {trade.tradeFullyLoaded ? (
+                  fmtMoney(totalToCollect)
+                ) : (
+                  <Loader2 className="w-4 h-4 animate-spin text-slate-400 my-0.5" aria-label="Loading" />
+                )}
               </div>
             </div>
             <div className="px-2.5 sm:px-3.5 py-2.5 min-w-0">
               <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Advance</div>
               <div className="text-[clamp(13px,4vw,17px)] sm:text-[17px] font-bold tabular-nums text-emerald-700 mt-0.5 leading-tight whitespace-nowrap">
-                {fmtMoney(totalAdvanceHeld)}
+                {trade.tradeFullyLoaded ? (
+                  fmtMoney(totalAdvanceHeld)
+                ) : (
+                  <Loader2 className="w-4 h-4 animate-spin text-slate-400 my-0.5" aria-label="Loading" />
+                )}
               </div>
             </div>
           </div>
@@ -1375,7 +1477,11 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
             </select>
           </div>
 
-          {filteredSortedCustomers.length === 0 ? (
+          {!trade.tradeFullyLoaded && filteredSortedCustomers.length === 0 ? (
+            <div className="bg-white rounded-2xl border border-slate-200 py-10 flex justify-center shadow-2xs">
+              <Loader2 className="w-5 h-5 animate-spin text-slate-400" aria-label="Loading" />
+            </div>
+          ) : filteredSortedCustomers.length === 0 ? (
             <Empty
               text={
                 allCustomers.length === 0
@@ -1396,7 +1502,9 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
                     {c.name}
                   </span>
 
-                  {c.balanceDue > 0.009 ? (
+                  {!trade.tradeFullyLoaded ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-slate-400 shrink-0" aria-label="Loading" />
+                  ) : c.balanceDue > 0.009 ? (
                     <span className="text-[16px] font-bold text-[#BE123C] tabular-nums shrink-0 whitespace-nowrap">
                       {fmtMoney(c.balanceDue)}
                     </span>
@@ -1553,6 +1661,21 @@ export const SalesView: React.FC<{ mode?: SalesTab }> = ({ mode = 'invoices' }) 
                       <Wallet className="w-4 h-4" />
                     </span>
                     <span>₹ Receive payment</span>
+                  </button>
+                )}
+                {permissions.canCreateSalesReturn && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFabMenuOpen(false);
+                      handleOpenFreeReturn();
+                    }}
+                    className="w-full px-3 py-2.5 rounded-xl text-left text-xs font-bold text-slate-800 hover:bg-rose-50 active:bg-rose-100 flex items-center gap-2.5 transition cursor-pointer"
+                  >
+                    <span className="w-7 h-7 rounded-lg bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
+                      <Undo2 className="w-4 h-4" />
+                    </span>
+                    <span>Sale return</span>
                   </button>
                 )}
                 {permissions.canCreateSalesReturn && (
@@ -1729,68 +1852,83 @@ const ReturnDetailSheet: React.FC<{
   onEdit: (r: SalesReturn) => void;
   onDelete: (r: SalesReturn) => void;
   onError: (m: string) => void;
-}> = ({ r, sale, canEdit, canDelete, onClose, onOpenParentSale, onEdit, onDelete, onError }) => (
-  <Sheet
-    open
-    onClose={onClose}
-    tone="amber"
-    icon={Undo2}
-    title={`${r.returnNumber} · Sales Return`}
-    subtitle={`${r.customerName} · Against ${r.invoiceNumber}`}
-  >
-    <div className="flex gap-1.5 flex-wrap">
-      <Chip tone={r.condition === 'good' ? 'emerald' : 'rose'}>
-        {r.condition === 'good' ? 'Back to stock' : 'Damaged'}
-      </Chip>
-      <Chip tone="slate">Against {r.invoiceNumber}</Chip>
-    </div>
+}> = ({ r, sale, canEdit, canDelete, onClose, onOpenParentSale, onEdit, onDelete, onError }) => {
+  const isFree = Boolean(r.freeReturn || !r.invoiceNumber);
+  const retNo = (r.returnNo || '').trim();
+  const title = retNo ? `R ${retNo} · Sales Return` : `${r.returnNumber} · Sales Return`;
+  const subtitle = isFree ? r.customerName : `${r.customerName} · Against ${r.invoiceNumber}`;
 
-    <div className="rounded-xl border border-slate-200 divide-y divide-slate-100">
-      {r.lines.map((l) => (
-        <div key={l.itemId} className="p-3 text-xs flex justify-between gap-2">
-          <div className="min-w-0">
-            <div className="font-bold text-slate-800 truncate">{l.itemName}</div>
-            <div className="text-slate-500">
-              {l.quantity} {l.unit} × {formatINR(l.rate)}
+  return (
+    <Sheet
+      open
+      onClose={onClose}
+      tone="amber"
+      icon={Undo2}
+      title={title}
+      subtitle={subtitle}
+    >
+      <div className="flex gap-1.5 flex-wrap">
+        <Chip tone={r.condition === 'good' ? 'emerald' : 'rose'}>
+          {r.condition === 'good' ? 'Back to stock' : 'Damaged'}
+        </Chip>
+        {retNo && <Chip tone="amber">Return no. {retNo}</Chip>}
+        {!isFree && <Chip tone="slate">Against {r.invoiceNumber}</Chip>}
+      </div>
+
+      <div className="rounded-xl border border-slate-200 divide-y divide-slate-100">
+        {r.lines.map((l) => (
+          <div key={l.itemId} className="p-3 text-xs flex justify-between gap-2">
+            <div className="min-w-0">
+              <div className="font-bold text-slate-800 truncate">{l.itemName}</div>
+              <div className="text-slate-500">
+                {l.quantity} {l.unit} × {formatINR(l.rate)}
+              </div>
             </div>
+            <div className="font-bold text-slate-900 shrink-0">{formatINR(l.amount)}</div>
           </div>
-          <div className="font-bold text-slate-900 shrink-0">{formatINR(l.amount)}</div>
+        ))}
+      </div>
+
+      <Totals rows={[{ label: 'Credit note total', value: formatINR(r.total), bold: true }]} />
+
+      <div className="text-xs text-slate-500 space-y-1">
+        <div>
+          Reason: <b className="text-slate-800">{r.reason}</b> · {fmtDate(r.date || r.createdAt)} · by{' '}
+          {r.createdByName || '—'}
         </div>
-      ))}
-    </div>
+        {r.notes && (
+          <div>
+            Notes: <span className="text-slate-800">{r.notes}</span>
+          </div>
+        )}
+      </div>
 
-    <Totals rows={[{ label: 'Credit note total', value: formatINR(r.total), bold: true }]} />
-
-    <div className="text-xs text-slate-500">
-      Reason: <b className="text-slate-800">{r.reason}</b> · {fmtDate(r.date || r.createdAt)} · by{' '}
-      {r.createdByName || '—'}
-    </div>
-
-    <div className="flex flex-wrap gap-2 pt-1">
-      <PdfButtons
-        build={() => salesReturnPdf(r, sale)}
-        fileName={`${r.returnNumber}.pdf`}
-        title={`Credit note ${r.returnNumber}`}
-        onError={onError}
-      />
-      {sale && (
-        <SmallButton icon={Eye} onClick={() => onOpenParentSale(sale.id)}>
-          View {sale.invoiceNumber}
-        </SmallButton>
-      )}
-      {canEdit && sale && (
-        <SmallButton tone="indigo" icon={Pencil} onClick={() => onEdit(r)}>
-          Edit
-        </SmallButton>
-      )}
-      {canDelete && (
-        <SmallButton tone="rose" icon={Trash2} onClick={() => onDelete(r)}>
-          Delete
-        </SmallButton>
-      )}
-    </div>
-  </Sheet>
-);
+      <div className="flex flex-wrap gap-2 pt-1">
+        <PdfButtons
+          build={() => salesReturnPdf(r, sale)}
+          fileName={salesReturnFileName(r)}
+          title={salesReturnTitle(r)}
+          onError={onError}
+        />
+        {sale && !isFree && (
+          <SmallButton icon={Eye} onClick={() => onOpenParentSale(sale.id)}>
+            View {sale.invoiceNumber}
+          </SmallButton>
+        )}
+        {canEdit && (sale || isFree) && (
+          <SmallButton tone="indigo" icon={Pencil} onClick={() => onEdit(r)}>
+            Edit
+          </SmallButton>
+        )}
+        {canDelete && (
+          <SmallButton tone="rose" icon={Trash2} onClick={() => onDelete(r)}>
+            Delete
+          </SmallButton>
+        )}
+      </div>
+    </Sheet>
+  );
+};
 
 
 // ---------------------------------------------------------------------------
@@ -2233,6 +2371,7 @@ const SalesReturnSheet: React.FC<{
   const [reason, setReason] = useState(REASONS[0]);
   const [condition, setCondition] = useState<SalesReturnCondition>('good');
   const [date, setDate] = useState(todayISODate());
+  const [returnNo, setReturnNo] = useState('');
   const [notes, setNotes] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -2265,7 +2404,7 @@ const SalesReturnSheet: React.FC<{
     setBusy(false);
     showActionToast('Saving…', `Return for ${sale.invoiceNumber}`, 'saving');
     onClose();
-    createSalesReturn(sale.id, { lines: input, reason, condition, date, notes })
+    createSalesReturn(sale.id, { lines: input, reason, condition, date, notes, returnNo })
       .then((r) => {
         showActionToast(`Return ${r.returnNumber} saved`, `Credit note ${formatINR(r.total)}`, 'success');
       })
@@ -2340,13 +2479,21 @@ const SalesReturnSheet: React.FC<{
           )}
         </div>
       ))}
+      <Field label="Reason">
+        <select className={inputCls} value={reason} onChange={(e) => setReason(e.target.value)}>
+          {REASONS.map((r) => (
+            <option key={r}>{r}</option>
+          ))}
+        </select>
+      </Field>
       <div className="grid grid-cols-2 gap-2">
-        <Field label="Reason">
-          <select className={inputCls} value={reason} onChange={(e) => setReason(e.target.value)}>
-            {REASONS.map((r) => (
-              <option key={r}>{r}</option>
-            ))}
-          </select>
+        <Field label="Return no.">
+          <input
+            className={inputCls}
+            value={returnNo}
+            onChange={(e) => setReturnNo(e.target.value)}
+            placeholder="Optional"
+          />
         </Field>
         <Field label="Date">
           <input className={inputCls} type="date" value={date} onChange={(e) => setDate(e.target.value)} />

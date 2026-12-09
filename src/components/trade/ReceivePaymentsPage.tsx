@@ -192,6 +192,10 @@ export const ReceivePaymentsPage: React.FC<Props> = ({
   const trade = useTrade();
   const { showActionToast } = useInventory();
   const { permissions, realUserUid, realUserName } = useAuth();
+
+  useEffect(() => {
+    trade.loadAllTrade();
+  }, [trade.loadAllTrade]);
   const cashBank = useCashBank(Boolean(permissions.canManageCashBank));
   const cashAccounts = cashBank.accounts.filter((a) => a.type === 'cash');
   const bankAccounts = cashBank.accounts.filter((a) => a.type !== 'cash');
@@ -216,6 +220,7 @@ export const ReceivePaymentsPage: React.FC<Props> = ({
   const [openModePickerKey, setOpenModePickerKey] = useState<string | null>(null);
   const [attemptedSave, setAttemptedSave] = useState(false);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savedResult, setSavedResult] = useState<BatchPaymentResult | null>(null);
 
@@ -391,6 +396,7 @@ export const ReceivePaymentsPage: React.FC<Props> = ({
   };
 
   const handleSave = async () => {
+    if (saving || savingRef.current || !trade.tradeFullyLoaded) return;
     setAttemptedSave(true);
     setSaveError(null);
     setOpenModePickerKey(null);
@@ -418,6 +424,7 @@ export const ReceivePaymentsPage: React.FC<Props> = ({
         .filter((l) => l.amount > 0.009),
     }));
 
+    savingRef.current = true;
     setSaving(true);
     try {
       const result = await trade.recordBatchCustomerPayments({ date, groups });
@@ -454,6 +461,7 @@ export const ReceivePaymentsPage: React.FC<Props> = ({
     } catch (err: any) {
       setSaveError(err?.message || 'Could not save payments. Please try again.');
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -740,7 +748,9 @@ export const ReceivePaymentsPage: React.FC<Props> = ({
             const hasEmptyPartyErr = attemptedSave && validation.emptyPartyKeys.has(card.customerKey);
 
             let statusEl: React.ReactNode;
-            if (partyEntered <= 0.009) {
+            if (!trade.tradeFullyLoaded) {
+              statusEl = <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400" aria-label="Loading" />;
+            } else if (partyEntered <= 0.009) {
               statusEl = (
                 <span className="text-xs font-medium text-slate-400">Nothing entered yet</span>
               );
@@ -786,7 +796,9 @@ export const ReceivePaymentsPage: React.FC<Props> = ({
                         {account.name}
                       </h2>
                       <div className="text-xs mt-0.5">
-                        {account.balanceDue > 0.009 ? (
+                        {!trade.tradeFullyLoaded ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400 my-0.5" aria-label="Loading" />
+                        ) : account.balanceDue > 0.009 ? (
                           <span className="text-slate-500">
                             Due{' '}
                             <span className="font-mono tabular-nums font-bold text-rose-600">
@@ -1041,7 +1053,9 @@ export const ReceivePaymentsPage: React.FC<Props> = ({
                     </div>
                   </div>
                   <div className="text-right shrink-0">
-                    {c.balanceDue > 0.009 ? (
+                    {!trade.tradeFullyLoaded ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400 ml-auto" aria-label="Loading" />
+                    ) : c.balanceDue > 0.009 ? (
                       <>
                         <p className="text-xs font-bold font-mono tabular-nums text-rose-600">
                           Due {fmtMoney(c.balanceDue)}
@@ -1078,7 +1092,7 @@ export const ReceivePaymentsPage: React.FC<Props> = ({
       <div className="pt-1 space-y-2">
         <button
           type="button"
-          disabled={saving || summary.grandTotal <= 0.009}
+          disabled={saving || !trade.tradeFullyLoaded || summary.grandTotal <= 0.009}
           onClick={handleSave}
           className="w-full py-3.5 px-4 rounded-2xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-extrabold text-sm shadow-sm flex items-center justify-center gap-2 transition cursor-pointer"
         >

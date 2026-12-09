@@ -49,6 +49,17 @@ export function saleInvoiceTitle(s: Pick<Sale, 'notes' | 'customer'>): string {
   return no ? `Bill ${no}` : `Bill for ${s.customer?.name || 'customer'}`;
 }
 
+export function salesReturnFileName(r: Pick<SalesReturn, 'returnNo' | 'customerName' | 'date' | 'createdAt'>): string {
+  const no = (r.returnNo || '').trim();
+  const name = (r.customerName || 'Customer').trim();
+  return no ? `Return ${no} - ${name}.pdf` : `Return - ${name} - ${pdfDate(r.date || r.createdAt)}.pdf`;
+}
+
+export function salesReturnTitle(r: Pick<SalesReturn, 'returnNo' | 'returnNumber'>): string {
+  const no = (r.returnNo || '').trim();
+  return no ? `Return ${no}` : `Credit note ${r.returnNumber}`;
+}
+
 /**
  * Swaps app numbers (INV-2026-0044) in a text for the customer's bill no.
  * 'hash' (app screens): "#1196", or the app number if the bill has no bill no.
@@ -246,16 +257,28 @@ function noteTable(pdf: PdfDoc, lines: SalesReturn['lines']) {
 
 export function salesReturnPdf(ret: SalesReturn, sale?: Sale): Blob {
   const pdf = new PdfDoc();
-  header(pdf, 'CREDIT NOTE', ret.returnNumber, pdfDate(ret.date || ret.createdAt));
-  party(pdf, 'Customer', sale?.customer || { name: ret.customerName }, [
-    `Against invoice: ${ret.invoiceNumber}`,
+  const no = (ret.returnNo || '').trim();
+  const refLine = no ? `Return No. ${no}` : `No. ${ret.returnNumber}`;
+  header(pdf, 'CREDIT NOTE', ret.returnNumber, pdfDate(ret.date || ret.createdAt), refLine);
+  const isFree = Boolean(ret.freeReturn || !ret.invoiceNumber);
+  const extra = [
+    !isFree ? `Against invoice: ${ret.invoiceNumber}` : '',
     `Reason: ${ret.reason}`,
     `Condition: ${ret.condition === 'good' ? 'Good - back to stock' : 'Damaged'}`,
-  ]);
+  ].filter(Boolean);
+  party(pdf, 'Customer', sale?.customer || { name: ret.customerName, phone: ret.customerPhone }, extra);
   noteTable(pdf, ret.lines);
   pdf.gap(10);
   pdf.totals([{ label: 'Credit note total', value: pdfMoney(ret.total), bold: true }]);
-  footer(pdf, [ret.notes ? `Notes: ${ret.notes}` : '', 'This amount is credited to the customer against the invoice above.'].filter(Boolean));
+  footer(
+    pdf,
+    [
+      ret.notes ? `Notes: ${ret.notes}` : '',
+      isFree
+        ? 'This amount is credited to the customer account.'
+        : 'This amount is credited to the customer against the invoice above.',
+    ].filter(Boolean)
+  );
   return pdf.toBlob();
 }
 
@@ -290,7 +313,7 @@ export interface StatementSourceRow {
   paidAmount: number | null;
   balanceAfter: number;
   sale?: Pick<Sale, 'invoiceNumber' | 'lines' | 'notes'>;
-  salesReturn?: Pick<SalesReturn, 'returnNumber' | 'invoiceNumber' | 'lines' | 'reason'>;
+  salesReturn?: Pick<SalesReturn, 'returnNumber' | 'returnNo' | 'freeReturn' | 'invoiceNumber' | 'lines' | 'reason'>;
   paymentEntry?: { mode?: string; note?: string };
   advance?: { mode?: string; note?: string };
   isOpening?: boolean;
@@ -360,12 +383,21 @@ function toLedgerRow(r: StatementSourceRow, ref: (text: string) => string): Ledg
       return { ...base, docNo: r.sale ? saleBillNumber(r.sale) : '', type: 'Sale', account: 'Sales A/c.', items: ledgerItems(r.sale?.lines) };
     case 'return': {
       const ret = r.salesReturn;
+      const isFree = Boolean(ret && (ret.freeReturn || !ret.invoiceNumber));
       return {
         ...base,
-        docNo: ret?.returnNumber || '',
-        type: 'SRet',
+        docNo: isFree ? (ret?.returnNo?.trim() || '') : (ret?.returnNumber || ''),
+        type: isFree ? 'Return' : 'SRet',
         account: 'Sales Return',
-        notes: ret ? [ref(`Against ${ret.invoiceNumber}${ret.reason ? ` · ${ret.reason}` : ''}`)] : r.subDetail ? [ref(r.subDetail)] : [],
+        notes: ret
+          ? isFree
+            ? ret.reason
+              ? [ret.reason]
+              : []
+            : [ref(`Against ${ret.invoiceNumber}${ret.reason ? ` · ${ret.reason}` : ''}`)]
+          : r.subDetail
+          ? [ref(r.subDetail)]
+          : [],
         items: ledgerItems(ret?.lines),
       };
     }
@@ -459,7 +491,7 @@ function ledgerStatementPdf(customerName: string, rows: LedgerRow[]): Blob {
   const ITEM = 8;
   const LH = SIZE + 3.5;
   const L = pdf.left;
-  const x = { date: L, doc: L + 50, type: L + 116, part: L + 142 };
+  const x = { date: L, doc: L + 50, type: L + 114, part: L + 146 };
   const balR = pdf.right; // right edge of Closing Balance
   const debitR = balR - 74; // right edge of Debit
   const creditR = debitR - 60; // right edge of Credit

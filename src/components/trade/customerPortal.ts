@@ -26,7 +26,8 @@ export interface PortalBill {
   payments: PortalPayment[]; refunds: PortalPayment[]; notes?: string; vehicleNumber?: string; trackingNumber?: string;
 }
 export interface PortalReturn {
-  id: string; returnNumber: string; saleId: string; invoiceNumber: string; date: string; createdAt: string; total: number; reason: string;
+  id: string; returnNumber: string; saleId: string; invoiceNumber: string; freeReturn?: boolean; returnNo?: string;
+  customerKey?: string; savedCustomerId?: string; date: string; createdAt: string; total: number; reason: string;
   lines: { itemName: string; unit: string; quantity: number; rate: number; amount: number }[];
 }
 export interface PortalAdvance { id: string; partyKey: string; amount: number; remaining: number; mode: string; date: string; note?: string; createdAt: string }
@@ -79,8 +80,10 @@ export function toPortalBill(s: Sale): PortalBill {
 
 export function toPortalReturn(r: SalesReturn): PortalReturn {
   return {
-    id: r.id, returnNumber: r.returnNumber, saleId: r.saleId, invoiceNumber: r.invoiceNumber, date: r.date || '', createdAt: r.createdAt,
-    total: r.total || 0, reason: r.reason || '',
+    id: r.id, returnNumber: r.returnNumber, saleId: r.saleId, invoiceNumber: r.invoiceNumber,
+    freeReturn: r.freeReturn || undefined, returnNo: r.returnNo || undefined,
+    customerKey: r.customerKey || undefined, savedCustomerId: r.savedCustomerId || undefined,
+    date: r.date || '', createdAt: r.createdAt, total: r.total || 0, reason: r.reason || '',
     lines: (r.lines || []).map((l: any) => ({ itemName: l.itemName, unit: l.unit, quantity: l.quantity, rate: l.rate, amount: l.amount })),
   };
 }
@@ -106,8 +109,15 @@ export function billToSale(b: PortalBill, customer: PartyInfo): Sale {
 /** A live sale, passed through the same sanitising as stored bills (keeps grouping identical). */
 export const normaliseSale = (s: Sale): Sale => billToSale(toPortalBill(s), s.customer);
 
-const returnFromPortal = (r: PortalReturn): SalesReturn =>
-  ({ ...r, customerName: '', condition: 'good', createdBy: '', lines: r.lines as any } as unknown as SalesReturn);
+const returnFromPortal = (r: PortalReturn, party: PartyInfo): SalesReturn =>
+  ({
+    ...r,
+    customerName: party.name,
+    customerPhone: party.phone || undefined,
+    condition: 'good',
+    createdBy: '',
+    lines: r.lines as any,
+  } as unknown as SalesReturn);
 
 const advanceFromPortal = (a: PortalAdvance, party: PartyInfo): CustomerAdvance =>
   ({ ...a, partyName: party.name, partyPhone: party.phone, mode: a.mode as PaymentMode, uses: [], createdBy: '' } as CustomerAdvance);
@@ -117,19 +127,33 @@ const advanceFromPortal = (a: PortalAdvance, party: PartyInfo): CustomerAdvance 
 // ---------------------------------------------------------------------------
 
 function toPortalRow(r: KhataEntry): PortalKhataRow {
-  const mode = r.paymentEntry?.mode || r.advance?.mode || /·\s*([A-Za-z]+)/.exec(r.detail || '')?.[1]?.toLowerCase();
-  const note = (r.paymentEntry?.note || r.advance?.note || '').replace(/\s*·?\s*On-account payment$/, '').trim();
+  const mode =
+    r.paymentEntry?.mode ||
+    r.paymentGroup?.[0]?.payment.mode ||
+    r.advance?.mode ||
+    r.paymentAdvance?.mode ||
+    /·\s*([A-Za-z]+)/.exec(r.detail || '')?.[1]?.toLowerCase();
+  const note = (
+    r.paymentEntry?.note ||
+    r.paymentGroup?.[0]?.payment.note ||
+    r.advance?.note ||
+    r.paymentAdvance?.note ||
+    ''
+  )
+    .replace(/\s*·?\s*On-account payment$/, '')
+    .trim();
   return {
     id: r.id, kind: r.kind, date: r.date, detail: r.detail, subDetail: r.subDetail,
     billAmount: r.billAmount, paidAmount: r.paidAmount, infoAmount: r.infoAmount, balanceAfter: r.balanceAfter,
     billId: r.kind === 'bill' ? r.sale?.id : undefined,
-    billIds: r.paymentGroup ? r.paymentGroup.map((x) => x.sale.id) : r.sale ? [r.sale.id] : undefined,
-    returnId: r.salesReturn?.id, advanceId: r.advance?.id, mode: mode || undefined, note: note || undefined,
+    billIds: r.paymentGroup && r.paymentGroup.length ? r.paymentGroup.map((x) => x.sale.id) : r.sale ? [r.sale.id] : undefined,
+    returnId: r.salesReturn?.id, advanceId: r.advance?.id || r.paymentAdvance?.id, mode: mode || undefined, note: note || undefined,
   };
 }
 
 function accountToData(acc: CustomerAccount, returns: SalesReturn[]): PortalData {
   const saleIds = new Set(acc.sales.map((s) => s.id));
+  const retIds = new Set(acc.khataRows.map((k) => k.salesReturn?.id).filter((id): id is string => Boolean(id)));
   return {
     name: acc.name, phone: acc.phone || undefined, city: acc.city || undefined, address: acc.address || undefined, gstin: acc.gstin || undefined,
     totals: {
@@ -137,7 +161,7 @@ function accountToData(acc: CustomerAccount, returns: SalesReturn[]): PortalData
       advanceLeft: acc.advanceRemaining, billsCount: acc.billsCount, unpaidCount: acc.unpaidBillsCount, oldestUnpaidDays: acc.oldestUnpaidDays,
     },
     bills: acc.sales.map(toPortalBill),
-    returns: returns.filter((r) => saleIds.has(r.saleId)).map(toPortalReturn),
+    returns: returns.filter((r) => (r.saleId && saleIds.has(r.saleId)) || retIds.has(r.id)).map(toPortalReturn),
     advances: acc.advances.map(toPortalAdvance),
     khata: acc.khataRows.map(toPortalRow),
   };
@@ -191,7 +215,7 @@ export function updateFromLive(p: PortalDoc, live: LiveWindow): { account: Custo
   const returns = new Map<string, SalesReturn>();
   for (const r of p.data.returns) {
     const gone = !liveRetIds.has(r.id) && (live.returnsComplete || msOf(r.createdAt) >= oldestLiveRet);
-    if (!gone) returns.set(r.id, returnFromPortal(r));
+    if (!gone) returns.set(r.id, returnFromPortal(r, party));
   }
   for (const r of live.returns) returns.set(r.id, r);
 

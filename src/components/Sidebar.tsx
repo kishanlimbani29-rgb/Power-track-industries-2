@@ -45,15 +45,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenShareModal,
 }) => {
   const { items, recipes, pendingAuditCount } = useInventory();
-  const { openSalesCount, openPurchaseCount, sales, salesReturns, customerAdvances } = useTrade();
+  const { openSalesCount, openPurchaseCount, sales, salesReturns, customerAdvances, tradeFullyLoaded } = useTrade();
   const { currentUser, role, allRoles, realUserName, permissions, signOut } = useAuth();
 
   // Total still to collect from all customers (shown on the Customers menu item)
   const customersToCollect = React.useMemo(() => {
-    if (!permissions.canViewSalesOption) return 0;
+    if (!permissions.canViewSalesOption || !tradeFullyLoaded) return 0;
     const accounts = buildCustomerAccounts(sales, salesReturns, customerAdvances);
     return Math.round(accounts.reduce((acc, c) => acc + Math.max(0, c.balanceDue), 0));
-  }, [permissions.canViewSalesOption, sales, salesReturns, customerAdvances]);
+  }, [permissions.canViewSalesOption, tradeFullyLoaded, sales, salesReturns, customerAdvances]);
   const openQuotationCount = useOpenQuotationCount(permissions.canViewSalesOption);
   const driversToPay = useTotalDriverDue(permissions.canManageRides);
 
@@ -137,7 +137,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       label: 'Customers',
       description: 'Khata, payments & advances',
       icon: Users,
-      badgeText: customersToCollect > 0 ? formatINR(customersToCollect, false) : undefined,
+      badgeText: tradeFullyLoaded && customersToCollect > 0 ? formatINR(customersToCollect, false) : undefined,
       color: 'text-indigo-600',
       visible: permissions.canViewSalesOption,
     },

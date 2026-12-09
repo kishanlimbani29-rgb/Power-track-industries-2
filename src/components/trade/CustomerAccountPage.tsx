@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   FileText,
+  Loader2,
   MessageCircle,
   MoreVertical,
   Pencil,
@@ -130,6 +131,18 @@ type PaymentTarget =
       note: string;
     };
 
+type PaymentGroupPayload = {
+  salePayments: { sale: Sale; payment: PaymentEntry }[];
+  advance?: CustomerAdvance;
+};
+
+function groupFromRow(row: KhataEntry): PaymentGroupPayload | null {
+  if (row.kind !== 'payment') return null;
+  const sp = row.paymentGroup && row.paymentGroup.length ? row.paymentGroup : [];
+  if (sp.length === 0 && !row.paymentAdvance) return null;
+  return { salePayments: sp, advance: row.paymentAdvance };
+}
+
 function targetFromRow(row: KhataEntry): PaymentTarget | null {
   if (row.kind === 'payment' && row.sale && row.paymentEntry) {
     return {
@@ -185,7 +198,13 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
     editCustomerAdvance,
     deleteCustomerAdvance,
     updateCustomerDetails,
+    loadAllTrade,
+    tradeFullyLoaded,
   } = useTrade();
+
+  useEffect(() => {
+    loadAllTrade();
+  }, [loadAllTrade]);
 
   const [sharingPdf, setSharingPdf] = useState(false);
   const [editCustomerOpen, setEditCustomerOpen] = useState(false);
@@ -194,15 +213,16 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
   const [menuState, setMenuState] = useState<{
     rowId: string;
     target: PaymentTarget | null;
-    group?: { sale: Sale; payment: PaymentEntry }[] | null;
+    group?: PaymentGroupPayload | null;
     top: number;
     right: number;
   } | null>(null);
 
   // Edit / Remove sheets
   const [editingTarget, setEditingTarget] = useState<PaymentTarget | null>(null);
+  const [editingGroup, setEditingGroup] = useState<PaymentGroupPayload | null>(null);
   const [removingTarget, setRemovingTarget] = useState<PaymentTarget | null>(null);
-  const [removingGroup, setRemovingGroup] = useState<{ sale: Sale; payment: PaymentEntry }[] | null>(null);
+  const [removingGroup, setRemovingGroup] = useState<PaymentGroupPayload | null>(null);
 
   useEffect(() => {
     if (!menuState) return;
@@ -269,14 +289,14 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
   const openMenuForRow = (e: React.MouseEvent<HTMLButtonElement>, row: KhataEntry) => {
     e.stopPropagation();
     const target = targetFromRow(row);
-    const group = row.paymentGroup && row.paymentGroup.length ? row.paymentGroup : null;
+    const group = groupFromRow(row);
     if (!target && !group) return;
     if (menuState?.rowId === row.id) {
       setMenuState(null);
       return;
     }
     const rect = e.currentTarget.getBoundingClientRect();
-    const menuHeight = (canEditPayments && !group ? 40 : 0) + (canDeletePayments ? 40 : 0) + 12;
+    const menuHeight = (canEditPayments ? 40 : 0) + (canDeletePayments ? 40 : 0) + 12;
     const spaceBelow = window.innerHeight - rect.bottom;
     const top =
       spaceBelow < menuHeight + 16
@@ -318,7 +338,11 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
           </div>
 
           <div className="text-right shrink-0">
-            {hasBalanceDue ? (
+            {!tradeFullyLoaded ? (
+              <div className="py-1 flex justify-end">
+                <Loader2 className="w-5 h-5 animate-spin text-slate-400" aria-label="Loading" />
+              </div>
+            ) : hasBalanceDue ? (
               <div>
                 <div className="text-[10px] font-bold uppercase tracking-wider text-rose-600">
                   Balance due
@@ -346,7 +370,7 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
 
         {/* Action Buttons: small actions row, then main actions row */}
         <div className="pt-3 border-t border-slate-100 space-y-2">
-          {(hasPhone || canEditCustomer || hasBalanceDue) && (
+          {(hasPhone || canEditCustomer || (tradeFullyLoaded && hasBalanceDue)) && (
             <div className="flex items-center gap-2">
               {hasPhone && (
                 <a
@@ -369,7 +393,7 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
                 </button>
               )}
 
-              {hasBalanceDue && (
+              {tradeFullyLoaded && hasBalanceDue && (
                 <a
                   href={waHref}
                   target="_blank"
@@ -416,24 +440,36 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
             <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
               Total bought
             </div>
-            <div className="text-xs sm:text-sm font-bold text-slate-900 font-mono tabular-nums mt-0.5 truncate">
-              {formatINR(account.totalBought, false)}
+            <div className="text-xs sm:text-sm font-bold text-slate-900 font-mono tabular-nums mt-0.5 truncate flex justify-center">
+              {tradeFullyLoaded ? (
+                formatINR(account.totalBought, false)
+              ) : (
+                <Loader2 className="w-4 h-4 animate-spin text-slate-400 my-0.5" aria-label="Loading" />
+              )}
             </div>
           </div>
           <div className="bg-slate-50 rounded-xl px-2 py-2 border border-slate-100">
             <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
               Paid
             </div>
-            <div className="text-xs sm:text-sm font-bold text-emerald-700 font-mono tabular-nums mt-0.5 truncate">
-              {formatINR(account.totalPaid, false)}
+            <div className="text-xs sm:text-sm font-bold text-emerald-700 font-mono tabular-nums mt-0.5 truncate flex justify-center">
+              {tradeFullyLoaded ? (
+                formatINR(account.totalPaid, false)
+              ) : (
+                <Loader2 className="w-4 h-4 animate-spin text-slate-400 my-0.5" aria-label="Loading" />
+              )}
             </div>
           </div>
           <div className="bg-slate-50 rounded-xl px-2 py-2 border border-slate-100">
             <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
               Bills
             </div>
-            <div className="text-xs sm:text-sm font-bold text-slate-900 font-mono tabular-nums mt-0.5">
-              {account.billsCount}
+            <div className="text-xs sm:text-sm font-bold text-slate-900 font-mono tabular-nums mt-0.5 flex justify-center">
+              {tradeFullyLoaded ? (
+                account.billsCount
+              ) : (
+                <Loader2 className="w-4 h-4 animate-spin text-slate-400 my-0.5" aria-label="Loading" />
+              )}
             </div>
           </div>
         </div>
@@ -462,7 +498,13 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 text-[11px] sm:text-xs">
-            {account.khataRows.length === 0 ? (
+            {!tradeFullyLoaded ? (
+              <tr>
+                <td colSpan={canManagePayments ? 6 : 5} className="py-8 text-center">
+                  <Loader2 className="w-5 h-5 animate-spin text-slate-400 mx-auto" aria-label="Loading" />
+                </td>
+              </tr>
+            ) : account.khataRows.length === 0 ? (
               <tr>
                 <td colSpan={canManagePayments ? 6 : 5} className="py-8 text-center text-slate-400 text-xs">
                   No active transactions for this customer.
@@ -471,28 +513,49 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
             ) : (
               account.khataRows.map((row) => {
                 const isBillClickable = row.kind === 'bill' && Boolean(row.sale);
-                const groupParts = row.kind === 'payment' && row.paymentGroup && row.paymentGroup.length ? row.paymentGroup : null;
+                const groupParts = groupFromRow(row);
                 const isPaymentEntry =
                   Boolean(groupParts) ||
                   (row.kind === 'payment' && Boolean(row.sale) && Boolean(row.paymentEntry)) ||
                   (row.kind === 'advance' && Boolean(row.advance));
 
+                const checkGroupLock = () => {
+                  if (!groupParts) return null;
+                  const checks = [
+                    ...groupParts.salePayments.map((gp) =>
+                      canChangeEntry(
+                        {
+                          createdByUid: gp.payment.recordedBy || gp.sale.createdBy,
+                          createdByName: gp.payment.recordedByName || gp.sale.createdByName,
+                          createdAt: gp.payment.recordedAt || gp.payment.date || gp.sale.createdAt,
+                        },
+                        realUserUid,
+                        permissions,
+                        role
+                      )
+                    ),
+                    ...(groupParts.advance
+                      ? [
+                          canChangeEntry(
+                            {
+                              createdByUid: groupParts.advance.createdBy,
+                              createdByName: groupParts.advance.createdByName,
+                              createdAt: groupParts.advance.createdAt || groupParts.advance.date,
+                            },
+                            realUserUid,
+                            permissions,
+                            role
+                          ),
+                        ]
+                      : []),
+                  ];
+                  return checks.find((c) => !c.allowed) || checks[0] || null;
+                };
+
                 const changeCheck =
                   canManagePayments && isPaymentEntry
                     ? groupParts
-                      ? canChangeEntry(
-                          {
-                            createdByUid: groupParts[0].payment.recordedBy || groupParts[0].sale.createdBy,
-                            createdByName: groupParts[0].payment.recordedByName || groupParts[0].sale.createdByName,
-                            createdAt:
-                              groupParts[0].payment.recordedAt ||
-                              groupParts[0].payment.date ||
-                              groupParts[0].sale.createdAt,
-                          },
-                          realUserUid,
-                          permissions,
-                          role
-                        )
+                      ? checkGroupLock()
                       : row.kind === 'payment' && row.sale && row.paymentEntry
                       ? canChangeEntry(
                           {
@@ -521,9 +584,7 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
                       : null
                     : null;
 
-                const isEditableRow = Boolean(
-                  canManagePayments && isPaymentEntry && changeCheck?.allowed && (!groupParts || canDeletePayments)
-                );
+                const isEditableRow = Boolean(canManagePayments && isPaymentEntry && changeCheck?.allowed);
 
                 return (
                   <tr
@@ -658,13 +719,15 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
             style={{ top: menuState.top, right: menuState.right }}
             className="fixed z-50 w-36 bg-white rounded-xl shadow-xl border border-slate-200 py-1 overflow-hidden"
           >
-            {canEditPayments && menuState.target && (
+            {canEditPayments && (menuState.target || menuState.group) && (
               <button
                 type="button"
                 onClick={() => {
                   const t = menuState.target;
+                  const g = menuState.group;
                   setMenuState(null);
-                  if (t) setEditingTarget(t);
+                  if (g) setEditingGroup(g);
+                  else if (t) setEditingTarget(t);
                 }}
                 className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-700 hover:bg-slate-50 active:bg-slate-100 flex items-center gap-2 cursor-pointer"
               >
@@ -679,7 +742,7 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
                   const t = menuState.target;
                   const g = menuState.group;
                   setMenuState(null);
-                  if (g && g.length) setRemovingGroup(g);
+                  if (g) setRemovingGroup(g);
                   else if (t) setRemovingTarget(t);
                 }}
                 className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-rose-600 hover:bg-rose-50 active:bg-rose-100 flex items-center gap-2 cursor-pointer"
@@ -713,22 +776,83 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
         />
       )}
 
-      {/* Remove one payment that covered several bills */}
+      {/* Edit one payment that covered several bills and/or an advance */}
+      {editingGroup && (
+        <EditPaymentGroupSheet
+          group={editingGroup}
+          customerName={account.name}
+          onClose={() => setEditingGroup(null)}
+          onSave={async (input) => {
+            const partsCount = editingGroup.salePayments.length + (editingGroup.advance ? 1 : 0);
+            const prevTotal = round2(
+              editingGroup.salePayments.reduce((a, x) => a + (x.payment.amount || 0), 0) +
+                (editingGroup.advance?.amount || 0)
+            );
+            for (const part of editingGroup.salePayments) {
+              await editSalePayment(part.sale.id, part.payment.id, {
+                amount: partsCount === 1 ? input.amount : part.payment.amount,
+                date: input.date,
+                mode: input.mode,
+                note: input.note,
+              });
+            }
+            if (editingGroup.advance) {
+              await editCustomerAdvance(editingGroup.advance.id, {
+                amount: partsCount === 1 ? input.amount : editingGroup.advance.amount,
+                date: input.date,
+                mode: input.mode,
+                note: input.note,
+              });
+            }
+            const gids = [
+              ...editingGroup.salePayments.map((x) => x.payment.groupId),
+              editingGroup.advance?.groupId,
+            ];
+            const gid = gids.find(Boolean);
+            if (gid && gids.every((x) => x === gid)) {
+              await syncCashBank(gid, {
+                date: input.date,
+                ...(partsCount === 1 ? { amountDelta: round2(input.amount - prevTotal) } : {}),
+              });
+            }
+            showActionToast('Payment updated', account.name, 'success');
+          }}
+        />
+      )}
+
+      {/* Remove one payment that covered several bills and/or an advance */}
       {removingGroup && (
         <RemovePaymentGroupSheet
-          parts={removingGroup}
+          group={removingGroup}
           currentPartyDue={account.balanceDue}
           onClose={() => setRemovingGroup(null)}
           onConfirm={async () => {
-            for (const part of removingGroup) {
+            for (const part of removingGroup.salePayments) {
               await deleteSalePayment(part.sale.id, part.payment.id);
             }
-            // The whole line is gone: take its amount out of Cash & Bank too
-            const gid = removingGroup[0]?.payment.groupId;
-            if (gid && removingGroup.every((x) => x.payment.groupId === gid)) {
-              await syncCashBank(gid, { amountDelta: -round2(removingGroup.reduce((a, x) => a + (x.payment.amount || 0), 0)) });
+            if (removingGroup.advance) {
+              await deleteCustomerAdvance(removingGroup.advance.id);
             }
-            showActionToast('Payment removed', removingGroup.map((p) => p.sale.invoiceNumber).join(', '), 'success');
+            const totalAmt = round2(
+              removingGroup.salePayments.reduce((a, x) => a + (x.payment.amount || 0), 0) +
+                (removingGroup.advance?.amount || 0)
+            );
+            const gids = [
+              ...removingGroup.salePayments.map((x) => x.payment.groupId),
+              removingGroup.advance?.groupId,
+            ];
+            const gid = gids.find(Boolean);
+            if (gid && gids.every((x) => x === gid)) {
+              await syncCashBank(gid, { amountDelta: -totalAmt });
+            }
+            const summaryLabel =
+              [
+                removingGroup.salePayments.map((p) => p.sale.invoiceNumber).join(', '),
+                removingGroup.advance ? 'Advance' : '',
+              ]
+                .filter(Boolean)
+                .join(' + ') || account.name;
+            showActionToast('Payment removed', summaryLabel, 'success');
           }}
         />
       )}
@@ -1024,19 +1148,187 @@ const EditPaymentEntrySheet: React.FC<{
   );
 };
 
+const EditPaymentGroupSheet: React.FC<{
+  group: PaymentGroupPayload;
+  customerName: string;
+  onClose: () => void;
+  onSave: (p: { amount: number; mode: PaymentMode; date: string; note: string }) => Promise<void>;
+}> = ({ group, customerName, onClose, onSave }) => {
+  const partsCount = group.salePayments.length + (group.advance ? 1 : 0);
+  const canEditAmount = partsCount === 1;
+  const totalAmt = round2(
+    group.salePayments.reduce((a, p) => a + (p.payment.amount || 0), 0) + (group.advance?.amount || 0)
+  );
+  const firstMode = group.salePayments[0]?.payment.mode || group.advance?.mode || 'cash';
+  const firstDate = (
+    group.salePayments[0]?.payment.date ||
+    group.advance?.date ||
+    todayISODate()
+  ).slice(0, 10);
+  const firstNote = group.salePayments[0]?.payment.note || group.advance?.note || '';
+
+  const [amount, setAmount] = useState(String(totalAmt));
+  const [mode, setMode] = useState<PaymentMode>(
+    EDIT_PAYMENT_MODES.some((m) => m.id === firstMode) ? firstMode : 'cash'
+  );
+  const [date, setDate] = useState(firstDate || todayISODate());
+  const [note, setNote] = useState(firstNote);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const singleSale = partsCount === 1 && group.salePayments.length === 1 ? group.salePayments[0] : null;
+  const maxForInvoice = singleSale
+    ? Math.max(0, round2(moneyPosition(singleSale.sale).balance + singleSale.payment.amount))
+    : Infinity;
+  const usedAdvance = group.advance
+    ? round2((group.advance.uses || []).reduce((a, u) => a + (u.amount || 0), 0))
+    : 0;
+  const usedInvoicesLabel = group.advance
+    ? Array.from(new Set((group.advance.uses || []).map((u) => u.invoiceNumber))).join(', ')
+    : '';
+
+  const whereText = [
+    group.salePayments.map((p) => p.sale.invoiceNumber).filter(Boolean).join(', '),
+    group.advance ? `${fmtCompactMoney(group.advance.amount)} advance` : '',
+  ]
+    .filter(Boolean)
+    .join(' + ');
+
+  const submit = async () => {
+    setError(null);
+    const num = canEditAmount ? round2(Number(amount)) : totalAmt;
+    if (canEditAmount) {
+      if (!(num > 0)) {
+        setError('Enter an amount more than 0.');
+        return;
+      }
+      if (singleSale && num > maxForInvoice + 0.009) {
+        setError(`Max ${fmtCompactMoney(maxForInvoice)} for ${singleSale.sale.invoiceNumber}`);
+        return;
+      }
+      if (partsCount === 1 && group.advance && num < usedAdvance - 0.009) {
+        setError(`${fmtCompactMoney(usedAdvance)} already used on ${usedInvoicesLabel || 'invoices'}`);
+        return;
+      }
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setError('No internet connection — nothing was saved. Please try again.');
+      return;
+    }
+    setBusy(true);
+    try {
+      await onSave({ amount: num, mode, date: date || todayISODate(), note });
+      onClose();
+    } catch (e: any) {
+      setError(e?.message || 'Could not update payment.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Sheet
+      open
+      onClose={onClose}
+      tone="emerald"
+      icon={CheckCircle2}
+      title="Edit payment"
+      subtitle={[whereText, customerName].filter(Boolean).join(' · ')}
+      footer={
+        <PrimaryButton tone="emerald" busy={busy} onClick={submit}>
+          Save changes
+        </PrimaryButton>
+      }
+    >
+      <div className="grid grid-cols-2 gap-2">
+        <Field label="Amount (₹) *">
+          <input
+            type="number"
+            inputMode="decimal"
+            min="0"
+            step="any"
+            disabled={!canEditAmount}
+            value={amount}
+            onChange={(e) => {
+              setAmount(e.target.value);
+              setError(null);
+            }}
+            className={`${inputCls} disabled:bg-slate-100 disabled:text-slate-500`}
+          />
+          {!canEditAmount && (
+            <div className="text-[11px] text-slate-500 mt-1">
+              Amount cannot be changed when split across multiple parts.
+            </div>
+          )}
+        </Field>
+        <Field label="Date">
+          <input
+            type="date"
+            value={date}
+            onChange={(e) => setDate(e.target.value)}
+            className={inputCls}
+          />
+        </Field>
+      </div>
+
+      <Field label="Paid by">
+        <div className="grid grid-cols-4 gap-1.5">
+          {EDIT_PAYMENT_MODES.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              onClick={() => setMode(m.id)}
+              className={`py-2 rounded-lg text-xs font-bold border cursor-pointer transition ${
+                mode === m.id
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
+      </Field>
+
+      <Field label="Note">
+        <input
+          type="text"
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          placeholder="UTR / cheque no. / note (optional)"
+          className={inputCls}
+        />
+      </Field>
+
+      <ErrorBox message={error} />
+    </Sheet>
+  );
+};
+
 // ---------------------------------------------------------------------------
 // Remove Payment / Advance Confirm Sheet
 // ---------------------------------------------------------------------------
 const RemovePaymentGroupSheet: React.FC<{
-  parts: { sale: Sale; payment: PaymentEntry }[];
+  group: PaymentGroupPayload;
   currentPartyDue: number;
   onClose: () => void;
   onConfirm: () => Promise<void>;
-}> = ({ parts, currentPartyDue, onClose, onConfirm }) => {
+}> = ({ group, currentPartyDue, onClose, onConfirm }) => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const amt = round2(parts.reduce((a, p) => a + (p.payment.amount || 0), 0));
+  const amt = round2(
+    group.salePayments.reduce((a, p) => a + (p.payment.amount || 0), 0) +
+      (group.advance?.amount || 0)
+  );
   const nextDue = round2(currentPartyDue + amt);
+  const payDate = group.salePayments[0]?.payment.date || group.advance?.date || '';
+  const coveredLabel = [
+    group.salePayments.map((p) => p.sale.invoiceNumber).filter(Boolean).join(', '),
+    group.advance ? `${fmtCompactMoney(group.advance.amount)} advance` : '',
+  ]
+    .filter(Boolean)
+    .join(' + ');
+  const isAdvanceUsed = Boolean(group.advance && (group.advance.uses || []).length > 0);
 
   const submit = async () => {
     setError(null);
@@ -1062,7 +1354,7 @@ const RemovePaymentGroupSheet: React.FC<{
       tone="rose"
       icon={Trash2}
       title="Remove payment?"
-      subtitle={parts.map((p) => p.sale.invoiceNumber).join(', ')}
+      subtitle={coveredLabel}
       footer={
         <div className="grid grid-cols-2 gap-2">
           <button
@@ -1080,10 +1372,15 @@ const RemovePaymentGroupSheet: React.FC<{
       }
     >
       <p className="text-sm text-slate-700 leading-relaxed">
-        Remove payment of <b>{fmtCompactMoney(amt)}</b> on <b>{fmtDate(parts[0].payment.date)}</b>? It covered{' '}
-        <b>{parts.map((p) => p.sale.invoiceNumber).join(', ')}</b>. Party due goes from{' '}
+        Remove payment of <b>{fmtCompactMoney(amt)}</b> on <b>{fmtDate(payDate)}</b>? It covered{' '}
+        <b>{coveredLabel}</b>. Party due goes from{' '}
         <b>{fmtPartyBalanceText(currentPartyDue)}</b> to <b>{fmtPartyBalanceText(nextDue)}</b>.
       </p>
+      {isAdvanceUsed && group.advance && (
+        <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-2.5">
+          Part of the advance was applied to bills ({group.advance.uses.map((u) => u.invoiceNumber).join(', ')}). Removing it will also remove those advance adjustments.
+        </div>
+      )}
       <ErrorBox message={error} />
     </Sheet>
   );

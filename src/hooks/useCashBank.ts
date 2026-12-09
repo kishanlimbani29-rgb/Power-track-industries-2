@@ -121,9 +121,9 @@ export async function addCashAccount(actor: CashActor, input: AccountInput): Pro
     createdAt: serverTimestamp(),
   };
   if (input.type === 'od') {
-    data.creditLimit = input.creditLimit;
-    data.interestRate = input.interestRate;
-    data.interestDay = input.interestDay;
+    if (input.creditLimit !== undefined) data.creditLimit = input.creditLimit;
+    if (input.interestRate !== undefined) data.interestRate = input.interestRate;
+    if (input.interestDay !== undefined) data.interestDay = input.interestDay;
   }
   const batch = writeBatch(db);
   batch.set(ref, data);
@@ -139,9 +139,9 @@ export async function updateCashAccount(id: string, type: CashAccountType, input
     openingBalance: input.openingBalance,
   };
   if (type === 'od') {
-    data.creditLimit = input.creditLimit;
-    data.interestRate = input.interestRate;
-    data.interestDay = input.interestDay;
+    if (input.creditLimit !== undefined) data.creditLimit = input.creditLimit;
+    if (input.interestRate !== undefined) data.interestRate = input.interestRate;
+    if (input.interestDay !== undefined) data.interestDay = input.interestDay;
   }
   const batch = writeBatch(db);
   batch.update(doc(db, 'cash_accounts', id), data);
@@ -274,20 +274,50 @@ export interface MirrorLine {
   linkId: string;
 }
 
+const inFlightMirrorKeys = new Set<string>();
+
 /**
  * Mirror payments made in another screen (driver, customer ...) into Cash & Bank.
  * Never throws: the real payment is already saved, so a failure here only returns a message to show.
+ * Deduplicates by (linkType, linkId) both in-batch and against existing cash_entries so duplicates cannot happen.
  */
 export async function mirrorPaymentsToCashBank(actor: CashActor, lines: MirrorLine[]): Promise<string | null> {
   if (lines.length === 0) return null;
+  const deduped: MirrorLine[] = [];
+  const batchKeys = new Set<string>();
+  const lockedKeys: string[] = [];
+  for (const l of lines) {
+    if (!l.linkType || !l.linkId) {
+      deduped.push(l);
+      continue;
+    }
+    const key = `${l.linkType}:${l.linkId}`;
+    if (batchKeys.has(key) || inFlightMirrorKeys.has(key)) continue;
+    batchKeys.add(key);
+    inFlightMirrorKeys.add(key);
+    lockedKeys.push(key);
+    deduped.push(l);
+  }
+  if (deduped.length === 0) return null;
   try {
+    const toWrite: MirrorLine[] = [];
+    for (const l of deduped) {
+      if (l.linkType && l.linkId) {
+        const existing = await findLinkedCashEntries(l.linkType, l.linkId);
+        if (existing.length > 0) continue;
+      }
+      toWrite.push(l);
+    }
+    if (toWrite.length === 0) return null;
     await addCashEntries(
       actor,
-      lines.map((l) => ({ ...l, source: 'payment' as const }))
+      toWrite.map((l) => ({ ...l, source: 'payment' as const }))
     );
     return null;
   } catch (err: any) {
     return friendlyCashError(err);
+  } finally {
+    for (const k of lockedKeys) inFlightMirrorKeys.delete(k);
   }
 }
 

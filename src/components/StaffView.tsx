@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ChevronRight,
@@ -27,7 +27,7 @@ import {
 } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import { useAuth } from '../context/AuthContext';
-import { mirrorPaymentsToCashBank, useCashBank } from '../hooks/useCashBank';
+import { mirrorPaymentsToCashBank, syncCashEntryFromPayment, useCashBank } from '../hooks/useCashBank';
 import { useInventory, removeUndefinedFields } from '../context/InventoryContext';
 import { formatINR, todayISODate } from '../utils/tradeMath';
 import { canChangeEntry, formatLockReason } from '../utils/changeWindow';
@@ -167,6 +167,7 @@ export const StaffView: React.FC = () => {
   const canPay = Boolean(p.canPayStaffSalary);
   const canEditEntries = Boolean(p.canEditStaffEntries);
   const canDeleteEntries = Boolean(p.canDeleteStaffEntries);
+  const canManageCashBank = Boolean(p.canManageCashBank);
 
   const [staff, setStaff] = useState<StaffMember[]>([]);
   const [entries, setEntries] = useState<StaffEntry[]>([]);
@@ -239,7 +240,7 @@ export const StaffView: React.FC = () => {
         work: data.work?.trim() ? data.work.trim() : deleteField(),
         payType: data.payType,
         rate: data.rate,
-        pieceRates: data.payType === 'piece' ? data.pieceRates || [] : deleteField(),
+        pieceRates: data.payType === 'piece' ? removeUndefinedFields(data.pieceRates || []) : deleteField(),
         joiningDate: data.joiningDate ? data.joiningDate : deleteField(),
         updatedAt: new Date().toISOString(),
       });
@@ -282,7 +283,7 @@ export const StaffView: React.FC = () => {
         <WorkerPage
           member={selected}
           entries={entries.filter((e) => e.staffId === selected.id)}
-          perms={{ canManage, canSeeSalary, canAddSalary, canAdvance, canPay, canEditEntries, canDeleteEntries }}
+          perms={{ canManage, canSeeSalary, canAddSalary, canAdvance, canPay, canEditEntries, canDeleteEntries, canManageCashBank }}
           changeCheck={(e) =>
             canChangeEntry(
               { createdByUid: e.createdBy, createdByName: e.createdByName, createdAt: e.createdAt } as any,
@@ -299,7 +300,7 @@ export const StaffView: React.FC = () => {
           products={products}
           onSaveRate={async (r) => {
             const list = [...(selected.pieceRates || []).filter((x) => x.itemId !== r.itemId), r];
-            await updateDoc(doc(db, 'staff', selected.id), { pieceRates: list, updatedAt: new Date().toISOString() });
+            await updateDoc(doc(db, 'staff', selected.id), { pieceRates: removeUndefinedFields(list), updatedAt: new Date().toISOString() });
           }}
         />
         {staffForm && (
@@ -396,6 +397,7 @@ type Perms = {
   canPay: boolean;
   canEditEntries: boolean;
   canDeleteEntries: boolean;
+  canManageCashBank: boolean;
 };
 
 const WorkerPage: React.FC<{
@@ -441,6 +443,7 @@ const WorkerPage: React.FC<{
       const patch: Record<string, any> = { ...data, updatedAt: new Date().toISOString() };
       Object.keys(patch).forEach((k) => {
         if (patch[k] === undefined || patch[k] === '') patch[k] = deleteField();
+        else if (Array.isArray(patch[k])) patch[k] = removeUndefinedFields(patch[k]);
       });
       await updateDoc(doc(db, 'staff_entries', edit.id), patch);
       return edit.id;
@@ -769,15 +772,23 @@ const WorkerPage: React.FC<{
           showBalance={perms.canSeeSalary}
           onClose={() => setMoneySheet(null)}
           onSave={async (d, cashAccountId) => {
-            const savedId = await saveEntry(d, moneySheet.edit);
-            if (!moneySheet.edit && cashAccountId) {
+            const editEntry = moneySheet.edit;
+            const savedId = await saveEntry(d, editEntry);
+            if (!editEntry && cashAccountId) {
               const msg = await mirrorPaymentsToCashBank({ uid: userUid, name: userName || 'User' }, [
                 { accountId: cashAccountId, date: d.date || todayISODate(), kind: 'out', amount: d.amount || 0, title: member.name, note: moneySheet.kind === 'advance' ? 'Advance' : 'Salary paid', linkType: 'staff_payment', linkId: savedId },
               ]);
               if (msg) toast('Saved, but not added to Cash & Bank', msg, 'error');
+            } else if (editEntry && perms.canManageCashBank) {
+              const delta = Math.round(((d.amount || 0) - (editEntry.amount || 0)) * 100) / 100;
+              const msg = await syncCashEntryFromPayment('staff_payment', editEntry.id, {
+                date: d.date,
+                amountDelta: delta,
+              });
+              if (msg) toast('Updated, but Cash & Bank was not updated', msg, 'error');
             }
             toast(
-              moneySheet.edit ? 'Entry updated' : moneySheet.kind === 'advance' ? 'Advance saved' : 'Salary paid',
+              editEntry ? 'Entry updated' : moneySheet.kind === 'advance' ? 'Advance saved' : 'Salary paid',
               member.name,
               'success'
             );
@@ -793,6 +804,12 @@ const WorkerPage: React.FC<{
           onConfirm={async () => {
             if (!isOnline()) throw new Error('No internet connection — nothing was removed.');
             await deleteDoc(doc(db, 'staff_entries', removeTarget.id));
+            if ((removeTarget.kind === 'payment' || removeTarget.kind === 'advance') && perms.canManageCashBank) {
+              const msg = await syncCashEntryFromPayment('staff_payment', removeTarget.id, {
+                amountDelta: -(removeTarget.amount || 0),
+              });
+              if (msg) toast('Removed, but Cash & Bank was not updated', msg, 'error');
+            }
             toast('Entry removed', member.name, 'success');
           }}
         />
@@ -1411,6 +1428,7 @@ const MoneySheet: React.FC<{
   const [mode, setMode] = useState<StaffMoneyMode>(edit?.mode || 'cash');
   const [note, setNote] = useState(edit?.note || '');
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const matchingAccounts = cashBank.accounts.filter((x) => (mode === 'cash' ? x.type === 'cash' : x.type !== 'cash'));
   const [cashAccountId, setCashAccountId] = useState<string>('');
@@ -1422,7 +1440,9 @@ const MoneySheet: React.FC<{
   const nextToPay = Math.round(currentToPay + (edit?.amount || 0) - a);
 
   const submit = async () => {
+    if (busy || busyRef.current) return;
     if (!(a > 0)) return setError('Enter the amount.');
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -1431,6 +1451,7 @@ const MoneySheet: React.FC<{
     } catch (e: any) {
       setError(e?.message || 'Could not save.');
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };

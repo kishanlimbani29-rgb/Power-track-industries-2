@@ -5,7 +5,7 @@
 // - "Drivers" list with per-driver due / Settled + Pay sheet -> WhatsApp statement offer
 // Note: No owner "Add ride" button by design (scheduled for a future phase).
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -550,17 +550,20 @@ const PayDriverSheet: React.FC<{
   const [date, setDate] = useState<string>(istTodayISO());
   const [note, setNote] = useState<string>('');
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [savedPayment, setSavedPayment] = useState<DriverPayment | null>(null);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
 
   const handleSave = async () => {
+    if (busy || busyRef.current) return;
     setError(null);
     const num = Math.round(Number(amount));
     if (!Number.isFinite(num) || num <= 0) {
       setError('Enter an amount more than ₹0.');
       return;
     }
+    busyRef.current = true;
     setBusy(true);
     try {
       const id = await recordDriverPayment({
@@ -606,6 +609,7 @@ const PayDriverSheet: React.FC<{
     } catch (err: any) {
       setError(err?.message || 'Could not record payment.');
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };

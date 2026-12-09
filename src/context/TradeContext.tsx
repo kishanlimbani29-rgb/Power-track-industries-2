@@ -10,6 +10,7 @@ import {
   runTransaction,
   DocumentReference,
   DocumentSnapshot,
+  QuerySnapshot,
   Transaction,
   writeBatch,
 } from 'firebase/firestore';
@@ -90,6 +91,23 @@ export interface EditPurchaseBillInput {
 export interface QtyLineInput {
   itemId: string;
   quantity: number;
+}
+export interface FreeSalesReturnLineInput {
+  itemId: string;
+  quantity: number;
+  rate: number;
+}
+export interface CreateFreeSalesReturnInput {
+  customerName: string;
+  customerPhone?: string;
+  customerKey: string;
+  savedCustomerId?: string;
+  returnNo?: string;
+  lines: FreeSalesReturnLineInput[];
+  reason: string;
+  condition: SalesReturnCondition;
+  date: string;
+  notes?: string;
 }
 export interface PaymentInput {
   amount: number;
@@ -191,6 +209,8 @@ interface TradeContextType {
   hasMorePurchases: boolean;
   loadMoreSales: () => void;
   loadMorePurchases: () => void;
+  loadAllTrade: () => void;
+  tradeFullyLoaded: boolean;
   openSalesCount: number;
   openPurchaseCount: number;
   customers: PartySuggestion[];
@@ -230,11 +250,23 @@ interface TradeContextType {
   ) => Promise<number>;
   createSalesReturn: (
     saleId: string,
-    input: { lines: QtyLineInput[]; reason: string; condition: SalesReturnCondition; date: string; notes?: string }
+    input: { lines: QtyLineInput[]; reason: string; condition: SalesReturnCondition; date: string; notes?: string; returnNo?: string }
   ) => Promise<SalesReturn>;
+  createFreeSalesReturn: (input: CreateFreeSalesReturnInput) => Promise<SalesReturn>;
   editSalesReturn: (
     returnId: string,
-    input: { lines: QtyLineInput[]; reason: string; condition: SalesReturnCondition; date: string; notes?: string }
+    input: {
+      lines: (QtyLineInput & { rate?: number })[];
+      reason: string;
+      condition: SalesReturnCondition;
+      date: string;
+      notes?: string;
+      returnNo?: string;
+      customerName?: string;
+      customerPhone?: string;
+      customerKey?: string;
+      savedCustomerId?: string;
+    }
   ) => Promise<SalesReturn>;
   deleteSalesReturn: (returnId: string, reason?: string) => Promise<void>;
   createBatteryCheck: (input: CreateBatteryCheckInput) => Promise<BatteryCheck>;
@@ -412,7 +444,19 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const [salesLimit, setSalesLimit] = useState(100);
   const [purchasesLimit, setPurchasesLimit] = useState(100);
+  const [loadAllRequested, setLoadAllRequested] = useState(false);
+  const [salesFullLoaded, setSalesFullLoaded] = useState(false);
+  const [salesReturnsFullLoaded, setSalesReturnsFullLoaded] = useState(false);
+  const [advancesFullLoaded, setAdvancesFullLoaded] = useState(false);
   const [tradeError, setTradeError] = useState<string | null>(null);
+
+  const loadAllTrade = useCallback(() => {
+    setLoadAllRequested((prev) => (prev ? prev : true));
+  }, []);
+
+  const tradeFullyLoaded =
+    loadAllRequested && salesFullLoaded && salesReturnsFullLoaded && advancesFullLoaded;
+  const effectiveSalesLimit = loadAllRequested ? null : salesLimit;
 
   const canSeeSales = permissions.canViewSalesOption;
   const canSeePurchases = permissions.canViewPurchaseOption || permissions.canReceivePurchase;
@@ -485,7 +529,10 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             return (
               (patch.total === undefined || Math.abs((raw.total || 0) - patch.total) < 0.01) &&
               (patch.reason === undefined || raw.reason === patch.reason) &&
-              (patch.date === undefined || raw.date === patch.date)
+              (patch.date === undefined || raw.date === patch.date) &&
+              (patch.returnNo === undefined || (raw.returnNo || '') === (patch.returnNo || '')) &&
+              (patch.condition === undefined || raw.condition === patch.condition) &&
+              (patch.customerName === undefined || raw.customerName === patch.customerName)
             );
           }));
 
@@ -560,43 +607,87 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   useEffect(() => {
     if (!active || !canSeeSales) {
       setRawSales([]);
+      setSalesFullLoaded(false);
       return;
     }
-    const unsub = onSnapshot(
-      query(collection(db, 'sales'), orderBy('createdAt', 'desc'), limit(salesLimit)),
-      (snap) => {
-        const list: Sale[] = [];
-        snap.forEach((d) => list.push(d.data() as Sale));
-        setRawSales(list);
-        setTradeError(null);
-      },
-      (e: any) => {
-        console.warn('Sales listener error:', e?.message || e);
-        setTradeError("Can't load sales – you may not have access.");
+    let cancelled = false;
+    let gotUnlimitedSnap = false;
+    if (effectiveSalesLimit === null) {
+      setSalesFullLoaded(false);
+    }
+    const q =
+      effectiveSalesLimit === null
+        ? query(collection(db, 'sales'), orderBy('createdAt', 'desc'))
+        : query(collection(db, 'sales'), orderBy('createdAt', 'desc'), limit(effectiveSalesLimit));
+    const onSnap = (snap: QuerySnapshot) => {
+      if (cancelled) return;
+      if (effectiveSalesLimit === null && !gotUnlimitedSnap && snap.metadata.fromCache) {
+        return;
       }
-    );
-    return () => unsub();
-  }, [active, canSeeSales, salesLimit, role]);
+      const list: Sale[] = [];
+      snap.forEach((d) => list.push(d.data() as Sale));
+      setRawSales(list);
+      setTradeError(null);
+      if (effectiveSalesLimit === null && !gotUnlimitedSnap) {
+        gotUnlimitedSnap = true;
+        setSalesFullLoaded(true);
+      }
+    };
+    const onErr = (e: any) => {
+      if (cancelled) return;
+      console.warn('Sales listener error:', e?.message || e);
+      setTradeError("Can't load sales – you may not have access.");
+    };
+    const unsub =
+      effectiveSalesLimit === null
+        ? onSnapshot(q, { includeMetadataChanges: true }, onSnap, onErr)
+        : onSnapshot(q, onSnap, onErr);
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [active, canSeeSales, effectiveSalesLimit, role]);
 
   useEffect(() => {
     if (!active || !canSeeSales) {
       setRawSalesReturns([]);
+      setSalesReturnsFullLoaded(false);
       return;
     }
-    const unsub = onSnapshot(
-      query(collection(db, 'sales_returns'), orderBy('createdAt', 'desc'), limit(300)),
-      (snap) => {
-        const list: SalesReturn[] = [];
-        snap.forEach((d) => list.push(d.data() as SalesReturn));
-        setRawSalesReturns(list);
-      },
-      (e: any) => {
-        console.warn('Sales returns listener error:', e?.message || e);
-        setTradeError("Can't load sales returns – you may not have access.");
+    let cancelled = false;
+    let gotUnlimitedSnap = false;
+    if (loadAllRequested) {
+      setSalesReturnsFullLoaded(false);
+    }
+    const q = loadAllRequested
+      ? query(collection(db, 'sales_returns'), orderBy('createdAt', 'desc'))
+      : query(collection(db, 'sales_returns'), orderBy('createdAt', 'desc'), limit(300));
+    const onSnap = (snap: QuerySnapshot) => {
+      if (cancelled) return;
+      if (loadAllRequested && !gotUnlimitedSnap && snap.metadata.fromCache) {
+        return;
       }
-    );
-    return () => unsub();
-  }, [active, canSeeSales, role]);
+      const list: SalesReturn[] = [];
+      snap.forEach((d) => list.push(d.data() as SalesReturn));
+      setRawSalesReturns(list);
+      if (loadAllRequested && !gotUnlimitedSnap) {
+        gotUnlimitedSnap = true;
+        setSalesReturnsFullLoaded(true);
+      }
+    };
+    const onErr = (e: any) => {
+      if (cancelled) return;
+      console.warn('Sales returns listener error:', e?.message || e);
+      setTradeError("Can't load sales returns – you may not have access.");
+    };
+    const unsub = loadAllRequested
+      ? onSnapshot(q, { includeMetadataChanges: true }, onSnap, onErr)
+      : onSnapshot(q, onSnap, onErr);
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [active, canSeeSales, loadAllRequested, role]);
 
   useEffect(() => {
     if (!active || !canSeeSales) {
@@ -620,21 +711,42 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   useEffect(() => {
     if (!active || !canSeeSales) {
       setRawCustomerAdvances([]);
+      setAdvancesFullLoaded(false);
       return;
     }
-    const unsub = onSnapshot(
-      query(collection(db, 'customer_advances'), orderBy('createdAt', 'desc'), limit(300)),
-      (snap) => {
-        const list: CustomerAdvance[] = [];
-        snap.forEach((d) => list.push(d.data() as CustomerAdvance));
-        setRawCustomerAdvances(list);
-      },
-      (e: any) => {
-        console.warn('Customer advances listener error:', e?.message || e);
+    let cancelled = false;
+    let gotUnlimitedSnap = false;
+    if (loadAllRequested) {
+      setAdvancesFullLoaded(false);
+    }
+    const q = loadAllRequested
+      ? query(collection(db, 'customer_advances'), orderBy('createdAt', 'desc'))
+      : query(collection(db, 'customer_advances'), orderBy('createdAt', 'desc'), limit(300));
+    const onSnap = (snap: QuerySnapshot) => {
+      if (cancelled) return;
+      if (loadAllRequested && !gotUnlimitedSnap && snap.metadata.fromCache) {
+        return;
       }
-    );
-    return () => unsub();
-  }, [active, canSeeSales, role]);
+      const list: CustomerAdvance[] = [];
+      snap.forEach((d) => list.push(d.data() as CustomerAdvance));
+      setRawCustomerAdvances(list);
+      if (loadAllRequested && !gotUnlimitedSnap) {
+        gotUnlimitedSnap = true;
+        setAdvancesFullLoaded(true);
+      }
+    };
+    const onErr = (e: any) => {
+      if (cancelled) return;
+      console.warn('Customer advances listener error:', e?.message || e);
+    };
+    const unsub = loadAllRequested
+      ? onSnapshot(q, { includeMetadataChanges: true }, onSnap, onErr)
+      : onSnapshot(q, onSnap, onErr);
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [active, canSeeSales, loadAllRequested, role]);
 
   // Customers added from the Customers page
   useEffect(() => {
@@ -2917,11 +3029,13 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           });
         }
       }
+      const trimmedReturnNo = input.returnNo?.trim() || undefined;
       const draftRet: SalesReturn = removeUndefinedFields({
         id: retRef.id,
         returnNumber: estimatedSr,
         saleId: localSale.id,
         invoiceNumber: localSale.invoiceNumber,
+        returnNo: trimmedReturnNo,
         customerName: localSale.customer.name,
         lines: retLines,
         total,
@@ -3019,11 +3133,13 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             );
           }
         }
+        const trimmedReturnNo = input.returnNo?.trim() || undefined;
         const ret: SalesReturn = removeUndefinedFields({
           id: retRef.id,
           returnNumber,
           saleId: sale.id,
           invoiceNumber: sale.invoiceNumber,
+          returnNo: trimmedReturnNo,
           customerName: sale.customer.name,
           lines: retLines,
           total,
@@ -3060,6 +3176,194 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
+  const createFreeSalesReturn: TradeContextType['createFreeSalesReturn'] = async (input) => {
+    assertOnline();
+    if (!permissions.canCreateSalesReturn) throw new Error('Your role is not allowed to record sales returns.');
+    const customerName = (input.customerName || '').trim();
+    if (!customerName) throw new Error('Choose a customer.');
+    const lines = input.lines.filter((l) => Number(l.quantity) > 0);
+    if (!lines.length) throw new Error('Add at least one item with a quantity greater than 0.');
+    ensureUniqueLines(lines);
+    for (const l of lines) {
+      if (Number(l.rate) < 0 || !Number.isFinite(Number(l.rate))) {
+        throw new Error(`Rate for ${itemName(l.itemId)} cannot be negative.`);
+      }
+    }
+    if (!input.reason?.trim()) throw new Error('Choose a reason for the return.');
+
+    const retRef = doc(collection(db, 'sales_returns'));
+    const now = new Date().toISOString();
+    const estimatedSr = guessNextDocNumber('SR', salesReturnsRef.current, 'returnNumber');
+    const trimmedReturnNo = (input.returnNo || '').trim();
+    const trimmedPhone = input.customerPhone?.trim() || undefined;
+    const movRefs = new Map<string, DocumentReference>();
+
+    const optLines: TradeReturnLine[] = lines.map((l) => {
+      const it = itemsRef.current.find((i) => i.id === l.itemId);
+      if (!it) throw new Error(`${itemName(l.itemId)} was not found in inventory.`);
+      const qty = Number(l.quantity);
+      const rate = round2(Number(l.rate));
+      const calc = calcLine({ quantity: qty, rate, discountPct: 0, gstPct: 0 });
+      return {
+        itemId: it.id,
+        itemName: it.name,
+        unit: it.unit,
+        quantity: qty,
+        rate,
+        discountPct: 0,
+        gstPct: 0,
+        ...calc,
+      };
+    });
+    const optTotal = sumLines(optLines).grandTotal;
+    const itemPatches: Record<string, Partial<InventoryItem>> = {};
+    const movs: StockMovement[] = [];
+    if (input.condition === 'good') {
+      for (const rl of optLines) {
+        const it = itemsRef.current.find((i) => i.id === rl.itemId);
+        if (!it) continue;
+        const prev = getItemQuantity(it);
+        const nextQty = round2(prev + rl.quantity);
+        const mRef = doc(collection(db, 'movements'));
+        movRefs.set(rl.itemId, mRef);
+        itemPatches[it.id] = {
+          quantity: nextQty,
+          updatedAt: now,
+          lastUpdatedBy: realUserName,
+        };
+        movs.push({
+          id: mRef.id,
+          itemId: it.id,
+          itemName: it.name,
+          type: 'in',
+          quantity: rl.quantity,
+          previousQuantity: prev,
+          newQuantity: nextQty,
+          reason: `Sales return ${estimatedSr} from ${customerName}`,
+          referenceId: retRef.id,
+          performedBy: realUserUid,
+          performedByName: realUserName,
+          timestamp: now,
+        });
+      }
+    }
+
+    const draftRet: SalesReturn = removeUndefinedFields({
+      id: retRef.id,
+      returnNumber: estimatedSr,
+      saleId: '',
+      invoiceNumber: '',
+      freeReturn: true,
+      returnNo: trimmedReturnNo,
+      customerName,
+      customerPhone: trimmedPhone,
+      customerKey: input.customerKey,
+      savedCustomerId: input.savedCustomerId || undefined,
+      lines: optLines,
+      total: optTotal,
+      reason: input.reason.trim(),
+      condition: input.condition,
+      date: input.date,
+      notes: input.notes?.trim() || undefined,
+      createdBy: realUserUid,
+      createdByName: realUserName,
+      createdAt: now,
+    });
+
+    const opId = `createFreeSR-${retRef.id}-${Date.now()}`;
+    registerTradeOp({ id: opId, addedSalesReturns: [draftRet] });
+    if (Object.keys(itemPatches).length > 0) {
+      registerOptimisticOp({ id: opId, itemPatches, movements: movs });
+    }
+
+    try {
+      const savedRet = await runTransaction(db, async (tx) => {
+        const counter = await readCounter(tx, 'sales_return');
+        const itemMap = await readItems(tx, lines.map((l) => l.itemId));
+
+        const retLines: TradeReturnLine[] = lines.map((l) => {
+          const entry = itemMap.get(l.itemId)!;
+          if (!entry.item) throw new Error(`${itemName(l.itemId)} was not found in inventory.`);
+          const qty = Number(l.quantity);
+          const rate = round2(Number(l.rate));
+          const calc = calcLine({ quantity: qty, rate, discountPct: 0, gstPct: 0 });
+          return {
+            itemId: entry.item.id,
+            itemName: entry.item.name,
+            unit: entry.item.unit,
+            quantity: qty,
+            rate,
+            discountPct: 0,
+            gstPct: 0,
+            ...calc,
+          };
+        });
+        const total = sumLines(retLines).grandTotal;
+        const returnNumber = docNumber('SR', counter.next);
+
+        writeCounter(tx, counter);
+        if (input.condition === 'good') {
+          for (const rl of retLines) {
+            const entry = itemMap.get(rl.itemId)!;
+            if (!entry.item) continue;
+            const prev = getItemQuantity(entry.item);
+            const nextQty = round2(prev + rl.quantity);
+            tx.update(entry.ref, {
+              quantity: nextQty,
+              updatedAt: now,
+              lastUpdatedBy: realUserName,
+              lastMovementType: 'in',
+              lastMovementReason: `Sales return ${returnNumber}`,
+            });
+            movement(
+              tx,
+              entry.item,
+              'in',
+              rl.quantity,
+              prev,
+              nextQty,
+              `Sales return ${returnNumber} from ${customerName}`,
+              retRef.id,
+              now,
+              movRefs.get(rl.itemId)
+            );
+          }
+        }
+
+        const ret: SalesReturn = removeUndefinedFields({
+          id: retRef.id,
+          returnNumber,
+          saleId: '',
+          invoiceNumber: '',
+          freeReturn: true,
+          returnNo: trimmedReturnNo,
+          customerName,
+          customerPhone: trimmedPhone,
+          customerKey: input.customerKey,
+          savedCustomerId: input.savedCustomerId || undefined,
+          lines: retLines,
+          total,
+          reason: input.reason.trim(),
+          condition: input.condition,
+          date: input.date,
+          notes: input.notes?.trim() || undefined,
+          createdBy: realUserUid,
+          createdByName: realUserName,
+          createdAt: now,
+        });
+        tx.set(retRef, ret);
+        return ret;
+      });
+      confirmTradeOp(opId, { addedSalesReturns: [savedRet] });
+      if (input.condition === 'good') confirmOptimisticOp(opId);
+      return savedRet;
+    } catch (err) {
+      revertTradeOp(opId);
+      revertOptimisticOp(opId);
+      throw friendly(err, 'The return could not be saved.');
+    }
+  };
+
   const editSalesReturn: TradeContextType['editSalesReturn'] = async (returnId, input) => {
     assertOnline();
     if (!permissions.canEditSalesReturn) throw new Error('Your role is not allowed to edit sales returns.');
@@ -3071,11 +3375,113 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const retRef = doc(db, 'sales_returns', returnId);
     const now = new Date().toISOString();
     const localOldRet = salesReturnsRef.current.find((r) => r.id === returnId);
-    const localSale = localOldRet ? salesRef.current.find((s) => s.id === localOldRet.saleId) : undefined;
+    const localSale = localOldRet?.saleId ? salesRef.current.find((s) => s.id === localOldRet.saleId) : undefined;
     const movRefs = new Map<string, DocumentReference>();
     let opId: string | null = null;
 
-    if (localOldRet && localSale) {
+    if (localOldRet && !localOldRet.saleId) {
+      const custName = (input.customerName !== undefined ? input.customerName : localOldRet.customerName).trim();
+      if (!custName) throw new Error('Choose a customer.');
+      for (const l of lines) {
+        const oldLine = localOldRet.lines.find((x) => x.itemId === l.itemId);
+        const rate = l.rate !== undefined ? Number(l.rate) : oldLine?.rate ?? 0;
+        if (rate < 0 || !Number.isFinite(rate)) {
+          throw new Error(`Rate for ${oldLine?.itemName || itemName(l.itemId)} cannot be negative.`);
+        }
+      }
+      const allItemIds = Array.from(new Set([...localOldRet.lines.map((l) => l.itemId), ...lines.map((l) => l.itemId)]));
+      const retLines: TradeReturnLine[] = lines.map((l) => {
+        const it = itemsRef.current.find((i) => i.id === l.itemId);
+        const oldLine = localOldRet.lines.find((x) => x.itemId === l.itemId);
+        const name = it?.name || oldLine?.itemName || 'Item';
+        const unit = it?.unit || oldLine?.unit || 'pcs';
+        const qty = Number(l.quantity);
+        const rate = round2(l.rate !== undefined ? Number(l.rate) : oldLine?.rate ?? 0);
+        const calc = calcLine({ quantity: qty, rate, discountPct: 0, gstPct: 0 });
+        return {
+          itemId: l.itemId,
+          itemName: name,
+          unit,
+          quantity: qty,
+          rate,
+          discountPct: 0,
+          gstPct: 0,
+          ...calc,
+        };
+      });
+      const total = sumLines(retLines).grandTotal;
+      const itemPatches: Record<string, Partial<InventoryItem>> = {};
+      const movs: StockMovement[] = [];
+      for (const itemId of allItemIds) {
+        const oldQty = localOldRet.condition === 'good' ? (localOldRet.lines.find((l) => l.itemId === itemId)?.quantity || 0) : 0;
+        const newQty = input.condition === 'good' ? (retLines.find((l) => l.itemId === itemId)?.quantity || 0) : 0;
+        const delta = round2(newQty - oldQty);
+        if (delta !== 0) {
+          const it = itemsRef.current.find((i) => i.id === itemId);
+          if (it) {
+            const prev = getItemQuantity(it);
+            const next = round2(prev + delta);
+            if (next < 0) {
+              throw new Error(`Cannot update return: reducing returned stock for ${it.name} would leave negative stock (${next} ${it.unit}).`);
+            }
+            const mRef = doc(collection(db, 'movements'));
+            movRefs.set(itemId, mRef);
+            itemPatches[it.id] = {
+              quantity: next,
+              updatedAt: now,
+              lastUpdatedBy: realUserName,
+            };
+            movs.push({
+              id: mRef.id,
+              itemId: it.id,
+              itemName: it.name,
+              type: delta > 0 ? 'in' : 'out',
+              quantity: Math.abs(delta),
+              previousQuantity: prev,
+              newQuantity: next,
+              reason: `Edited sales return ${localOldRet.returnNumber}`,
+              referenceId: localOldRet.id,
+              performedBy: realUserUid,
+              performedByName: realUserName,
+              timestamp: now,
+            });
+          }
+        }
+      }
+      const nextReturnNo = input.returnNo !== undefined ? input.returnNo.trim() : (localOldRet.returnNo || '');
+      const nextPhone = input.customerPhone !== undefined ? (input.customerPhone.trim() || undefined) : localOldRet.customerPhone;
+      const nextKey = input.customerKey !== undefined ? input.customerKey : localOldRet.customerKey;
+      const nextSavedId = input.savedCustomerId !== undefined ? (input.savedCustomerId || undefined) : localOldRet.savedCustomerId;
+      const updatedRet: SalesReturn = removeUndefinedFields({
+        id: localOldRet.id,
+        returnNumber: localOldRet.returnNumber,
+        saleId: '',
+        invoiceNumber: '',
+        freeReturn: true,
+        returnNo: nextReturnNo,
+        customerName: custName,
+        customerPhone: nextPhone,
+        customerKey: nextKey,
+        savedCustomerId: nextSavedId,
+        lines: retLines,
+        total,
+        reason: input.reason.trim(),
+        condition: input.condition,
+        date: input.date || localOldRet.date,
+        notes: input.notes?.trim() || undefined,
+        createdBy: localOldRet.createdBy,
+        createdByName: localOldRet.createdByName,
+        createdAt: localOldRet.createdAt,
+        updatedAt: now,
+        updatedBy: realUserUid,
+        updatedByName: realUserName,
+      });
+      opId = `editSR-${returnId}-${Date.now()}`;
+      registerTradeOp({ id: opId, salesReturnPatches: { [returnId]: updatedRet } });
+      if (Object.keys(itemPatches).length > 0) {
+        registerOptimisticOp({ id: opId, itemPatches, movements: movs });
+      }
+    } else if (localOldRet && localSale) {
       if (localSale.status === 'cancelled') throw new Error('This invoice is cancelled, so its returns can no longer be changed.');
       const allItemIds = Array.from(new Set([...localOldRet.lines.map((l) => l.itemId), ...lines.map((l) => l.itemId)]));
       const otherReturned: Record<string, number> = { ...(localSale.returnedQty || {}) };
@@ -3180,6 +3586,104 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const retSnap = await tx.get(retRef);
         if (!retSnap.exists()) throw new Error('Return not found.');
         const oldRet = retSnap.data() as SalesReturn;
+
+        if (!oldRet.saleId) {
+          const custName = (input.customerName !== undefined ? input.customerName : oldRet.customerName).trim();
+          if (!custName) throw new Error('Choose a customer.');
+          const allItemIds = Array.from(new Set([...oldRet.lines.map((l) => l.itemId), ...lines.map((l) => l.itemId)]));
+          const itemMap = await readItems(tx, allItemIds);
+
+          const retLines: TradeReturnLine[] = lines.map((l) => {
+            const entry = itemMap.get(l.itemId);
+            const oldLine = oldRet.lines.find((x) => x.itemId === l.itemId);
+            const name = entry?.item?.name || oldLine?.itemName;
+            const unit = entry?.item?.unit || oldLine?.unit || 'pcs';
+            if (!name) throw new Error(`${itemName(l.itemId)} was not found in inventory.`);
+            const qty = Number(l.quantity);
+            const rate = round2(l.rate !== undefined ? Number(l.rate) : oldLine?.rate ?? 0);
+            if (rate < 0 || !Number.isFinite(rate)) {
+              throw new Error(`Rate for ${name} cannot be negative.`);
+            }
+            const calc = calcLine({ quantity: qty, rate, discountPct: 0, gstPct: 0 });
+            return {
+              itemId: l.itemId,
+              itemName: name,
+              unit,
+              quantity: qty,
+              rate,
+              discountPct: 0,
+              gstPct: 0,
+              ...calc,
+            };
+          });
+          const total = sumLines(retLines).grandTotal;
+
+          for (const itemId of allItemIds) {
+            const oldQty = oldRet.condition === 'good' ? (oldRet.lines.find((l) => l.itemId === itemId)?.quantity || 0) : 0;
+            const newQty = input.condition === 'good' ? (retLines.find((l) => l.itemId === itemId)?.quantity || 0) : 0;
+            const delta = round2(newQty - oldQty);
+            if (delta !== 0) {
+              const entry = itemMap.get(itemId);
+              if (entry && entry.item) {
+                const prev = getItemQuantity(entry.item);
+                const next = round2(prev + delta);
+                if (next < 0) {
+                  throw new Error(`Cannot update return: reducing returned stock for ${entry.item.name} would leave negative stock (${next} ${entry.item.unit}).`);
+                }
+                tx.update(entry.ref, {
+                  quantity: next,
+                  updatedAt: now,
+                  lastUpdatedBy: realUserName,
+                  lastMovementType: delta > 0 ? 'in' : 'out',
+                  lastMovementReason: `Edited sales return ${oldRet.returnNumber}`,
+                });
+                movement(
+                  tx,
+                  entry.item,
+                  delta > 0 ? 'in' : 'out',
+                  Math.abs(delta),
+                  prev,
+                  next,
+                  `Edited sales return ${oldRet.returnNumber}`,
+                  oldRet.id,
+                  now,
+                  movRefs.get(itemId)
+                );
+              }
+            }
+          }
+
+          const nextReturnNo = input.returnNo !== undefined ? input.returnNo.trim() : (oldRet.returnNo || '');
+          const nextPhone = input.customerPhone !== undefined ? (input.customerPhone.trim() || undefined) : oldRet.customerPhone;
+          const nextKey = input.customerKey !== undefined ? input.customerKey : oldRet.customerKey;
+          const nextSavedId = input.savedCustomerId !== undefined ? (input.savedCustomerId || undefined) : oldRet.savedCustomerId;
+          const updatedRet: SalesReturn = removeUndefinedFields({
+            id: oldRet.id,
+            returnNumber: oldRet.returnNumber,
+            saleId: '',
+            invoiceNumber: '',
+            freeReturn: true,
+            returnNo: nextReturnNo,
+            customerName: custName,
+            customerPhone: nextPhone,
+            customerKey: nextKey,
+            savedCustomerId: nextSavedId,
+            lines: retLines,
+            total,
+            reason: input.reason.trim(),
+            condition: input.condition,
+            date: input.date || oldRet.date,
+            notes: input.notes?.trim() || undefined,
+            createdBy: oldRet.createdBy,
+            createdByName: oldRet.createdByName,
+            createdAt: oldRet.createdAt,
+            updatedAt: now,
+            updatedBy: realUserUid,
+            updatedByName: realUserName,
+          });
+          tx.set(retRef, updatedRet);
+          return updatedRet;
+        }
 
         const saleRef = doc(db, 'sales', oldRet.saleId);
         const saleSnap = await tx.get(saleRef);
@@ -5307,10 +5811,12 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         createCustomer,
         purchases,
         purchaseReturns,
-        hasMoreSales: rawSales.length >= salesLimit,
+        hasMoreSales: !tradeFullyLoaded && rawSales.length >= salesLimit,
         hasMorePurchases: rawPurchases.length >= purchasesLimit,
         loadMoreSales,
         loadMorePurchases,
+        loadAllTrade,
+        tradeFullyLoaded,
         openSalesCount,
         openPurchaseCount,
         customers,
@@ -5331,6 +5837,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         applyCustomerAdvanceToSale,
         updateCustomerDetails,
         createSalesReturn,
+        createFreeSalesReturn,
         editSalesReturn,
         deleteSalesReturn,
         createBatteryCheck,

@@ -9,7 +9,9 @@ import {
   interestMismatch,
   interestPeriod,
 } from '../src/utils/cashBankUtils';
-import type { CashAccount, CashEntry } from '../src/types/inventory';
+import type { CashAccount, CashEntry, CustomerAdvance, DriverPayment, Purchase, Sale } from '../src/types/inventory';
+import { buildCustomerAccounts } from '../src/components/trade/customerKhata';
+import { findLinkedPayment, StaffLinkedEntry } from '../src/components/cashbank/paymentLinkMatch';
 
 const acct = (over: Partial<CashAccount>): CashAccount => ({
   id: 'a1', name: 'Cash in hand', type: 'cash', subtitle: '', openingBalance: 0,
@@ -174,4 +176,172 @@ test('matches the real bank statement: 8.6% p.a., closing balance, 365 days', ()
     const calc = calculateOdInterest(od, entries, month, '2026-12-08').amount;
     assert.ok(Math.abs(calc - charged) <= 1, `${month}: app ${calc} vs bank ${charged}`);
   }
+});
+
+const mkSale = (over: Partial<Sale>): Sale => ({
+  id: 's1',
+  invoiceNumber: 'INV-001',
+  customer: { name: 'Abdul bhai', phone: '9876543210' },
+  status: 'confirmed',
+  paymentStatus: 'unpaid',
+  returnStatus: 'none',
+  returnedQty: {},
+  lines: [],
+  subtotal: 23100,
+  gstTotal: 0,
+  grandTotal: 23100,
+  payments: [],
+  refunds: [],
+  amountPaid: 0,
+  refundedTotal: 0,
+  returnsTotal: 0,
+  createdAt: '2026-11-20T10:00:00.000Z',
+  updatedAt: '2026-11-20T10:00:00.000Z',
+  createdBy: 'u1',
+  createdByName: 'Test',
+  ...over,
+});
+
+const mkAdv = (over: Partial<CustomerAdvance>): CustomerAdvance => ({
+  id: 'adv1',
+  partyKey: 'phone:9876543210',
+  partyName: 'Abdul bhai',
+  partyPhone: '9876543210',
+  amount: 26900,
+  remaining: 26900,
+  date: '2026-12-01',
+  mode: 'cash',
+  uses: [],
+  createdAt: '2026-12-01T10:00:00.000Z',
+  createdBy: 'u1',
+  createdByName: 'Test',
+  ...over,
+});
+
+const mkPurchase = (over: Partial<Purchase>): Purchase => ({
+  id: 'po1',
+  poNumber: 'PO-001',
+  supplier: { name: 'Raza Traders', phone: '9123456789' },
+  status: 'received',
+  paymentStatus: 'unpaid',
+  returnStatus: 'none',
+  receivedQty: {},
+  returnedQty: {},
+  lines: [],
+  subtotal: 15000,
+  gstTotal: 0,
+  grandTotal: 15000,
+  receipts: [],
+  payments: [],
+  refunds: [],
+  amountPaid: 0,
+  refundedTotal: 0,
+  returnsTotal: 0,
+  createdAt: '2026-11-25T10:00:00.000Z',
+  updatedAt: '2026-11-25T10:00:00.000Z',
+  createdBy: 'u1',
+  createdByName: 'Test',
+  ...over,
+});
+
+test('customer khata merges bill payment + advance sharing groupId into one row and keeps exact balance', () => {
+  const gid = 'grp-line-1';
+  const sale = mkSale({
+    grandTotal: 23100,
+    amountPaid: 23100,
+    paymentStatus: 'paid',
+    payments: [
+      { id: 'p1', amount: 23100, date: '2026-12-01', mode: 'cash', groupId: gid, recordedBy: 'u1', recordedAt: '2026-12-01T10:00:00.000Z' },
+    ],
+  });
+  const adv = mkAdv({ id: 'adv1', amount: 26900, remaining: 26900, groupId: gid });
+  // Also include a standalone advance without groupId so ungrouped entries stay separate
+  const standalone = mkAdv({ id: 'adv2', amount: 1000, remaining: 1000, date: '2026-12-02' });
+
+  const [acc] = buildCustomerAccounts([sale], [], [adv, standalone]);
+  assert.equal(acc.totalPaid, 51000);
+  assert.equal(acc.advanceRemaining, 27900);
+  assert.equal(acc.balanceDue, -27900);
+
+  const payRows = acc.khataRows.filter((r) => r.kind === 'payment');
+  assert.equal(payRows.length, 1);
+  assert.equal(payRows[0].detail, 'Payment · Cash');
+  assert.equal(payRows[0].paidAmount, 50000);
+  assert.equal(payRows[0].paymentGroup?.length, 1);
+  assert.equal(payRows[0].paymentAdvance?.id, 'adv1');
+  assert.equal(payRows[0].balanceAfter, -26900);
+  assert.equal(acc.khataRows.at(-1)?.balanceAfter, -27900);
+});
+
+test('findLinkedPayment resolves customer, supplier, staff, driver by linkId and fallback safely', () => {
+  const gid = 'g-cust-1';
+  const sale = mkSale({
+    payments: [{ id: 'p1', amount: 23100, date: '2026-12-01', mode: 'cash', groupId: gid, recordedBy: 'u1', recordedAt: '2026-12-01T10:00:00.000Z' }],
+  });
+  const adv = mkAdv({ id: 'adv1', amount: 26900, remaining: 26900, groupId: gid });
+  const custLink = findLinkedPayment(
+    entry({ source: 'payment', linkType: 'customer_payment', linkId: gid, amount: 50000, title: 'Abdul bhai', date: '2026-12-01' }),
+    { sales: [sale], customerAdvances: [adv] }
+  );
+  assert.equal(custLink?.kind, 'customer');
+  assert.equal(custLink?.parts, 2);
+  assert.equal(custLink?.covered, 50000);
+  assert.equal(custLink?.canChangeDate, true);
+  assert.equal(custLink?.canChangeAmount, false);
+  assert.equal(custLink?.canDelete, true);
+
+  // Single-part supplier link -> canChangeAmount is true
+  const sgid = 'g-sup-1';
+  const po = mkPurchase({
+    payments: [{ id: 'pp1', amount: 15000, date: '2026-12-03', mode: 'bank', groupId: sgid, recordedBy: 'u1', recordedAt: '2026-12-03T10:00:00.000Z' }],
+  });
+  const supLink = findLinkedPayment(
+    entry({ kind: 'out', source: 'payment', linkType: 'supplier_payment', linkId: sgid, amount: 15000, title: 'Raza Traders', date: '2026-12-03' }),
+    { purchases: [po] }
+  );
+  assert.equal(supLink?.kind, 'supplier');
+  assert.equal(supLink?.parts, 1);
+  assert.equal(supLink?.canChangeAmount, true);
+
+  // Staff and driver links
+  const staffEntry: StaffLinkedEntry = { id: 'st1', staffId: 's-1', kind: 'payment', date: '2026-12-04', amount: 4000, mode: 'cash' };
+  const staffLink = findLinkedPayment(
+    entry({ kind: 'out', source: 'payment', linkType: 'staff_payment', linkId: 'st1', amount: 4000, title: 'Ramesh', date: '2026-12-04' }),
+    { staffEntries: [staffEntry] }
+  );
+  assert.equal(staffLink?.kind, 'staff');
+  assert.equal(staffLink?.canChangeAmount, true);
+  assert.equal(staffLink?.canDelete, true);
+
+  const driverPay: DriverPayment = {
+    id: 'dp1', driverUid: 'd-1', driverName: 'Salim', type: 'payment', amount: 2500, mode: 'cash', date: '2026-12-05', month: '2026-12', createdByUid: 'u1', createdByName: 'Test', createdAt: '2026-12-05T10:00:00.000Z',
+  };
+  const drvLink = findLinkedPayment(
+    entry({ kind: 'out', source: 'payment', linkType: 'driver_payment', linkId: 'dp1', amount: 2500, title: 'Salim', date: '2026-12-05' }),
+    { driverPayments: [driverPay] }
+  );
+  assert.equal(drvLink?.kind, 'driver');
+  assert.equal(drvLink?.canChangeAmount, true);
+
+  // Fallback with 1 unambiguous customer match works; 2 ambiguous matches return null
+  const legacySale = mkSale({
+    id: 's-legacy',
+    payments: [{ id: 'p-leg', amount: 5000, date: '2026-12-06', mode: 'cash', recordedBy: 'u1', recordedAt: '2026-12-06T10:00:00.000Z' }],
+  });
+  const fbOne = findLinkedPayment(
+    entry({ source: 'payment', linkType: 'customer_payment', linkId: 'missing-id', amount: 5000, title: '  abdul  BHAI ', date: '2026-12-06' }),
+    { sales: [legacySale] }
+  );
+  assert.equal(fbOne?.parts, 1);
+  assert.equal(fbOne?.canChangeAmount, true);
+
+  const dupSale = mkSale({
+    id: 's-dup',
+    payments: [{ id: 'p-dup', amount: 5000, date: '2026-12-06', mode: 'upi', recordedBy: 'u1', recordedAt: '2026-12-06T10:00:00.000Z' }],
+  });
+  const fbAmbig = findLinkedPayment(
+    entry({ source: 'payment', linkType: 'customer_payment', linkId: 'missing-id', amount: 5000, title: 'Abdul bhai', date: '2026-12-06' }),
+    { sales: [legacySale, dupSale] }
+  );
+  assert.equal(fbAmbig, null);
 });

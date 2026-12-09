@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Plus, Search, X } from 'lucide-react';
 import { useTrade } from '../../context/TradeContext';
 import { useAuth } from '../../context/AuthContext';
@@ -75,6 +75,7 @@ export const MakePaymentsPage: React.FC<{
   const [picking, setPicking] = useState(cards.length === 0);
   const [q, setQ] = useState('');
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
   const byKey = (k: string) => suppliers.find((s) => s.key === k)!;
@@ -93,6 +94,7 @@ export const MakePaymentsPage: React.FC<{
   const valid = cards.filter((c) => Number(c.amount) > 0);
 
   const save = async () => {
+    if (busy || busyRef.current) return;
     setError(null);
     if (valid.length === 0) return setError('Enter an amount.');
     for (const c of valid) {
@@ -101,6 +103,7 @@ export const MakePaymentsPage: React.FC<{
       if (c.mode === 'cheque' && !c.ref.trim()) return setError(`${s.name}: enter the cheque no.`);
     }
     if (typeof navigator !== 'undefined' && !navigator.onLine) return setError('No internet connection — nothing was saved.');
+    busyRef.current = true;
     setBusy(true);
     let done = 0;
     let doneTotal = 0;
@@ -147,6 +150,7 @@ export const MakePaymentsPage: React.FC<{
       onBack();
     } catch (e: any) {
       setError(`${done > 0 ? `${done} saved. ` : ''}${e?.message || 'Could not save payment.'}`);
+      busyRef.current = false;
       setBusy(false);
     }
   };

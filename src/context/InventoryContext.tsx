@@ -706,7 +706,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     try {
       await runTransaction(db, async (transaction) => {
-        transaction.set(itemRef, newItem);
+        transaction.set(itemRef, removeUndefinedFields(newItem));
 
         if (initialQty > 0) {
           const movRef = doc(collection(db, 'movements'));
@@ -723,7 +723,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             performedByName: realUserName,
             timestamp: now,
           };
-          transaction.set(movRef, mov);
+          transaction.set(movRef, removeUndefinedFields(mov));
         }
       });
 
@@ -1167,7 +1167,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
 
     try {
-      await setDoc(recRef, newRecipe);
+      await setDoc(recRef, removeUndefinedFields(newRecipe));
       return id;
     } catch (error: any) {
       if (error?.message?.includes('offline') || error?.message?.includes('network')) {
@@ -1936,10 +1936,10 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     assertOnline();
     try {
       for (const item of INITIAL_ITEMS) {
-        await setDoc(doc(db, 'items', item.id), item);
+        await setDoc(doc(db, 'items', item.id), removeUndefinedFields(item));
       }
       for (const rec of INITIAL_RECIPES) {
-        await setDoc(doc(db, 'recipes', rec.id), rec);
+        await setDoc(doc(db, 'recipes', rec.id), removeUndefinedFields(rec));
       }
       triggerSyncIndicator();
     } catch (err) {
@@ -2565,13 +2565,16 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             itemName = existingItem.name;
             const newQty = prevQty + qtyIn;
 
-            transaction.update(itemRef, {
-              quantity: newQty,
-              unitCost: Number(req.unitPurchaseCost) > 0 ? Number(req.unitPurchaseCost) : existingItem.unitCost,
-              location: req.shelfLocation ? req.shelfLocation : existingItem.location,
-              updatedAt: now,
-              lastUpdatedBy: realUserName,
-            });
+            transaction.update(
+              itemRef,
+              removeUndefinedFields({
+                quantity: newQty,
+                unitCost: Number(req.unitPurchaseCost) > 0 ? Number(req.unitPurchaseCost) : existingItem.unitCost,
+                location: req.shelfLocation ? req.shelfLocation : existingItem.location,
+                updatedAt: now,
+                lastUpdatedBy: realUserName,
+              })
+            );
           } else {
             const newItem: InventoryItem = {
               id: itemRef.id,
@@ -2590,7 +2593,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               updatedAt: now,
               lastUpdatedBy: realUserName,
             };
-            transaction.set(itemRef, newItem);
+            transaction.set(itemRef, removeUndefinedFields(newItem));
           }
 
           const movRef = rawInMovRef || doc(collection(db, 'movements'));

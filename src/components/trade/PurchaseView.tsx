@@ -23,7 +23,7 @@ import { mirrorPaymentsToCashBank, syncCashEntryFromPayment } from '../../hooks/
 import { CashAccountSelect } from '../cashbank/CashAccountSelect';
 import { useInventory } from '../../context/InventoryContext';
 import { useTrade, PurchaseLineInput } from '../../context/TradeContext';
-import { customerNameKey } from './customerKhata';
+import { buildSupplierSummaries, SupplierSummary } from './supplierKhata';
 import { MakePaymentsPage } from './MakePaymentsPage';
 import { PartyInfo, PaymentEntry, PaymentMode, Purchase, PurchaseReturn } from '../../types/inventory';
 import { getItemQuantity } from '../../utils/itemResolver';
@@ -74,21 +74,6 @@ type Filter = 'all' | 'open' | 'late' | 'unpaid' | 'received' | 'cancelled' | 'r
 type PurchaseFeedEntry =
   | { type: 'po'; data: Purchase; timestamp: string; dayKey: string }
   | { type: 'return'; data: PurchaseReturn; timestamp: string; dayKey: string };
-
-interface SupplierSummary {
-  key: string;
-  purchaseIds: string[];
-  name: string;
-  phone: string;
-  poCount: number;
-  totalBought: number;
-  balanceToPay: number;
-  billsToPay: number;
-  openingDue: number; // + supplier owes you (Db), − you owe the supplier (Cr)
-  savedId?: string;
-  address: string;
-  gstin: string;
-}
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
@@ -147,12 +132,6 @@ const cmpFeed = (a: { dayKey: string; timestamp: string }, b: { dayKey: string; 
       ? 1
       : -1
     : (new Date(b.timestamp).getTime() || 0) - (new Date(a.timestamp).getTime() || 0);
-
-const normPhoneDigits = (phone?: string): string => {
-  const digits = String(phone || '').replace(/\D/g, '');
-  if (digits.length < 7) return '';
-  return digits.length > 10 ? digits.slice(-10) : digits;
-};
 
 export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode = 'bills' }) => {
   const { permissions, realUserUid, realUserName, role } = useAuth();
@@ -355,96 +334,10 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
   }, [feedItems]);
 
   // Suppliers derived from non-cancelled purchases grouped by supplier phone (or name if no phone)
-  const supplierList = useMemo<SupplierSummary[]>(() => {
-    const map = new Map<string, SupplierSummary>();
-    const nameToKey = new Map<string, string>();
-
-    // First pass for purchases with phone so name-only matches can link when clean
-    for (const p of purchases) {
-      if (p.status === 'cancelled') continue;
-      const phoneDigits = normPhoneDigits(p.supplier.phone);
-      const normName = p.supplier.name.trim().toLowerCase();
-      if (phoneDigits && normName && !nameToKey.has(normName)) {
-        nameToKey.set(normName, `phone:${phoneDigits}`);
-      }
-    }
-
-    for (const p of purchases) {
-      if (p.status === 'cancelled') continue;
-      const phoneDigits = normPhoneDigits(p.supplier.phone);
-      const normName = p.supplier.name.trim().toLowerCase();
-      const key = phoneDigits
-        ? `phone:${phoneDigits}`
-        : nameToKey.get(normName) || `name:${normName || 'unknown'}`;
-
-      const pos = moneyPosition(p);
-      let entry = map.get(key);
-      if (!entry) {
-        entry = {
-          key,
-          name: p.supplier.name.trim() || 'Supplier',
-          phone: p.supplier.phone?.trim() || '',
-          purchaseIds: [],
-          poCount: 0,
-          totalBought: 0,
-          balanceToPay: 0,
-          billsToPay: 0,
-          openingDue: 0,
-          address: '',
-          gstin: '',
-        };
-        map.set(key, entry);
-      } else {
-        if (!entry.phone && p.supplier.phone?.trim()) {
-          entry.phone = p.supplier.phone.trim();
-        }
-      }
-      entry.poCount += 1;
-      entry.purchaseIds.push(p.id);
-      entry.totalBought = round2(entry.totalBought + (p.grandTotal || 0));
-      entry.billsToPay = round2(entry.billsToPay + Math.max(0, pos.balance));
-    }
-
-    // Saved suppliers: details and opening balance (also suppliers with no bill yet)
-    const used = new Set<string>();
-    for (const e of map.values()) {
-      const ek = customerNameKey(e.name);
-      const sv = (trade.savedSuppliers || []).find((x) => x.nameKey === ek);
-      if (sv) {
-        used.add(sv.id);
-        e.savedId = sv.id;
-        e.openingDue = sv.openingDue || 0;
-        e.address = sv.address || '';
-        e.gstin = sv.gstin || '';
-        if (sv.phone) e.phone = sv.phone;
-      }
-    }
-    for (const sv of trade.savedSuppliers || []) {
-      if (used.has(sv.id)) continue;
-      map.set(`saved:${sv.id}`, {
-        key: `saved:${sv.id}`,
-        purchaseIds: [],
-        name: sv.name,
-        phone: sv.phone || '',
-        poCount: 0,
-        totalBought: 0,
-        balanceToPay: 0,
-        billsToPay: 0,
-        openingDue: sv.openingDue || 0,
-        savedId: sv.id,
-        address: sv.address || '',
-        gstin: sv.gstin || '',
-      });
-    }
-    for (const e of map.values()) e.balanceToPay = round2(e.billsToPay - e.openingDue);
-
-    return Array.from(map.values()).sort(
-      (a, b) =>
-        b.balanceToPay - a.balanceToPay ||
-        b.totalBought - a.totalBought ||
-        a.name.localeCompare(b.name)
-    );
-  }, [purchases, trade.savedSuppliers]);
+  const supplierList = useMemo<SupplierSummary[]>(
+    () => buildSupplierSummaries(purchases, trade.savedSuppliers || []),
+    [purchases, trade.savedSuppliers]
+  );
 
   const exportExcel = () => {
     downloadExcelFile(
