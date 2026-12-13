@@ -30,7 +30,7 @@ export interface PortalReturn {
   customerKey?: string; savedCustomerId?: string; date: string; createdAt: string; total: number; reason: string;
   lines: { itemName: string; unit: string; quantity: number; rate: number; amount: number }[];
 }
-export interface PortalAdvance { id: string; partyKey: string; amount: number; remaining: number; mode: string; date: string; note?: string; createdAt: string }
+export interface PortalAdvance { id: string; partyKey: string; amount: number; remaining: number; forOpening?: boolean; mode: string; date: string; note?: string; createdAt: string }
 export interface PortalKhataRow {
   id: string; kind: KhataEntry['kind']; date: string; detail: string; subDetail?: string;
   billAmount: number | null; paidAmount: number | null; infoAmount?: number; balanceAfter: number;
@@ -89,7 +89,17 @@ export function toPortalReturn(r: SalesReturn): PortalReturn {
 }
 
 export function toPortalAdvance(a: CustomerAdvance): PortalAdvance {
-  return { id: a.id, partyKey: a.partyKey, amount: a.amount || 0, remaining: a.remaining || 0, mode: a.mode || 'cash', date: a.date || '', note: a.note || undefined, createdAt: a.createdAt };
+  return {
+    id: a.id,
+    partyKey: a.partyKey,
+    amount: a.amount || 0,
+    remaining: a.remaining || 0,
+    ...(a.forOpening ? { forOpening: true } : {}),
+    mode: a.mode || 'cash',
+    date: a.date || '',
+    note: a.note || undefined,
+    createdAt: a.createdAt,
+  };
 }
 
 // Back to the main app's shapes, so buildCustomerAccounts can run on stored + live data alike.
@@ -132,7 +142,12 @@ function toPortalRow(r: KhataEntry): PortalKhataRow {
     r.paymentGroup?.[0]?.payment.mode ||
     r.advance?.mode ||
     r.paymentAdvance?.mode ||
-    /·\s*([A-Za-z]+)/.exec(r.detail || '')?.[1]?.toLowerCase();
+    r.paymentAdvances?.[0]?.mode ||
+    (/cash\s+account/i.test(r.detail || '')
+      ? 'cash'
+      : /bank\s+account/i.test(r.detail || '')
+      ? 'bank'
+      : /·\s*([A-Za-z]+)/.exec(r.detail || '')?.[1]?.toLowerCase());
   const note = (
     r.paymentEntry?.note ||
     r.paymentGroup?.[0]?.payment.note ||

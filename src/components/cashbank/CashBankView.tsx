@@ -1157,6 +1157,7 @@ const MoneyPage: React.FC<{ ctx: Ctx; kind: 'receive' | 'pay'; onBack: () => voi
           date,
           groups: [
             {
+              savedCustomerId: customer.savedCustomerId,
               partyKey: customer.key,
               partyName: customer.name,
               partyPhone: customer.phone || undefined,

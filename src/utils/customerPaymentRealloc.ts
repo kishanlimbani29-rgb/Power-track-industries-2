@@ -244,6 +244,7 @@ export type ReallocAdvanceOp =
       advanceId: string;
       amount: number;
       remaining: number;
+      forOpening?: boolean;
       mode: PaymentMode;
       date: string;
       note?: string;
@@ -258,16 +259,20 @@ export interface CustomerGroupReallocPlan {
   groupId?: string;
   saleUpdates: ReallocSaleUpdate[];
   advanceOp: ReallocAdvanceOp | null;
+  advanceOps: ReallocAdvanceOp[];
 }
 
 /**
  * Pure planner for editing a customer payment group (amount, date, mode, note).
- * When the total amount changes, removes the group's old bill payments and advance,
- * then re-allocates the new total oldest-unpaid-bill-first and puts any remainder into advance.
+ * When the total amount changes, removes the group's old bill payments and advance(s),
+ * then re-allocates the new total: remaining opening balance first, then oldest-unpaid-bill-first,
+ * and puts any remainder into regular advance.
  */
 export function planCustomerGroupReallocation(params: {
   oldSalePaymentRefs: { saleId: string; paymentId: string }[];
-  oldAdvance: CustomerAdvance | null;
+  oldAdvance?: CustomerAdvance | null;
+  oldAdvances?: CustomerAdvance[];
+  openingDueRemaining?: number;
   salesById: Map<string, Sale>;
   salesReturns?: SalesReturn[];
   customer: { key: string; name: string; phone?: string };
@@ -284,6 +289,8 @@ export function planCustomerGroupReallocation(params: {
   const {
     oldSalePaymentRefs,
     oldAdvance,
+    oldAdvances,
+    openingDueRemaining = 0,
     salesById,
     salesReturns = [],
     customer,
@@ -294,6 +301,13 @@ export function planCustomerGroupReallocation(params: {
     now,
     generateId = newId,
   } = params;
+
+  const oldAdvs: CustomerAdvance[] =
+    oldAdvances && oldAdvances.length > 0
+      ? oldAdvances
+      : oldAdvance
+      ? [oldAdvance]
+      : [];
 
   const cleanDate = (date || '').trim() || now.slice(0, 10);
   const cleanNote = params.note?.trim() || undefined;
@@ -321,19 +335,20 @@ export function planCustomerGroupReallocation(params: {
     if (!oldPayObjBySale.has(sale.id)) oldPayObjBySale.set(sale.id, payment);
   }
 
-  if (oldSalePayments.length === 0 && !oldAdvance) {
+  if (oldSalePayments.length === 0 && oldAdvs.length === 0) {
     throw new Error('Payment entry not found.');
   }
 
   const oldTotal = round2(
-    oldSalePayments.reduce((a, x) => a + (x.payment.amount || 0), 0) + (oldAdvance?.amount || 0)
+    oldSalePayments.reduce((a, x) => a + (x.payment.amount || 0), 0) +
+      oldAdvs.reduce((a, x) => a + (x.amount || 0), 0)
   );
   const amountChanged = Math.abs(nextTotal - oldTotal) > 0.009;
 
   const baseGroupId =
     params.preferredGroupId ||
     oldSalePayments.find((x) => x.payment.groupId)?.payment.groupId ||
-    oldAdvance?.groupId ||
+    oldAdvs.find((a) => a.groupId)?.groupId ||
     undefined;
 
   // Date / mode / note edit only: preserve bill allocations and amounts cleanly
@@ -362,18 +377,17 @@ export function planCustomerGroupReallocation(params: {
       });
     }
 
-    const advanceOp: ReallocAdvanceOp | null = oldAdvance
-      ? {
-          type: 'update',
-          advanceId: oldAdvance.id,
-          amount: round2(oldAdvance.amount || 0),
-          remaining: Math.max(0, round2(oldAdvance.remaining ?? oldAdvance.amount ?? 0)),
-          mode,
-          date: cleanDate,
-          note: cleanNote,
-          groupId: baseGroupId,
-        }
-      : null;
+    const advanceOps: ReallocAdvanceOp[] = oldAdvs.map((adv) => ({
+      type: 'update',
+      advanceId: adv.id,
+      amount: round2(adv.amount || 0),
+      remaining: adv.forOpening ? 0 : Math.max(0, round2(adv.remaining ?? adv.amount ?? 0)),
+      ...(adv.forOpening ? { forOpening: true } : {}),
+      mode,
+      date: cleanDate,
+      note: cleanNote,
+      groupId: baseGroupId,
+    }));
 
     return {
       oldTotal,
@@ -381,14 +395,15 @@ export function planCustomerGroupReallocation(params: {
       amountChanged: false,
       groupId: baseGroupId,
       saleUpdates,
-      advanceOp,
+      advanceOp: advanceOps[0] ?? null,
+      advanceOps,
     };
   }
 
   // Amount changed: ensure no bill in the group was modified after this payment
   const chk = checkCustomerGroupAmountEditable({
     salePayments: oldSalePayments,
-    advances: oldAdvance ? [oldAdvance] : [],
+    advances: oldAdvs,
     salesReturns,
   });
   if (!chk.editable) {
@@ -396,9 +411,10 @@ export function planCustomerGroupReallocation(params: {
   }
 
   const primaryMeta = oldSalePayments[0]?.payment;
-  const recordedBy = primaryMeta?.recordedBy || oldAdvance?.createdBy || actorUid;
-  const recordedByName = primaryMeta?.recordedByName || oldAdvance?.createdByName || actorName;
-  const recordedAt = primaryMeta?.recordedAt || oldAdvance?.createdAt || now;
+  const primaryOldAdv = oldAdvs[0];
+  const recordedBy = primaryMeta?.recordedBy || primaryOldAdv?.createdBy || actorUid;
+  const recordedByName = primaryMeta?.recordedByName || primaryOldAdv?.createdByName || actorName;
+  const recordedAt = primaryMeta?.recordedAt || primaryOldAdv?.createdAt || now;
 
   // Step 1: Strip old group payments from all touched sales
   const workingSales = new Map<string, Sale>();
@@ -428,6 +444,15 @@ export function planCustomerGroupReallocation(params: {
     });
 
   let remaining = nextTotal;
+
+  // 2a: Remaining opening balance first
+  const maxOpen = Math.max(0, round2(openingDueRemaining));
+  const openingTake = maxOpen > 0.009 ? round2(Math.min(remaining, maxOpen)) : 0;
+  if (openingTake > 0.009) {
+    remaining = round2(remaining - openingTake);
+  }
+
+  // 2b: Oldest unpaid bills next
   const allocs: { saleId: string; take: number }[] = [];
   for (const s of candidates) {
     if (remaining <= 0.009) break;
@@ -438,18 +463,26 @@ export function planCustomerGroupReallocation(params: {
     remaining = round2(remaining - take);
   }
 
+  // 2c: Leftover becomes regular advance
   const advAmt = remaining > 0.009 ? remaining : 0;
-  const partsAfter = allocs.length + (advAmt > 0 ? 1 : 0);
+  const partsAfter = (openingTake > 0.009 ? 1 : 0) + allocs.length + (advAmt > 0.009 ? 1 : 0);
   const effectiveGroupId = baseGroupId || (partsAfter > 1 ? generateId() : undefined);
 
-  // Check if shrinking/deleting advance conflicts with existing advance uses
-  const usedTotal = oldAdvance
-    ? round2((oldAdvance.uses || []).reduce((a, u) => a + (u.amount || 0), 0))
-    : 0;
+  // Check if shrinking/deleting regular advance conflicts with existing advance uses
+  const oldOpeningAdv = oldAdvs.find((a) => a.forOpening);
+  const oldRegularAdv = oldAdvs.find((a) => !a.forOpening);
+  const usedTotal = round2(
+    oldAdvs.reduce(
+      (a, x) => a + (x.uses || []).reduce((s, u) => s + (u.amount || 0), 0),
+      0
+    )
+  );
   if (usedTotal > 0.009 && advAmt < usedTotal - 0.009) {
     const cleanMoney = (n: number) => formatINR(round2(n), round2(n) % 1 !== 0);
     const invs = Array.from(
-      new Set((oldAdvance?.uses || []).map((u) => u.invoiceNumber).filter(Boolean))
+      new Set(
+        oldAdvs.flatMap((x) => (x.uses || []).map((u) => u.invoiceNumber).filter(Boolean))
+      )
     ).join(', ');
     throw new Error(`${cleanMoney(usedTotal)} already used on ${invs || 'invoices'}`);
   }
@@ -489,22 +522,67 @@ export function planCustomerGroupReallocation(params: {
     });
   });
 
-  let advanceOp: ReallocAdvanceOp | null = null;
-  if (oldAdvance && advAmt > 0) {
-    advanceOp = {
-      type: 'update',
-      advanceId: oldAdvance.id,
-      amount: advAmt,
-      remaining: Math.max(0, round2(advAmt - usedTotal)),
-      mode,
-      date: cleanDate,
-      note: cleanNote,
-      groupId: effectiveGroupId,
-    };
-  } else if (oldAdvance && advAmt === 0) {
-    advanceOp = { type: 'delete', advanceId: oldAdvance.id };
-  } else if (!oldAdvance && advAmt > 0) {
-    advanceOp = {
+  const advanceOps: ReallocAdvanceOp[] = [];
+  const handledAdvIds = new Set<string>();
+
+  if (oldOpeningAdv) {
+    handledAdvIds.add(oldOpeningAdv.id);
+    if (openingTake > 0.009) {
+      advanceOps.push({
+        type: 'update',
+        advanceId: oldOpeningAdv.id,
+        amount: openingTake,
+        remaining: 0,
+        forOpening: true,
+        mode,
+        date: cleanDate,
+        note: cleanNote,
+        groupId: effectiveGroupId,
+      });
+    } else {
+      advanceOps.push({ type: 'delete', advanceId: oldOpeningAdv.id });
+    }
+  } else if (openingTake > 0.009) {
+    advanceOps.push({
+      type: 'create',
+      advance: stripUndefined({
+        id: generateId(),
+        partyKey: customer.key,
+        partyName: customer.name.trim() || 'Customer',
+        partyPhone: customer.phone?.trim() || undefined,
+        amount: openingTake,
+        remaining: 0,
+        forOpening: true,
+        mode,
+        date: cleanDate,
+        note: cleanNote,
+        uses: [],
+        groupId: effectiveGroupId,
+        createdAt: now,
+        createdBy: actorUid,
+        createdByName: actorName,
+      }),
+    });
+  }
+
+  if (oldRegularAdv) {
+    handledAdvIds.add(oldRegularAdv.id);
+    if (advAmt > 0.009) {
+      advanceOps.push({
+        type: 'update',
+        advanceId: oldRegularAdv.id,
+        amount: advAmt,
+        remaining: Math.max(0, round2(advAmt - usedTotal)),
+        mode,
+        date: cleanDate,
+        note: cleanNote,
+        groupId: effectiveGroupId,
+      });
+    } else {
+      advanceOps.push({ type: 'delete', advanceId: oldRegularAdv.id });
+    }
+  } else if (advAmt > 0.009) {
+    advanceOps.push({
       type: 'create',
       advance: stripUndefined({
         id: generateId(),
@@ -522,7 +600,13 @@ export function planCustomerGroupReallocation(params: {
         createdBy: actorUid,
         createdByName: actorName,
       }),
-    };
+    });
+  }
+
+  for (const extra of oldAdvs) {
+    if (!handledAdvIds.has(extra.id)) {
+      advanceOps.push({ type: 'delete', advanceId: extra.id });
+    }
   }
 
   return {
@@ -531,6 +615,7 @@ export function planCustomerGroupReallocation(params: {
     amountChanged: true,
     groupId: effectiveGroupId,
     saleUpdates,
-    advanceOp,
+    advanceOp: advanceOps[0] ?? null,
+    advanceOps,
   };
 }

@@ -405,6 +405,7 @@ export const ReceivePaymentsPage: React.FC<Props> = ({
     if (validation.hasErrors) return;
 
     const groups: BatchCustomerPaymentInput[] = activeCards.map(({ card, account }) => ({
+      savedCustomerId: account.savedCustomerId,
       partyKey: account.key,
       partyName: account.name,
       partyPhone: account.phone || undefined,

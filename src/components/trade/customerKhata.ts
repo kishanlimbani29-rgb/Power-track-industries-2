@@ -18,9 +18,10 @@ export interface KhataEntry {
   salesReturn?: SalesReturn;
   // The customer's opening balance (first row of the khata)
   isOpening?: boolean;
-  // One Receive-payment spread over several bills (and/or advance), shown as a single row
+  // One Receive-payment spread over several bills (and/or opening balance / advance), shown as a single row
   paymentGroup?: { sale: Sale; payment: PaymentEntry }[];
   paymentAdvance?: CustomerAdvance;
+  paymentAdvances?: CustomerAdvance[];
 }
 
 // Customer added from the Customers page (stored in the 'customers' collection)
@@ -50,6 +51,7 @@ export const customerPhoneKey = (phone?: string): string => {
 export interface CustomerAccount {
   savedCustomerId?: string;
   openingDue: number;
+  openingRemaining: number;
   key: string;
   name: string;
   phone: string;
@@ -123,16 +125,8 @@ const toMs = (iso?: string): number => {
   return Number.isFinite(t) ? t : 0;
 };
 
-const fmtCompactRupee = (n: number): string => {
-  const v = round2(n);
-  return (
-    '₹' +
-    v.toLocaleString('en-IN', {
-      minimumFractionDigits: v % 1 === 0 ? 0 : 2,
-      maximumFractionDigits: 2,
-    })
-  );
-};
+const payAccountLabel = (mode?: string): string =>
+  (mode || 'cash').toLowerCase() === 'cash' ? 'Cash Account' : 'Bank Account';
 
 export function buildCustomerAccounts(
   sales: Sale[],
@@ -427,8 +421,7 @@ export function buildCustomerAccounts(
             kind: 'payment',
             timestamp: p.date && p.date.length === 10 ? `${p.date}T12:00:00` : p.date || s.createdAt,
             date: p.date || s.createdAt,
-            detail: `Payment · ${modeLabel(p.mode)}`,
-            subDetail: `${s.invoiceNumber}${p.note ? ` · ${p.note}` : ''}`,
+            detail: payAccountLabel(p.mode),
             billAmount: null,
             paidAmount: round2(p.amount || 0),
             sale: s,
@@ -495,43 +488,30 @@ export function buildCustomerAccounts(
       });
     }
 
-    const advModeLabel = (mode?: string): string => {
-      switch ((mode || 'cash').toLowerCase()) {
-        case 'cash':
-          return 'Cash';
-        case 'upi':
-          return 'UPI';
-        case 'bank':
-          return 'Bank';
-        case 'cheque':
-          return 'Cheque';
-        default:
-          return 'Other';
-      }
-    };
-
     let advanceRemaining = 0;
+    let openingPaid = 0;
     for (const adv of g.advances) {
-      totalPaid = round2(totalPaid + (adv.amount || 0));
-      advanceRemaining = round2(advanceRemaining + Math.max(0, adv.remaining || 0));
-      const remPart =
-        (adv.remaining || 0) > 0.009
-          ? `${fmtCompactRupee(adv.remaining)} left`
-          : 'Fully used';
+      const amt = round2(adv.amount || 0);
+      totalPaid = round2(totalPaid + amt);
+      if (adv.forOpening) {
+        openingPaid = round2(openingPaid + amt);
+      } else {
+        advanceRemaining = round2(advanceRemaining + Math.max(0, adv.remaining || 0));
+      }
       rawEvents.push({
         id: `adv-${adv.id}`,
-        kind: 'advance',
+        kind: adv.forOpening ? 'payment' : 'advance',
         timestamp: adv.date && adv.date.length === 10 ? `${adv.date}T12:00:00` : adv.createdAt,
         date: adv.date || adv.createdAt,
-        detail: `Advance received · ${advModeLabel(adv.mode)}`,
-        subDetail: [remPart, adv.note].filter(Boolean).join(' · '),
+        detail: payAccountLabel(adv.mode),
         billAmount: null,
-        paidAmount: round2(adv.amount || 0),
+        paidAmount: amt,
         advance: adv,
       });
     }
+    rawInvoicesDue = round2(rawInvoicesDue - openingPaid);
 
-    // One payment line that cleared several bills and/or left an advance -> show it as ONE payment row.
+    // One payment line that cleared several bills and/or opening balance / advance -> show it as ONE payment row.
     // Entries with groupId group strictly by groupId so two separate lines for the
     // same customer (even same mode/date/note) never merge into one row.
     const groupBuckets = new Map<string, Omit<KhataEntry, 'balanceAfter'>[]>();
@@ -545,7 +525,7 @@ export function buildCustomerAccounts(
           const recMs = toMs(p.recordedAt || '');
           bucketKey = [p.date, p.mode, p.note, p.recordedBy, Math.round(recMs / 120000)].join('|');
         }
-      } else if (ev.kind === 'advance' && ev.advance?.groupId) {
+      } else if ((ev.kind === 'advance' || ev.kind === 'payment') && ev.advance?.groupId) {
         bucketKey = `grp:${ev.advance.groupId}`;
       }
       if (!bucketKey) continue;
@@ -558,28 +538,24 @@ export function buildCustomerAccounts(
     for (const list of groupBuckets.values()) {
       if (list.length < 2) continue;
       const saleEvents = list.filter((e) => e.kind === 'payment' && e.sale && e.paymentEntry);
-      const advEvent = list.find((e) => e.kind === 'advance' && e.advance);
+      const advEvents = list.filter((e) => e.advance);
       const primary = saleEvents[0] || list[0];
       const parts = saleEvents.map((e) => ({ sale: e.sale as Sale, payment: e.paymentEntry as PaymentEntry }));
-      const adv = advEvent?.advance;
-      const mode = primary.paymentEntry?.mode || adv?.mode || 'cash';
-      const rawNote = primary.paymentEntry?.note || adv?.note || '';
-      const extraNote = rawNote.replace(/\s*·?\s*On-account payment$/, '').trim();
-      const invPart = parts.map((x) => x.sale.invoiceNumber).filter(Boolean).join(', ');
-      const advPart = adv ? `${fmtCompactRupee(adv.amount)} advance` : '';
-      const wherePart = [invPart, advPart].filter(Boolean).join(' + ');
+      const advs = advEvents.map((e) => e.advance as CustomerAdvance);
+      const primaryAdv = advs.find((a) => !a.forOpening) || advs[0];
+      const mode = primary.paymentEntry?.mode || primaryAdv?.mode || 'cash';
       list.forEach((e) => groupedIds.add(e.id));
       mergedEvents.push({
         id: `paygroup-${primary.id}`,
         kind: 'payment',
         timestamp: primary.timestamp,
         date: primary.date,
-        detail: `Payment · ${advModeLabel(mode)}`,
-        subDetail: wherePart + (extraNote ? (wherePart ? ` · ${extraNote}` : extraNote) : ''),
+        detail: payAccountLabel(mode),
         billAmount: null,
         paidAmount: round2(list.reduce((a, e) => a + (e.paidAmount || 0), 0)),
         paymentGroup: parts,
-        ...(adv ? { paymentAdvance: adv } : {}),
+        ...(primaryAdv ? { paymentAdvance: primaryAdv } : {}),
+        ...(advs.length > 0 ? { paymentAdvances: advs } : {}),
       });
     }
     const finalEvents = rawEvents.filter((e) => !groupedIds.has(e.id)).concat(mergedEvents);
@@ -638,9 +614,13 @@ export function buildCustomerAccounts(
     let lastSaleAt = toMs(latestFromAdv) > toMs(latestFromSales) ? latestFromAdv : latestFromSales;
     if (toMs(latestFromRet) > toMs(lastSaleAt)) lastSaleAt = latestFromRet;
 
+    const openingRemaining =
+      openingDue > 0.009 ? Math.max(0, round2(openingDue - openingPaid)) : 0;
+
     result.push({
       savedCustomerId: g.savedId,
       openingDue: round2(g.openingDue || 0),
+      openingRemaining,
       key: g.key,
       name: g.name || 'Customer',
       phone: g.phone,

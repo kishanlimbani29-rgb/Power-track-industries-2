@@ -2,9 +2,9 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Check, Search, Wallet, X } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useInventory } from '../../context/InventoryContext';
-import { useTrade } from '../../context/TradeContext';
+import { ReceivePaymentMode, useTrade } from '../../context/TradeContext';
 import { PaymentMode, Sale } from '../../types/inventory';
-import { formatINR, moneyPosition, round2, todayISODate } from '../../utils/tradeMath';
+import { formatINR, moneyPosition, newId, round2, todayISODate } from '../../utils/tradeMath';
 import { CustomerAccount } from './customerKhata';
 import { ErrorBox, Field, inputCls, PrimaryButton, Sheet } from './TradeUI';
 
@@ -37,7 +37,7 @@ export const ReceivePaymentSheet: React.FC<ReceivePaymentSheetProps> = ({
 }) => {
   const { permissions } = useAuth();
   const { showActionToast } = useInventory();
-  const { recordSalePayment, createCustomerAdvance } = useTrade();
+  const { recordBatchCustomerPayments } = useTrade();
 
   const [selectedKey, setSelectedKey] = useState<string | null>(initialCustomerKey);
   const [partySearch, setPartySearch] = useState('');
@@ -81,6 +81,8 @@ export const ReceivePaymentSheet: React.FC<ReceivePaymentSheetProps> = ({
       .sort((a, b) => b.balanceDue - a.balanceDue || a.name.localeCompare(b.name));
   }, [customerAccounts, partySearch]);
 
+  const openingRemaining = selectedAccount?.openingRemaining || 0;
+
   const billsDue = useMemo(() => {
     if (!selectedAccount) return 0;
     return round2(
@@ -91,16 +93,22 @@ export const ReceivePaymentSheet: React.FC<ReceivePaymentSheetProps> = ({
     );
   }, [selectedAccount]);
 
+  const totalDueToClear = round2(openingRemaining + billsDue);
+
   const amountNum = useMemo(() => {
     const n = Number(amount);
     return Number.isFinite(n) && n > 0 ? round2(n) : 0;
   }, [amount]);
 
-  // Oldest-first allocation plan across unpaid / part-paid invoices
-  const { allocationPlan, allocatedTotal, advanceExtra } = useMemo(() => {
+  // Clear opening balance first, then oldest unpaid bills, then excess to advance
+  const { openingAlloc, allocationPlan, allocatedTotal, advanceExtra } = useMemo(() => {
     if (!selectedAccount || !(amountNum > 0)) {
-      return { allocationPlan: [], allocatedTotal: 0, advanceExtra: 0 };
+      return { openingAlloc: 0, allocationPlan: [], allocatedTotal: 0, advanceExtra: 0 };
     }
+    let rem = amountNum;
+    const openTake = openingRemaining > 0.009 ? round2(Math.min(rem, openingRemaining)) : 0;
+    if (openTake > 0.009) rem = round2(rem - openTake);
+
     const oldestFirst = [...selectedAccount.unpaidBills].sort(
       (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
     );
@@ -110,8 +118,7 @@ export const ReceivePaymentSheet: React.FC<ReceivePaymentSheetProps> = ({
       dueAfter: number;
       statusAfter: 'Paid' | 'Part paid';
     }[] = [];
-    let rem = amountNum;
-    let allocated = 0;
+    let billsAllocated = 0;
     for (const bill of oldestFirst) {
       if (rem <= 0.009) break;
       const dueBefore = Math.max(0, round2(moneyPosition(bill).balance));
@@ -119,7 +126,7 @@ export const ReceivePaymentSheet: React.FC<ReceivePaymentSheetProps> = ({
       const alloc = round2(Math.min(rem, dueBefore));
       const dueAfter = Math.max(0, round2(dueBefore - alloc));
       rem = round2(rem - alloc);
-      allocated = round2(allocated + alloc);
+      billsAllocated = round2(billsAllocated + alloc);
       steps.push({
         sale: bill,
         alloc,
@@ -127,19 +134,21 @@ export const ReceivePaymentSheet: React.FC<ReceivePaymentSheetProps> = ({
         statusAfter: dueAfter <= 0.009 ? 'Paid' : 'Part paid',
       });
     }
+    const allocated = round2(openTake + billsAllocated);
     const extra = round2(Math.max(0, amountNum - allocated));
     return {
+      openingAlloc: openTake,
       allocationPlan: steps,
       allocatedTotal: allocated,
       advanceExtra: extra > 0.009 ? extra : 0,
     };
-  }, [selectedAccount, amountNum]);
+  }, [selectedAccount, amountNum, openingRemaining]);
 
   const canSave =
     permissions.canRecordPayments &&
     Boolean(selectedAccount) &&
     amountNum > 0 &&
-    (allocationPlan.length > 0 || advanceExtra > 0) &&
+    (openingAlloc > 0 || allocationPlan.length > 0 || advanceExtra > 0) &&
     !busy;
 
   const handleSubmit = async () => {
@@ -158,46 +167,52 @@ export const ReceivePaymentSheet: React.FC<ReceivePaymentSheetProps> = ({
     }
 
     const noteClean = note.trim();
-    const noteWithRef = noteClean ? `${noteClean} · On-account payment` : 'On-account payment';
     const planSnapshot = [...allocationPlan];
+    const openPaid = openingAlloc;
     const extraAdvance = advanceExtra;
     const targetAccount = selectedAccount;
     const paidAmount = amountNum;
+    const batchMode: ReceivePaymentMode =
+      mode === 'upi' || mode === 'bank' || mode === 'cheque' ? mode : 'cash';
 
     setBusy(true);
     showActionToast('Saving…', `${fmtMoney(paidAmount)} from ${targetAccount.name}`, 'saving');
 
     try {
-      for (const step of planSnapshot) {
-        await recordSalePayment(step.sale.id, {
-          amount: step.alloc,
-          date,
-          mode,
-          note: noteWithRef,
-        });
-      }
-      if (extraAdvance > 0.009) {
-        await createCustomerAdvance({
-          partyKey: targetAccount.key,
-          partyName: targetAccount.name,
-          partyPhone: targetAccount.phone || undefined,
-          amount: extraAdvance,
-          mode,
-          date,
-          note: noteClean || undefined,
-        });
-      }
+      await recordBatchCustomerPayments({
+        date,
+        groups: [
+          {
+            savedCustomerId: targetAccount.savedCustomerId,
+            partyKey: targetAccount.key,
+            partyName: targetAccount.name,
+            partyPhone: targetAccount.phone || undefined,
+            unpaidSaleIds: targetAccount.unpaidBills.map((b) => b.id),
+            balanceDueBefore: targetAccount.balanceDue,
+            lines: [
+              {
+                id: newId(),
+                mode: batchMode,
+                amount: paidAmount,
+                note: noteClean || undefined,
+              },
+            ],
+          },
+        ],
+      });
 
+      const clearedParts: string[] = [];
+      if (openPaid > 0.009) clearedParts.push(`${fmtMoney(openPaid)} opening balance`);
+      if (planSnapshot.length > 0) {
+        clearedParts.push(
+          `${planSnapshot.length} ${planSnapshot.length === 1 ? 'bill' : 'bills'}`
+        );
+      }
+      if (extraAdvance > 0.009) clearedParts.push(`${fmtMoney(extraAdvance)} advance`);
       const detailMsg =
-        planSnapshot.length > 0 && extraAdvance > 0
-          ? `${fmtMoney(allocatedTotal)} cleared ${planSnapshot.length} ${
-              planSnapshot.length === 1 ? 'bill' : 'bills'
-            } + ${fmtMoney(extraAdvance)} kept as advance.`
-          : planSnapshot.length > 0
-          ? `${fmtMoney(paidAmount)} cleared across ${planSnapshot.length} ${
-              planSnapshot.length === 1 ? 'bill' : 'bills'
-            }.`
-          : `${fmtMoney(extraAdvance)} saved as customer advance.`;
+        clearedParts.length > 0
+          ? `${fmtMoney(paidAmount)} applied to ${clearedParts.join(' + ')}.`
+          : `${fmtMoney(paidAmount)} saved.`;
 
       showActionToast('Payment saved', detailMsg, 'success');
       onSaved?.({
@@ -342,13 +357,13 @@ export const ReceivePaymentSheet: React.FC<ReceivePaymentSheetProps> = ({
             <div>
               <div className="flex items-center justify-between mb-1">
                 <span className="text-[11px] font-bold text-slate-600">Amount (₹) *</span>
-                {billsDue > 0.009 && (
+                {totalDueToClear > 0.009 && (
                   <button
                     type="button"
-                    onClick={() => setAmount(String(round2(billsDue)))}
+                    onClick={() => setAmount(String(round2(totalDueToClear)))}
                     className="text-[10px] font-bold text-emerald-700 hover:underline cursor-pointer"
                   >
-                    Full {fmtMoney(billsDue)}
+                    Full {fmtMoney(totalDueToClear)}
                   </button>
                 )}
               </div>
@@ -405,15 +420,35 @@ export const ReceivePaymentSheet: React.FC<ReceivePaymentSheetProps> = ({
             />
           </Field>
 
-          {(allocationPlan.length > 0 || advanceExtra > 0) && (
+          {(openingAlloc > 0 || allocationPlan.length > 0 || advanceExtra > 0) && (
             <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 space-y-1.5">
-              {allocationPlan.length > 0 && (
+              {(openingAlloc > 0 || allocationPlan.length > 0) && (
                 <>
                   <div className="text-[11px] font-bold text-emerald-900 flex items-center gap-1.5">
                     <Check className="w-3.5 h-3.5 text-emerald-700" />
-                    <span>Will clear (oldest first):</span>
+                    <span>Will clear:</span>
                   </div>
                   <div className="space-y-1 text-[11px]">
+                    {openingAlloc > 0 && (
+                      <div className="flex items-center justify-between gap-2 text-slate-700">
+                        <span className="font-bold text-slate-900">
+                          Opening balance{' '}
+                          <span className="font-mono font-semibold text-emerald-800">
+                            {fmtMoney(openingAlloc)}
+                          </span>
+                        </span>
+                        <span className="shrink-0 text-right">
+                          →{' '}
+                          <b>
+                            {openingRemaining - openingAlloc <= 0.009 ? 'Cleared' : 'Part paid'}
+                          </b>{' '}
+                          · Left{' '}
+                          <b className="font-mono">
+                            {fmtMoney(Math.max(0, round2(openingRemaining - openingAlloc)))}
+                          </b>
+                        </span>
+                      </div>
+                    )}
                     {allocationPlan.map((step) => (
                       <div
                         key={step.sale.id}
@@ -437,7 +472,9 @@ export const ReceivePaymentSheet: React.FC<ReceivePaymentSheetProps> = ({
               {advanceExtra > 0 && (
                 <div
                   className={`text-[11px] font-bold text-emerald-800 flex items-center justify-between gap-2 ${
-                    allocationPlan.length > 0 ? 'pt-1.5 border-t border-emerald-200/80' : ''
+                    openingAlloc > 0 || allocationPlan.length > 0
+                      ? 'pt-1.5 border-t border-emerald-200/80'
+                      : ''
                   }`}
                 >
                   <span className="flex items-center gap-1.5">

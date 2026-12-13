@@ -1,6 +1,8 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { InventoryProvider, useInventory } from './context/InventoryContext';
+import { PartyNavigationProvider, PartyNavigationTarget } from './context/PartyNavigationContext';
+import type { PartyRole } from './components/trade/partyDirectory';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
 import { ActiveTab } from './components/Navigation';
@@ -66,6 +68,57 @@ function StodoApp() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('inventory');
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [returnToAllRolesKey, setReturnToAllRolesKey] = useState(0);
+  const [pendingPartyTarget, setPendingPartyTarget] = useState<PartyNavigationTarget | null>(null);
+
+  const canOpenRole = useCallback(
+    (targetRole: PartyRole) => {
+      if (targetRole === 'customer') return Boolean(permissions.canViewSalesOption);
+      if (targetRole === 'supplier') {
+        return Boolean(permissions.canViewPurchaseOption || permissions.canReceivePurchase);
+      }
+      if (targetRole === 'staff') return Boolean(permissions.canViewStaffOption);
+      return Boolean(permissions.canManageRides);
+    },
+    [
+      permissions.canViewSalesOption,
+      permissions.canViewPurchaseOption,
+      permissions.canReceivePurchase,
+      permissions.canViewStaffOption,
+      permissions.canManageRides,
+    ]
+  );
+
+  const openPartyAccount = useCallback(
+    (target: Omit<PartyNavigationTarget, 'nonce'>) => {
+      if (!canOpenRole(target.role)) return false;
+      setPendingPartyTarget({ ...target, nonce: Date.now() });
+      const nextTab: ActiveTab =
+        target.role === 'customer'
+          ? 'customers'
+          : target.role === 'supplier'
+          ? 'suppliers'
+          : target.role === 'staff'
+          ? 'staff'
+          : 'rides';
+      setActiveTab(nextTab);
+      return true;
+    },
+    [canOpenRole]
+  );
+
+  const clearPendingTarget = useCallback(() => {
+    setPendingPartyTarget(null);
+  }, []);
+
+  const partyNavValue = useMemo(
+    () => ({
+      pendingTarget: pendingPartyTarget,
+      openPartyAccount,
+      canOpenRole,
+      clearPendingTarget,
+    }),
+    [pendingPartyTarget, openPartyAccount, canOpenRole, clearPendingTarget]
+  );
 
   // Modal States
   const [isItemModalOpen, setIsItemModalOpen] = useState(false);
@@ -342,6 +395,7 @@ function StodoApp() {
   }
 
   return (
+    <PartyNavigationProvider value={partyNavValue}>
     <div className="min-h-screen bg-slate-50 flex text-slate-900 font-sans antialiased selection:bg-indigo-100 selection:text-indigo-900">
       {/* Side Shelf (Sidebar) holding all navigation options */}
       <Sidebar
@@ -560,6 +614,7 @@ function StodoApp() {
         </div>
       )}
     </div>
+    </PartyNavigationProvider>
   );
 }
 

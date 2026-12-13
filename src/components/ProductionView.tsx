@@ -1047,43 +1047,23 @@ export const ProductionView: React.FC<ProductionViewProps> = ({
                 {/* Bottom Action Button */}
                 <div className="mt-3 pt-2 border-t border-slate-100">
                   {permissions.canProduceBatch ? (
-                    card.batches !== null && card.batches > 0 ? (
-                      <button
-                        type="button"
-                        onClick={() => handleStartNewRun(card.recipe.id)}
-                        className="w-full py-1.5 sm:py-2 px-2.5 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition shadow-2xs active:scale-95 cursor-pointer flex items-center justify-center gap-1.5"
-                        title={`Make ${productName}`}
-                      >
-                        <span>▶ Make</span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled
-                        className="w-full py-1.5 sm:py-2 px-2 rounded-xl text-[11px] sm:text-xs font-bold bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed flex items-center justify-center select-none"
-                      >
-                        <span>Not enough stock</span>
-                      </button>
-                    )
+                    <button
+                      type="button"
+                      onClick={() => handleStartNewRun(card.recipe.id)}
+                      className="w-full py-1.5 sm:py-2 px-2.5 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition shadow-2xs active:scale-95 cursor-pointer flex items-center justify-center gap-1.5"
+                      title={`Make ${productName}`}
+                    >
+                      <span>▶ Make</span>
+                    </button>
                   ) : permissions.canSubmitAuditRequests ? (
-                    card.batches !== null && card.batches > 0 ? (
-                      <button
-                        type="button"
-                        onClick={() => handleStartNewRun(card.recipe.id)}
-                        className="w-full py-1.5 sm:py-2 px-2.5 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition shadow-2xs active:scale-95 cursor-pointer flex items-center justify-center gap-1.5"
-                        title={`Submit production request for ${productName}`}
-                      >
-                        <span>▶ Request</span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled
-                        className="w-full py-1.5 sm:py-2 px-2 rounded-xl text-[11px] sm:text-xs font-bold bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed flex items-center justify-center select-none"
-                      >
-                        <span>Not enough stock</span>
-                      </button>
-                    )
+                    <button
+                      type="button"
+                      onClick={() => handleStartNewRun(card.recipe.id)}
+                      className="w-full py-1.5 sm:py-2 px-2.5 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition shadow-2xs active:scale-95 cursor-pointer flex items-center justify-center gap-1.5"
+                      title={`Submit production request for ${productName}`}
+                    >
+                      <span>▶ Request</span>
+                    </button>
                   ) : null}
                 </div>
               </div>

@@ -17,12 +17,23 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useInventory } from '../../context/InventoryContext';
-import { useTrade, SaleLineInput } from '../../context/TradeContext';
+import { useTrade, SaleLineInput, ReceivePaymentMode } from '../../context/TradeContext';
 import { InventoryItem, PartyInfo, PaymentMode, Sale } from '../../types/inventory';
 import { getItemQuantity } from '../../utils/itemResolver';
-import { calcLine, formatINR, round2, sumLines, todayISODate } from '../../utils/tradeMath';
+import { calcLine, formatINR, newId, round2, sumLines, todayISODate } from '../../utils/tradeMath';
 import { canChangeEntry } from '../../utils/changeWindow';
 import { CustomerAccount, getCustomerKey } from './customerKhata';
+import { useUnifiedParties } from '../../hooks/useUnifiedParties';
+import {
+  findCrossRoleNameConflict,
+  findMatchingUnifiedParty,
+  personNameKey,
+  personPhoneKey,
+  searchAndOrderUnifiedParties,
+  UnifiedParty,
+} from './partyDirectory';
+import { UnifiedPartyOptionRow } from './UnifiedPartyOptionRow';
+import { NameConflictBox } from './LinkAccountSheet';
 
 export interface NewSalePageProps {
   editingSale?: Sale | null;
@@ -33,6 +44,7 @@ export interface NewSalePageProps {
   startWithPhoto?: boolean;
   onCancel: () => void;
   onSaved: (sale: Sale, meta?: { paidAmount?: number; memoNumber?: string }) => void;
+  onOpenParty?: (party: UnifiedParty) => void;
   backHandlerRef?: React.MutableRefObject<(() => void) | null>;
 }
 
@@ -203,16 +215,17 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
   startWithPhoto = false,
   onCancel,
   onSaved,
+  onOpenParty,
   backHandlerRef,
 }) => {
   const { permissions, role, realUserUid } = useAuth();
   const { items, showActionToast, clearActionToast } = useInventory();
   const {
-    customers: partySuggestions,
     customerAdvances,
+    savedCustomers,
     createSale,
     editSale,
-    recordSalePayment,
+    recordBatchCustomerPayments,
     applyCustomerAdvanceToSale,
   } = useTrade();
   const isEditMode = Boolean(editingSale);
@@ -239,6 +252,7 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     editingSale ? editingSale.customer.address || '' : initialCustomer?.address || ''
   );
   const [customerDropdownOpen, setCustomerDropdownOpen] = useState(false);
+  const [pickedParty, setPickedParty] = useState<UnifiedParty | null>(null);
   const customerBoxRef = useRef<HTMLDivElement>(null);
 
   // Items state
@@ -316,58 +330,20 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     return () => document.removeEventListener('mousedown', onDown);
   }, [customerDropdownOpen]);
 
-  // Combined searchable customer options: rich CustomerAccount entries + any remaining TradeContext party suggestions
-  const customerChoices = useMemo(() => {
-    const list: {
-      key: string;
-      name: string;
-      phone: string;
-      address: string;
-      city: string;
-      balanceDue: number;
-    }[] = customerAccounts.map((acc) => ({
-      key: acc.key,
-      name: acc.name,
-      phone: acc.phone || '',
-      address: acc.address || acc.city || '',
-      city: acc.city || '',
-      balanceDue: acc.balanceDue,
-    }));
+  const { parties: unifiedParties, allAccounts } = useUnifiedParties({ customerAccounts });
 
-    const seenNames = new Set(list.map((c) => c.name.trim().toLowerCase()));
-    const seenPhones = new Set(
-      list.map((c) => c.phone.replace(/\D/g, '').slice(-10)).filter((p) => p.length >= 7)
-    );
+  const matchingPartyChoices = useMemo(
+    () => searchAndOrderUnifiedParties(unifiedParties, customerName, 'sale', 20),
+    [unifiedParties, customerName]
+  );
 
-    for (const p of partySuggestions) {
-      const nKey = p.name.trim().toLowerCase();
-      const phKey = (p.phone || '').replace(/\D/g, '').slice(-10);
-      if (seenNames.has(nKey) || (phKey && seenPhones.has(phKey))) continue;
-      list.push({
-        key: `party:${nKey}`,
-        name: p.name,
-        phone: p.phone || '',
-        address: p.address || '',
-        city: p.address || '',
-        balanceDue: 0,
-      });
+  const activeUnifiedMatch = useMemo(() => {
+    if (pickedParty && pickedParty.nameKey === personNameKey(customerName)) {
+      return pickedParty;
     }
-
-    return list;
-  }, [customerAccounts, partySuggestions]);
-
-  const matchingCustomerChoices = useMemo(() => {
-    const q = customerName.trim().toLowerCase();
-    const filtered = q
-      ? customerChoices.filter(
-          (c) =>
-            c.name.toLowerCase().includes(q) ||
-            c.city.toLowerCase().includes(q) ||
-            c.phone.toLowerCase().includes(q)
-        )
-      : customerChoices;
-    return filtered.slice(0, 8);
-  }, [customerChoices, customerName]);
+    if (!customerName.trim()) return null;
+    return findMatchingUnifiedParty(unifiedParties, customerName, customerPhone, 'customer');
+  }, [pickedParty, unifiedParties, customerName, customerPhone]);
 
   // Re-attempt auto-matching if inventory finishes loading after photo OCR
   useEffect(() => {
@@ -637,12 +613,31 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     return itemChanges;
   }, [editingSale, evaluatedRows]);
 
+  const selectedAccount = useMemo(() => {
+    const nm = customerName.trim();
+    if (!nm) return null;
+    const mainKey = getCustomerKey({ name: customerName, phone: customerPhone });
+    const nameKey = getCustomerKey({ name: customerName });
+    const nk = personNameKey(nm);
+    const pk = personPhoneKey(customerPhone);
+    return (
+      customerAccounts.find((c) => c.key === mainKey) ||
+      customerAccounts.find((c) => c.key === nameKey && (!pk || !personPhoneKey(c.phone) || personPhoneKey(c.phone) === pk)) ||
+      customerAccounts.find(
+        (c) =>
+          personNameKey(c.name) === nk &&
+          (!pk || !personPhoneKey(c.phone) || personPhoneKey(c.phone) === pk)
+      ) ||
+      null
+    );
+  }, [customerAccounts, customerName, customerPhone]);
+
   const selectedPartyKey = useMemo(() => {
     const nm = customerName.trim();
     if (!nm) return '';
     const mainKey = getCustomerKey({ name: customerName, phone: customerPhone });
     const nameKey = getCustomerKey({ name: customerName });
-    const open = customerAdvances.filter((a) => (a.remaining || 0) > 0.009);
+    const open = customerAdvances.filter((a) => !a.forOpening && (a.remaining || 0) > 0.009);
     if (open.some((a) => a.partyKey === mainKey)) return mainKey;
     // Advance saved before the phone number was added (or the other way round): find it by name
     const lower = nm.toLowerCase();
@@ -658,7 +653,7 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     if (!selectedPartyKey) return 0;
     return round2(
       customerAdvances
-        .filter((a) => a.partyKey === selectedPartyKey && (a.remaining || 0) > 0.009)
+        .filter((a) => !a.forOpening && a.partyKey === selectedPartyKey && (a.remaining || 0) > 0.009)
         .reduce((sum, a) => sum + (a.remaining || 0), 0)
     );
   }, [customerAdvances, selectedPartyKey]);
@@ -677,6 +672,19 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
   const maxReceivableNow = Math.max(0, round2(totals.grandTotal - advanceToApply));
   const receivedOverTotal = !isEditMode && receivedNum > maxReceivableNow + 0.009 && totals.grandTotal > 0;
 
+  const customerNameConflict = useMemo(() => {
+    const nm = customerName.trim();
+    const nk = personNameKey(nm);
+    if (!nk) return null;
+    if (editingSale && personNameKey(editingSale.customer?.name) === nk) return null;
+    const isExistingCustomer =
+      Boolean(selectedAccount) ||
+      Boolean(pickedParty?.hasCustomer && pickedParty.nameKey === nk) ||
+      savedCustomers.some((c) => c.nameKey === nk);
+    if (isExistingCustomer) return null;
+    return findCrossRoleNameConflict(nm, allAccounts);
+  }, [customerName, editingSale, selectedAccount, pickedParty, savedCustomers, allAccounts]);
+
   // Determine exact validation message / button label
   const validationState = useMemo(() => {
     if (isReading) {
@@ -684,6 +692,9 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     }
     if (!customerName.trim()) {
       return { valid: false, label: 'Enter customer name' };
+    }
+    if (customerNameConflict) {
+      return { valid: false, label: 'Use a different name' };
     }
     if (evaluatedRows.length === 0) {
       return { valid: false, label: 'Add an item' };
@@ -753,6 +764,7 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
   }, [
     isReading,
     customerName,
+    customerNameConflict,
     evaluatedRows,
     editingSale,
     isEditMode,
@@ -982,6 +994,12 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     const partyKeyForAdv = selectedPartyKey;
     const payDate = billDate || todayISODate();
 
+    if (customerNameConflict) {
+      setSubmitError(customerNameConflict.message);
+      setBusy(false);
+      return;
+    }
+
     if (editingSale) {
       showActionToast('Saving…', `Updating ${editingSale.invoiceNumber}`, 'saving');
       const editPromise = editSale(editingSale.id, {
@@ -1096,11 +1114,29 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
         }
         if (payAmt > 0 && permissions.canRecordPayments) {
           try {
-            await recordSalePayment(savedSale.id, {
-              amount: payAmt,
+            const payPartyKey =
+              selectedAccount?.key ||
+              getCustomerKey({ name: custTrimmed, phone: customerPhone.trim() || undefined });
+            const olderUnpaidIds = selectedAccount
+              ? selectedAccount.unpaidBills.map((b) => b.id).filter((id) => id !== savedSale.id)
+              : [];
+            const batchMode: ReceivePaymentMode =
+              mode === 'upi' || mode === 'bank' || mode === 'cheque' ? mode : 'cash';
+            await recordBatchCustomerPayments({
               date: payDate,
-              mode,
-              note: '',
+              groups: [
+                {
+                  savedCustomerId: selectedAccount?.savedCustomerId,
+                  partyKey: payPartyKey,
+                  partyName: selectedAccount?.name || custTrimmed,
+                  partyPhone: selectedAccount?.phone || customerPhone.trim() || undefined,
+                  unpaidSaleIds: [...olderUnpaidIds, savedSale.id],
+                  balanceDueBefore: round2(
+                    (selectedAccount?.balanceDue || 0) + (savedSale.grandTotal || 0) - advApplied
+                  ),
+                  lines: [{ id: newId(), mode: batchMode, amount: payAmt }],
+                },
+              ],
             });
           } catch (payErr: any) {
             console.error('Sale created, payment recording failed:', payErr);
@@ -1315,7 +1351,11 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
                 value={customerName}
                 onFocus={() => setCustomerDropdownOpen(true)}
                 onChange={(e) => {
-                  setCustomerName(e.target.value);
+                  const val = e.target.value;
+                  setCustomerName(val);
+                  if (pickedParty && personNameKey(val) !== pickedParty.nameKey) {
+                    setPickedParty(null);
+                  }
                   setCustomerDropdownOpen(true);
                   clearPhotoFlag('customerName');
                 }}
@@ -1331,6 +1371,7 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
                   type="button"
                   onClick={() => {
                     setCustomerName('');
+                    setPickedParty(null);
                     clearPhotoFlag('customerName');
                     setCustomerDropdownOpen(true);
                   }}
@@ -1345,45 +1386,31 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
             {/* Customer Search Dropdown */}
             {customerDropdownOpen && (
               <div className="absolute left-0 right-0 mt-1.5 bg-white rounded-2xl shadow-xl border border-slate-200 z-30 max-h-64 overflow-y-auto divide-y divide-slate-100">
-                {matchingCustomerChoices.map((c) => (
-                  <button
-                    key={c.key}
-                    type="button"
-                    onClick={() => {
-                      setCustomerName(c.name);
-                      if (c.phone) {
-                        setCustomerPhone(c.phone);
-                        clearPhotoFlag('customerPhone');
-                      }
-                      if (c.address) {
-                        setCustomerAddress(c.address);
-                        clearPhotoFlag('customerAddress');
-                      }
+                {matchingPartyChoices.map((p) => (
+                  <UnifiedPartyOptionRow
+                    key={p.id}
+                    party={p}
+                    formatMoney={fmtMoney}
+                    hoverTone="purple"
+                    onOpenParty={
+                      onOpenParty && p.roles.length >= 2
+                        ? (picked) => {
+                            setCustomerDropdownOpen(false);
+                            onOpenParty(picked);
+                          }
+                        : undefined
+                    }
+                    onSelect={(picked) => {
+                      setPickedParty(picked);
+                      setCustomerName(picked.name);
+                      setCustomerPhone(picked.phone || '');
+                      setCustomerAddress(picked.address || '');
+                      if (picked.phone) clearPhotoFlag('customerPhone');
+                      if (picked.address) clearPhotoFlag('customerAddress');
                       clearPhotoFlag('customerName');
                       setCustomerDropdownOpen(false);
                     }}
-                    className="w-full px-3.5 py-2.5 text-left hover:bg-purple-50/70 flex items-center justify-between gap-2 cursor-pointer transition"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-xs sm:text-sm font-bold text-slate-900 truncate">{c.name}</div>
-                      <div className="text-[11px] text-slate-500 truncate">
-                        {[c.city || c.address, c.phone].filter(Boolean).join(' · ') || 'Past customer'}
-                      </div>
-                    </div>
-                    <div className="shrink-0 text-right">
-                      {c.balanceDue > 0.009 ? (
-                        <span className="text-xs font-bold font-mono text-rose-600">
-                          Due {fmtMoney(c.balanceDue)}
-                        </span>
-                      ) : c.balanceDue < -0.009 ? (
-                        <span className="text-xs font-bold font-mono text-emerald-700">
-                          Advance {fmtMoney(-c.balanceDue)}
-                        </span>
-                      ) : (
-                        <span className="text-[11px] font-semibold text-emerald-700">₹0 due</span>
-                      )}
-                    </div>
-                  </button>
+                  />
                 ))}
 
                 <button
@@ -1402,6 +1429,20 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
               </div>
             )}
           </div>
+          {onOpenParty && activeUnifiedMatch && activeUnifiedMatch.roles.length >= 2 && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => onOpenParty(activeUnifiedMatch)}
+                className="text-xs font-bold text-purple-700 hover:text-purple-800 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <span>Open party account</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          <NameConflictBox conflict={customerNameConflict} onBeforeOpen={onCancel} />
 
           <div className="grid grid-cols-2 gap-2.5">
             <div>

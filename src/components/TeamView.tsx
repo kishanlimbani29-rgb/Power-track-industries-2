@@ -59,6 +59,9 @@ import {
   resolveRolePermissions,
 } from '../types/inventory';
 import { CHANGE_WINDOW_OPTIONS } from '../utils/changeWindow';
+import { useUnifiedParties } from '../hooks/useUnifiedParties';
+import { findCrossRoleNameConflict, NameConflict } from './trade/partyDirectory';
+import { NameConflictBox } from './trade/LinkAccountSheet';
 
 interface CapabilityConfig {
   key: BooleanPermissionKey;
@@ -1175,6 +1178,8 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
   const isRealAdmin = actualRole === 'admin';
   const canManageTeam = Boolean(permissions.canManageUsers);
   const isAdmin = permissions.canManageUsers && isRealAdmin;
+  const { allAccounts } = useUnifiedParties({ enabled: canManageTeam });
+  const [driverNameConflict, setDriverNameConflict] = useState<NameConflict | null>(null);
 
   const showNotification = (msg: string) => {
     setActionFeedback(msg);
@@ -1185,6 +1190,18 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
 
   const handleApproveUser = async (targetUid: string) => {
     const assignedRole = approvalRoles[targetUid] || 'staff';
+    setDriverNameConflict(null);
+    if (assignedRole === 'driver') {
+      const pUser = pendingUsers.find((u) => u.uid === targetUid);
+      const conflict = findCrossRoleNameConflict(pUser?.displayName || '', allAccounts, {
+        excludeRole: 'driver',
+        excludeAccountId: targetUid,
+      });
+      if (conflict) {
+        setDriverNameConflict(conflict);
+        return;
+      }
+    }
     try {
       await approvePendingUser(targetUid, assignedRole);
       showNotification(`User approved with role: ${assignedRole.toUpperCase()}`);
@@ -1212,6 +1229,18 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
   };
 
   const handleRoleChange = async (targetUid: string, newRole: UserRole) => {
+    setDriverNameConflict(null);
+    if (newRole === 'driver') {
+      const member = teamMembers.find((m) => m.uid === targetUid);
+      const conflict = findCrossRoleNameConflict(member?.displayName || '', allAccounts, {
+        excludeRole: 'driver',
+        excludeAccountId: targetUid,
+      });
+      if (conflict) {
+        setDriverNameConflict(conflict);
+        return;
+      }
+    }
     try {
       await updateUserRole(targetUid, newRole);
       showNotification(`Role updated to ${newRole.toUpperCase()}`);
@@ -2794,6 +2823,10 @@ export const TeamView: React.FC<TeamViewProps> = ({ returnToAllRolesKey = 0 }) =
             /* TEAM & MEMBER ACCESS (ADMIN ONLY)                                      */
             /* ======================================================================= */
             <div className="space-y-6">
+              <NameConflictBox
+                conflict={driverNameConflict}
+                onBeforeOpen={() => setDriverNameConflict(null)}
+              />
               {/* SECTION 1: PENDING APPROVALS */}
               <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-2xs space-y-4">
                 <div className="flex items-center justify-between">

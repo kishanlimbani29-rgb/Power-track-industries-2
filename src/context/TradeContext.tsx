@@ -19,7 +19,7 @@ import { useAuth } from './AuthContext';
 import { useInventory, removeUndefinedFields } from './InventoryContext';
 import { getItemQuantity } from '../utils/itemResolver';
 import { canChangeEntry } from '../utils/changeWindow';
-import { planCustomerGroupReallocation } from '../utils/customerPaymentRealloc';
+import { CustomerGroupReallocPlan, planCustomerGroupReallocation, ReallocAdvanceOp } from '../utils/customerPaymentRealloc';
 import {
   BatteryCheck,
   CustomerAdvance,
@@ -122,7 +122,8 @@ export interface PaymentInput {
 export interface EditCustomerPaymentGroupInput {
   oldSalePayments: { saleId: string; paymentId: string }[];
   oldAdvanceId?: string;
-  customer: { key: string; name: string; phone?: string };
+  oldAdvanceIds?: string[];
+  customer: { key: string; name: string; phone?: string; savedCustomerId?: string };
   candidateSaleIds: string[];
   amount: number;
   date: string;
@@ -142,6 +143,7 @@ export interface BatchPaymentLineInput {
 }
 
 export interface BatchCustomerPaymentInput {
+  savedCustomerId?: string;
   partyKey: string;
   partyName: string;
   partyPhone?: string;
@@ -224,6 +226,7 @@ interface TradeContextType {
   loadMorePurchases: () => void;
   loadAllTrade: () => void;
   tradeFullyLoaded: boolean;
+  purchasesFullyLoaded: boolean;
   openSalesCount: number;
   openPurchaseCount: number;
   customers: PartySuggestion[];
@@ -464,6 +467,8 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [salesFullLoaded, setSalesFullLoaded] = useState(false);
   const [salesReturnsFullLoaded, setSalesReturnsFullLoaded] = useState(false);
   const [advancesFullLoaded, setAdvancesFullLoaded] = useState(false);
+  const [purchasesFullLoaded, setPurchasesFullLoaded] = useState(false);
+  const [purchaseReturnsFullLoaded, setPurchaseReturnsFullLoaded] = useState(false);
   const [tradeError, setTradeError] = useState<string | null>(null);
 
   const loadAllTrade = useCallback(() => {
@@ -472,7 +477,12 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const tradeFullyLoaded =
     loadAllRequested && salesFullLoaded && salesReturnsFullLoaded && advancesFullLoaded;
+  const purchasesFullyLoaded =
+    loadAllRequested &&
+    purchasesFullLoaded &&
+    (!permissions.canViewPurchaseOption || purchaseReturnsFullLoaded);
   const effectiveSalesLimit = loadAllRequested ? null : salesLimit;
+  const effectivePurchasesLimit = loadAllRequested ? null : purchasesLimit;
 
   const canSeeSales = permissions.canViewSalesOption;
   const canSeePurchases = permissions.canViewPurchaseOption || permissions.canReceivePurchase;
@@ -807,43 +817,87 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   useEffect(() => {
     if (!active || !canSeePurchases) {
       setRawPurchases([]);
+      setPurchasesFullLoaded(false);
       return;
     }
-    const unsub = onSnapshot(
-      query(collection(db, 'purchases'), orderBy('createdAt', 'desc'), limit(purchasesLimit)),
-      (snap) => {
-        const list: Purchase[] = [];
-        snap.forEach((d) => list.push(d.data() as Purchase));
-        setRawPurchases(list);
-        setTradeError(null);
-      },
-      (e: any) => {
-        console.warn('Purchases listener error:', e?.message || e);
-        setTradeError("Can't load purchases – you may not have access.");
+    let cancelled = false;
+    let gotUnlimitedSnap = false;
+    if (effectivePurchasesLimit === null) {
+      setPurchasesFullLoaded(false);
+    }
+    const q =
+      effectivePurchasesLimit === null
+        ? query(collection(db, 'purchases'), orderBy('createdAt', 'desc'))
+        : query(collection(db, 'purchases'), orderBy('createdAt', 'desc'), limit(effectivePurchasesLimit));
+    const onSnap = (snap: QuerySnapshot) => {
+      if (cancelled) return;
+      if (effectivePurchasesLimit === null && !gotUnlimitedSnap && snap.metadata.fromCache) {
+        return;
       }
-    );
-    return () => unsub();
-  }, [active, canSeePurchases, purchasesLimit, role]);
+      const list: Purchase[] = [];
+      snap.forEach((d) => list.push(d.data() as Purchase));
+      setRawPurchases(list);
+      setTradeError(null);
+      if (effectivePurchasesLimit === null && !gotUnlimitedSnap) {
+        gotUnlimitedSnap = true;
+        setPurchasesFullLoaded(true);
+      }
+    };
+    const onErr = (e: any) => {
+      if (cancelled) return;
+      console.warn('Purchases listener error:', e?.message || e);
+      setTradeError("Can't load purchases – you may not have access.");
+    };
+    const unsub =
+      effectivePurchasesLimit === null
+        ? onSnapshot(q, { includeMetadataChanges: true }, onSnap, onErr)
+        : onSnapshot(q, onSnap, onErr);
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [active, canSeePurchases, effectivePurchasesLimit, role]);
 
   useEffect(() => {
     if (!active || !canSeePurchases || !permissions.canViewPurchaseOption) {
       setRawPurchaseReturns([]);
+      setPurchaseReturnsFullLoaded(false);
       return;
     }
-    const unsub = onSnapshot(
-      query(collection(db, 'purchase_returns'), orderBy('createdAt', 'desc'), limit(300)),
-      (snap) => {
-        const list: PurchaseReturn[] = [];
-        snap.forEach((d) => list.push(d.data() as PurchaseReturn));
-        setRawPurchaseReturns(list);
-      },
-      (e: any) => {
-        console.warn('Purchase returns listener error:', e?.message || e);
-        setTradeError("Can't load purchase returns – you may not have access.");
+    let cancelled = false;
+    let gotUnlimitedSnap = false;
+    if (loadAllRequested) {
+      setPurchaseReturnsFullLoaded(false);
+    }
+    const q = loadAllRequested
+      ? query(collection(db, 'purchase_returns'), orderBy('createdAt', 'desc'))
+      : query(collection(db, 'purchase_returns'), orderBy('createdAt', 'desc'), limit(300));
+    const onSnap = (snap: QuerySnapshot) => {
+      if (cancelled) return;
+      if (loadAllRequested && !gotUnlimitedSnap && snap.metadata.fromCache) {
+        return;
       }
-    );
-    return () => unsub();
-  }, [active, canSeePurchases, permissions.canViewPurchaseOption, role]);
+      const list: PurchaseReturn[] = [];
+      snap.forEach((d) => list.push(d.data() as PurchaseReturn));
+      setRawPurchaseReturns(list);
+      if (loadAllRequested && !gotUnlimitedSnap) {
+        gotUnlimitedSnap = true;
+        setPurchaseReturnsFullLoaded(true);
+      }
+    };
+    const onErr = (e: any) => {
+      if (cancelled) return;
+      console.warn('Purchase returns listener error:', e?.message || e);
+      setTradeError("Can't load purchase returns – you may not have access.");
+    };
+    const unsub = loadAllRequested
+      ? onSnapshot(q, { includeMetadataChanges: true }, onSnap, onErr)
+      : onSnapshot(q, onSnap, onErr);
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [active, canSeePurchases, loadAllRequested, permissions.canViewPurchaseOption, role]);
 
   // Merged optimistic lists
   const sales = useMemo(() => {
@@ -2270,6 +2324,57 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
+  const findSavedCustomerFor = (party: {
+    savedCustomerId?: string;
+    key: string;
+    name: string;
+    phone?: string;
+  }): SavedCustomer | undefined => {
+    const list = savedCustomersRef.current;
+    if (party.savedCustomerId) {
+      const byId = list.find((c) => c.id === party.savedCustomerId);
+      if (byId) return byId;
+    }
+    if (party.key.startsWith('saved:')) {
+      const id = party.key.slice(6);
+      const bySavedKey = list.find((c) => c.id === id);
+      if (bySavedKey) return bySavedKey;
+    }
+    const byKey = list.find((c) => getCustomerKey({ name: c.name, phone: c.phone }) === party.key);
+    if (byKey) return byKey;
+    const nk = customerNameKey(party.name);
+    if (!nk) return undefined;
+    const pk = customerPhoneKey(party.phone);
+    const matches = list.filter((c) => {
+      if (customerNameKey(c.name) !== nk) return false;
+      const cpk = customerPhoneKey(c.phone);
+      return !pk || !cpk || pk === cpk;
+    });
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+
+  const findForOpeningAdvsFor = (
+    party: { key: string; name: string; phone?: string; savedCustomer?: SavedCustomer },
+    excludeIds?: Set<string>
+  ): CustomerAdvance[] => {
+    const nk = customerNameKey(party.name);
+    const pk = customerPhoneKey(party.phone);
+    const scKey = party.savedCustomer
+      ? getCustomerKey({ name: party.savedCustomer.name, phone: party.savedCustomer.phone })
+      : '';
+    return customerAdvancesRef.current.filter((a) => {
+      if (!a.forOpening) return false;
+      if (excludeIds && excludeIds.has(a.id)) return false;
+      if (a.partyKey === party.key) return true;
+      if (scKey && a.partyKey === scKey) return true;
+      if (nk && customerNameKey(a.partyName) === nk) {
+        const apk = customerPhoneKey(a.partyPhone);
+        return !pk || !apk || pk === apk;
+      }
+      return false;
+    });
+  };
+
   const recordBatchCustomerPayments: TradeContextType['recordBatchCustomerPayments'] = async (input) => {
     assertOnline();
     if (!permissions.canRecordPayments) throw new Error('Your role is not allowed to record payments.');
@@ -2295,7 +2400,10 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const now = new Date().toISOString();
 
-    const planAllocation = (sourceSales: Map<string, Sale>) => {
+    const planAllocation = (
+      sourceSales: Map<string, Sale>,
+      openingLeftByParty: Map<string, number>
+    ) => {
       const workingSales = new Map<string, Sale>();
       sourceSales.forEach((s, id) => {
         workingSales.set(id, { ...s, payments: [...(s.payments || [])] });
@@ -2311,6 +2419,16 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         let customerPaid = 0;
         let customerAdvanceCreated = 0;
         const clearedSaleIds = new Set<string>();
+        let openingLeft = Math.max(0, round2(openingLeftByParty.get(group.partyKey) || 0));
+
+        const sortedUnpaidSaleIds = [...group.unpaidSaleIds].sort((idA, idB) => {
+          const sA = workingSales.get(idA);
+          const sB = workingSales.get(idB);
+          const tA = new Date(sA?.createdAt || 0).getTime() || 0;
+          const tB = new Date(sB?.createdAt || 0).getTime() || 0;
+          if (tA !== tB) return tA - tB;
+          return (sA?.invoiceNumber || idA).localeCompare(sB?.invoiceNumber || idB);
+        });
 
         for (const line of group.lines) {
           let remaining = line.amount;
@@ -2319,7 +2437,34 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           grandTotal = round2(grandTotal + line.amount);
           totalPaymentsCount += 1;
 
-          for (const saleId of group.unpaidSaleIds) {
+          // 1. Clear remaining opening balance first
+          const openingTake = openingLeft > 0.009 ? round2(Math.min(remaining, openingLeft)) : 0;
+          if (openingTake > 0.009) {
+            const openRef = doc(collection(db, 'customer_advances'));
+            const openAdv: CustomerAdvance = removeUndefinedFields({
+              id: openRef.id,
+              partyKey: group.partyKey,
+              partyName: group.partyName.trim() || 'Customer',
+              partyPhone: group.partyPhone?.trim() || undefined,
+              amount: openingTake,
+              remaining: 0,
+              forOpening: true,
+              mode: line.mode,
+              date: cleanDate,
+              note: line.note || undefined,
+              uses: [],
+              groupId,
+              createdAt: now,
+              createdBy: realUserUid,
+              createdByName: realUserName,
+            });
+            advancesToCreate.push(openAdv);
+            openingLeft = round2(openingLeft - openingTake);
+            remaining = round2(remaining - openingTake);
+          }
+
+          // 2. Then clear oldest unpaid bills
+          for (const saleId of sortedUnpaidSaleIds) {
             if (remaining <= 0.009) break;
             const ws = workingSales.get(saleId);
             if (!ws || ws.status === 'cancelled') continue;
@@ -2348,6 +2493,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             remaining = round2(remaining - take);
           }
 
+          // 3. Only what is left becomes regular advance
           if (remaining > 0.009) {
             const advRef = doc(collection(db, 'customer_advances'));
             const adv: CustomerAdvance = removeUndefinedFields({
@@ -2414,18 +2560,55 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       };
     };
 
-    // Unique sale IDs across all customers in this save
+    // Unique sale IDs, saved customer docs, and existing forOpening advance docs across all customers
     const distinctSaleIds = Array.from(
       new Set(cleanedGroups.flatMap((g) => g.unpaidSaleIds))
     );
+    const matchedCustByParty = new Map<string, SavedCustomer>();
+    const openAdvsByParty = new Map<string, CustomerAdvance[]>();
+    const distinctCustIds = new Set<string>();
+    const distinctOpenAdvIds = new Set<string>();
 
-    // Optimistic preview plan using current loaded sales
+    for (const g of cleanedGroups) {
+      const sc = findSavedCustomerFor({
+        savedCustomerId: g.savedCustomerId,
+        key: g.partyKey,
+        name: g.partyName,
+        phone: g.partyPhone,
+      });
+      if (sc) {
+        matchedCustByParty.set(g.partyKey, sc);
+        distinctCustIds.add(sc.id);
+      }
+      const openAdvs = findForOpeningAdvsFor({
+        key: g.partyKey,
+        name: g.partyName,
+        phone: g.partyPhone,
+        savedCustomer: sc,
+      });
+      openAdvsByParty.set(g.partyKey, openAdvs);
+      for (const a of openAdvs) distinctOpenAdvIds.add(a.id);
+    }
+
+    const custIdList = Array.from(distinctCustIds);
+    const openAdvIdList = Array.from(distinctOpenAdvIds);
+
+    // Optimistic preview plan using current loaded state
     const localSalesMap = new Map<string, Sale>();
     for (const id of distinctSaleIds) {
       const found = salesRef.current.find((s) => s.id === id);
       if (found) localSalesMap.set(id, found);
     }
-    const optPlan = planAllocation(localSalesMap);
+    const localOpeningLeft = new Map<string, number>();
+    for (const g of cleanedGroups) {
+      const sc = matchedCustByParty.get(g.partyKey);
+      const openDue = Math.max(0, round2(sc?.openingDue || 0));
+      const paid = round2(
+        (openAdvsByParty.get(g.partyKey) || []).reduce((a, x) => a + (x.amount || 0), 0)
+      );
+      localOpeningLeft.set(g.partyKey, Math.max(0, round2(openDue - paid)));
+    }
+    const optPlan = planAllocation(localSalesMap, localOpeningLeft);
     const estWrites = Object.keys(optPlan.salePatches).length + optPlan.advancesToCreate.length;
     if (estWrites > 450) {
       throw new Error('Too many bills in one save. Please split this into two smaller batches.');
@@ -2440,24 +2623,59 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     try {
       const committed = await runTransaction(db, async (tx) => {
-        // 1. Read every potentially touched sale fresh from Firestore
+        // 1. Read every potentially touched sale, saved customer, and existing forOpening doc fresh
+        const [saleSnaps, custSnaps, openAdvSnaps] = await Promise.all([
+          Promise.all(distinctSaleIds.map((id) => tx.get(doc(db, 'sales', id)))),
+          Promise.all(custIdList.map((id) => tx.get(doc(db, 'customers', id)))),
+          Promise.all(openAdvIdList.map((id) => tx.get(doc(db, 'customer_advances', id)))),
+        ]);
+
         const freshSalesMap = new Map<string, Sale>();
-        if (distinctSaleIds.length > 0) {
-          const snaps = await Promise.all(
-            distinctSaleIds.map((id) => tx.get(doc(db, 'sales', id)))
+        saleSnaps.forEach((snap, idx) => {
+          if (snap.exists()) {
+            freshSalesMap.set(distinctSaleIds[idx], {
+              ...(snap.data() as Sale),
+              id: snap.id,
+            });
+          }
+        });
+
+        const freshCustById = new Map<string, SavedCustomer>();
+        custSnaps.forEach((snap, idx) => {
+          if (snap.exists()) {
+            freshCustById.set(custIdList[idx], {
+              ...(snap.data() as SavedCustomer),
+              id: snap.id,
+            });
+          }
+        });
+
+        const freshOpenAdvById = new Map<string, CustomerAdvance>();
+        openAdvSnaps.forEach((snap, idx) => {
+          if (snap.exists()) {
+            freshOpenAdvById.set(openAdvIdList[idx], {
+              ...(snap.data() as CustomerAdvance),
+              id: snap.id,
+            });
+          }
+        });
+
+        const freshOpeningLeft = new Map<string, number>();
+        for (const g of cleanedGroups) {
+          const sc = matchedCustByParty.get(g.partyKey);
+          const freshSc = sc ? freshCustById.get(sc.id) : undefined;
+          const openDue = Math.max(0, round2(freshSc?.openingDue || 0));
+          const openPaid = round2(
+            (openAdvsByParty.get(g.partyKey) || []).reduce((sum, a) => {
+              const freshA = freshOpenAdvById.get(a.id);
+              return freshA && freshA.forOpening ? sum + (freshA.amount || 0) : sum;
+            }, 0)
           );
-          snaps.forEach((snap, idx) => {
-            if (snap.exists()) {
-              freshSalesMap.set(distinctSaleIds[idx], {
-                ...(snap.data() as Sale),
-                id: snap.id,
-              });
-            }
-          });
+          freshOpeningLeft.set(g.partyKey, Math.max(0, round2(openDue - openPaid)));
         }
 
         // 2. Compute authoritative sequential allocation against fresh balances
-        const finalPlan = planAllocation(freshSalesMap);
+        const finalPlan = planAllocation(freshSalesMap, freshOpeningLeft);
         const totalWrites =
           Object.keys(finalPlan.salePatches).length + finalPlan.advancesToCreate.length;
         if (totalWrites > 450) {
@@ -2673,10 +2891,17 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         ...input.candidateSaleIds,
       ])
     ).filter(Boolean);
+    const oldAdvIds = Array.from(
+      new Set([
+        ...(input.oldAdvanceIds || []),
+        ...(input.oldAdvanceId ? [input.oldAdvanceId] : []),
+      ])
+    ).filter(Boolean);
+    const oldAdvIdSet = new Set(oldAdvIds);
 
     const verifyChangeRights = (
       salesMap: Map<string, Sale>,
-      adv: CustomerAdvance | null
+      advs: CustomerAdvance[]
     ) => {
       for (const ref of input.oldSalePayments) {
         const s = salesMap.get(ref.saleId);
@@ -2694,7 +2919,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         );
         if (!chk.allowed) throw new Error(chk.reason || 'Locked: cannot edit this payment.');
       }
-      if (adv) {
+      for (const adv of advs) {
         const chk = canChangeEntry(
           {
             createdByUid: adv.createdBy,
@@ -2709,7 +2934,61 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     };
 
-    const newAdvDocId = doc(collection(db, 'customer_advances')).id;
+    const matchedCust = findSavedCustomerFor({
+      savedCustomerId: input.customer.savedCustomerId,
+      key: input.customer.key,
+      name: input.customer.name,
+      phone: input.customer.phone,
+    });
+    const otherOpenAdvs = findForOpeningAdvsFor(
+      {
+        key: input.customer.key,
+        name: input.customer.name,
+        phone: input.customer.phone,
+        savedCustomer: matchedCust,
+      },
+      oldAdvIdSet
+    );
+
+    const newOpeningAdvId = doc(collection(db, 'customer_advances')).id;
+    const newRegularAdvId = doc(collection(db, 'customer_advances')).id;
+
+    const applyOpsToPatch = (
+      advanceOps: ReallocAdvanceOp[],
+      groupPlan: Pick<CustomerGroupReallocPlan, 'saleUpdates'>
+    ) => {
+      const salePatches: Record<string, Partial<Sale>> = {};
+      for (const u of groupPlan.saleUpdates) {
+        salePatches[u.saleId] = {
+          payments: u.payments,
+          amountPaid: u.amountPaid,
+          paymentStatus: u.paymentStatus,
+          updatedAt: u.updatedAt,
+        };
+      }
+      const addedAdvances: CustomerAdvance[] = [];
+      const advancePatches: Record<string, Partial<CustomerAdvance>> = {};
+      const deletedAdvanceIds: string[] = [];
+      for (const op of advanceOps) {
+        if (op.type === 'create') {
+          const id = op.advance.forOpening ? newOpeningAdvId : newRegularAdvId;
+          addedAdvances.push({ ...op.advance, id });
+        } else if (op.type === 'update') {
+          advancePatches[op.advanceId] = removeUndefinedFields({
+            amount: op.amount,
+            remaining: op.remaining,
+            forOpening: op.forOpening ? true : undefined,
+            mode: op.mode,
+            date: op.date,
+            note: op.note,
+            groupId: op.groupId,
+          });
+        } else if (op.type === 'delete') {
+          deletedAdvanceIds.push(op.advanceId);
+        }
+      }
+      return { salePatches, addedAdvances, advancePatches, deletedAdvanceIds };
+    };
 
     // Build optimistic preview from loaded state when available
     const localSalesMap = new Map<string, Sale>();
@@ -2717,17 +2996,22 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const found = salesRef.current.find((s) => s.id === id);
       if (found) localSalesMap.set(id, found);
     }
-    const localOldAdv = input.oldAdvanceId
-      ? customerAdvancesRef.current.find((a) => a.id === input.oldAdvanceId) || null
-      : null;
+    const localOldAdvs: CustomerAdvance[] = oldAdvIds
+      .map((id) => customerAdvancesRef.current.find((a) => a.id === id))
+      .filter((a): a is CustomerAdvance => Boolean(a));
 
     let opId: string | null = null;
     const allOldSalesLocal = input.oldSalePayments.every((ref) => localSalesMap.has(ref.saleId));
-    if (allOldSalesLocal && (!input.oldAdvanceId || localOldAdv)) {
-      verifyChangeRights(localSalesMap, localOldAdv);
+    if (allOldSalesLocal && localOldAdvs.length === oldAdvIds.length) {
+      verifyChangeRights(localSalesMap, localOldAdvs);
+      const localOpenDue = Math.max(0, round2(matchedCust?.openingDue || 0));
+      const localOtherOpenPaid = round2(
+        otherOpenAdvs.reduce((s, a) => s + (a.amount || 0), 0)
+      );
       const optPlan = planCustomerGroupReallocation({
         oldSalePaymentRefs: input.oldSalePayments,
-        oldAdvance: localOldAdv,
+        oldAdvances: localOldAdvs,
+        openingDueRemaining: Math.max(0, round2(localOpenDue - localOtherOpenPaid)),
         salesById: localSalesMap,
         salesReturns: salesReturnsRef.current,
         customer: input.customer,
@@ -2740,82 +3024,61 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         actorName: realUserName,
         now,
       });
-      if (optPlan.advanceOp?.type === 'create' && !permissions.canRecordPayments) {
+      if (optPlan.advanceOps.some((o) => o.type === 'create') && !permissions.canRecordPayments) {
         throw new Error('Your role is not allowed to record advance payments.');
       }
-      if (optPlan.advanceOp?.type === 'delete' && !permissions.canDeletePayments) {
+      if (optPlan.advanceOps.some((o) => o.type === 'delete') && !permissions.canDeletePayments) {
         throw new Error('Your role is not allowed to remove advance entries.');
       }
-      if (optPlan.saleUpdates.length + (optPlan.advanceOp ? 1 : 0) > 450) {
+      if (optPlan.saleUpdates.length + optPlan.advanceOps.length > 450) {
         throw new Error('Too many bills in one save. Please split this into smaller changes.');
       }
 
-      const salePatches: Record<string, Partial<Sale>> = {};
-      for (const u of optPlan.saleUpdates) {
-        salePatches[u.saleId] = {
-          payments: u.payments,
-          amountPaid: u.amountPaid,
-          paymentStatus: u.paymentStatus,
-          updatedAt: u.updatedAt,
-        };
-      }
-      const addedAdvances: CustomerAdvance[] = [];
-      const advancePatches: Record<string, Partial<CustomerAdvance>> = {};
-      const deletedAdvanceIds: string[] = [];
-      if (optPlan.advanceOp?.type === 'create') {
-        addedAdvances.push({ ...optPlan.advanceOp.advance, id: newAdvDocId });
-      } else if (optPlan.advanceOp?.type === 'update') {
-        advancePatches[optPlan.advanceOp.advanceId] = removeUndefinedFields({
-          amount: optPlan.advanceOp.amount,
-          remaining: optPlan.advanceOp.remaining,
-          mode: optPlan.advanceOp.mode,
-          date: optPlan.advanceOp.date,
-          note: optPlan.advanceOp.note,
-          groupId: optPlan.advanceOp.groupId,
-        });
-      } else if (optPlan.advanceOp?.type === 'delete') {
-        deletedAdvanceIds.push(optPlan.advanceOp.advanceId);
-      }
-
+      const patches = applyOpsToPatch(optPlan.advanceOps, optPlan);
       opId = `editCustGrp-${Date.now()}`;
-      registerTradeOp({
-        id: opId,
-        salePatches,
-        addedAdvances,
-        advancePatches,
-        deletedAdvanceIds,
-      });
+      registerTradeOp({ id: opId, ...patches });
     }
 
     try {
       const committed = await runTransaction(db, async (tx) => {
+        const [saleSnaps, oldAdvSnaps, otherOpenSnaps, custSnap] = await Promise.all([
+          Promise.all(distinctSaleIds.map((id) => tx.get(doc(db, 'sales', id)))),
+          Promise.all(oldAdvIds.map((id) => tx.get(doc(db, 'customer_advances', id)))),
+          Promise.all(otherOpenAdvs.map((a) => tx.get(doc(db, 'customer_advances', a.id)))),
+          matchedCust ? tx.get(doc(db, 'customers', matchedCust.id)) : Promise.resolve(null),
+        ]);
+
         const freshSalesMap = new Map<string, Sale>();
-        if (distinctSaleIds.length > 0) {
-          const snaps = await Promise.all(
-            distinctSaleIds.map((id) => tx.get(doc(db, 'sales', id)))
-          );
-          snaps.forEach((snap, idx) => {
-            if (snap.exists()) {
-              freshSalesMap.set(distinctSaleIds[idx], {
-                ...(snap.data() as Sale),
-                id: snap.id,
-              });
-            }
-          });
-        }
+        saleSnaps.forEach((snap, idx) => {
+          if (snap.exists()) {
+            freshSalesMap.set(distinctSaleIds[idx], {
+              ...(snap.data() as Sale),
+              id: snap.id,
+            });
+          }
+        });
 
-        let freshOldAdv: CustomerAdvance | null = null;
-        if (input.oldAdvanceId) {
-          const advSnap = await tx.get(doc(db, 'customer_advances', input.oldAdvanceId));
+        const freshOldAdvs: CustomerAdvance[] = oldAdvSnaps.map((advSnap) => {
           if (!advSnap.exists()) throw new Error('Advance entry not found.');
-          freshOldAdv = { ...(advSnap.data() as CustomerAdvance), id: advSnap.id };
-        }
+          return { ...(advSnap.data() as CustomerAdvance), id: advSnap.id };
+        });
 
-        verifyChangeRights(freshSalesMap, freshOldAdv);
+        verifyChangeRights(freshSalesMap, freshOldAdvs);
+
+        const freshCust = custSnap && custSnap.exists() ? (custSnap.data() as SavedCustomer) : undefined;
+        const freshOpenDue = Math.max(0, round2(freshCust?.openingDue || 0));
+        const freshOtherOpenPaid = round2(
+          otherOpenSnaps.reduce((sum, snap) => {
+            if (!snap.exists()) return sum;
+            const d = snap.data() as CustomerAdvance;
+            return d.forOpening ? sum + (d.amount || 0) : sum;
+          }, 0)
+        );
 
         const finalPlan = planCustomerGroupReallocation({
           oldSalePaymentRefs: input.oldSalePayments,
-          oldAdvance: freshOldAdv,
+          oldAdvances: freshOldAdvs,
+          openingDueRemaining: Math.max(0, round2(freshOpenDue - freshOtherOpenPaid)),
           salesById: freshSalesMap,
           salesReturns: salesReturnsRef.current,
           customer: input.customer,
@@ -2829,13 +3092,13 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           now,
         });
 
-        if (finalPlan.advanceOp?.type === 'create' && !permissions.canRecordPayments) {
+        if (finalPlan.advanceOps.some((o) => o.type === 'create') && !permissions.canRecordPayments) {
           throw new Error('Your role is not allowed to record advance payments.');
         }
-        if (finalPlan.advanceOp?.type === 'delete' && !permissions.canDeletePayments) {
+        if (finalPlan.advanceOps.some((o) => o.type === 'delete') && !permissions.canDeletePayments) {
           throw new Error('Your role is not allowed to remove advance entries.');
         }
-        if (finalPlan.saleUpdates.length + (finalPlan.advanceOp ? 1 : 0) > 450) {
+        if (finalPlan.saleUpdates.length + finalPlan.advanceOps.length > 450) {
           throw new Error('Too many bills in one save. Please split this into smaller changes.');
         }
 
@@ -2848,62 +3111,34 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           });
         }
 
-        if (finalPlan.advanceOp?.type === 'create') {
-          const advData = removeUndefinedFields({
-            ...finalPlan.advanceOp.advance,
-            id: newAdvDocId,
-          });
-          tx.set(doc(db, 'customer_advances', newAdvDocId), advData);
-        } else if (finalPlan.advanceOp?.type === 'update') {
-          const op = finalPlan.advanceOp;
-          tx.update(doc(db, 'customer_advances', op.advanceId), {
-            amount: op.amount,
-            remaining: op.remaining,
-            mode: op.mode,
-            date: op.date,
-            note: op.note ? op.note : deleteField(),
-            ...(op.groupId ? { groupId: op.groupId } : {}),
-          });
-        } else if (finalPlan.advanceOp?.type === 'delete') {
-          tx.delete(doc(db, 'customer_advances', finalPlan.advanceOp.advanceId));
+        for (const op of finalPlan.advanceOps) {
+          if (op.type === 'create') {
+            const docId = op.advance.forOpening ? newOpeningAdvId : newRegularAdvId;
+            const advData = removeUndefinedFields({
+              ...op.advance,
+              id: docId,
+            });
+            tx.set(doc(db, 'customer_advances', docId), advData);
+          } else if (op.type === 'update') {
+            tx.update(doc(db, 'customer_advances', op.advanceId), {
+              amount: op.amount,
+              remaining: op.remaining,
+              forOpening: op.forOpening ? true : deleteField(),
+              mode: op.mode,
+              date: op.date,
+              note: op.note ? op.note : deleteField(),
+              ...(op.groupId ? { groupId: op.groupId } : {}),
+            });
+          } else if (op.type === 'delete') {
+            tx.delete(doc(db, 'customer_advances', op.advanceId));
+          }
         }
 
         return finalPlan;
       });
 
       if (opId) {
-        const finalSalePatches: Record<string, Partial<Sale>> = {};
-        for (const u of committed.saleUpdates) {
-          finalSalePatches[u.saleId] = {
-            payments: u.payments,
-            amountPaid: u.amountPaid,
-            paymentStatus: u.paymentStatus,
-            updatedAt: u.updatedAt,
-          };
-        }
-        const finalAddedAdvances: CustomerAdvance[] = [];
-        const finalAdvancePatches: Record<string, Partial<CustomerAdvance>> = {};
-        const finalDeletedAdvanceIds: string[] = [];
-        if (committed.advanceOp?.type === 'create') {
-          finalAddedAdvances.push({ ...committed.advanceOp.advance, id: newAdvDocId });
-        } else if (committed.advanceOp?.type === 'update') {
-          finalAdvancePatches[committed.advanceOp.advanceId] = removeUndefinedFields({
-            amount: committed.advanceOp.amount,
-            remaining: committed.advanceOp.remaining,
-            mode: committed.advanceOp.mode,
-            date: committed.advanceOp.date,
-            note: committed.advanceOp.note,
-            groupId: committed.advanceOp.groupId,
-          });
-        } else if (committed.advanceOp?.type === 'delete') {
-          finalDeletedAdvanceIds.push(committed.advanceOp.advanceId);
-        }
-        confirmTradeOp(opId, {
-          salePatches: finalSalePatches,
-          addedAdvances: finalAddedAdvances,
-          advancePatches: finalAdvancePatches,
-          deletedAdvanceIds: finalDeletedAdvanceIds,
-        });
+        confirmTradeOp(opId, applyOpsToPatch(committed.advanceOps, committed));
       }
 
       return {
@@ -2932,6 +3167,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const candidateAdvances = customerAdvancesRef.current
       .filter(
         (a) =>
+          !a.forOpening &&
           (a.partyKey === partyKey || (saleNameKey !== '' && a.partyKey === saleNameKey)) &&
           (a.remaining || 0) > 0.009
       )
@@ -3019,6 +3255,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         let idx = 0;
         for (const { ref, adv } of advEntries) {
           if (dueLeft <= 0.009) break;
+          if (adv.forOpening) continue;
           const rem = round2(adv.remaining || 0);
           if (rem <= 0.009) continue;
           const applyAmt = round2(Math.min(rem, dueLeft));
@@ -6087,11 +6324,12 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         purchases,
         purchaseReturns,
         hasMoreSales: !tradeFullyLoaded && rawSales.length >= salesLimit,
-        hasMorePurchases: rawPurchases.length >= purchasesLimit,
+        hasMorePurchases: !purchasesFullyLoaded && rawPurchases.length >= purchasesLimit,
         loadMoreSales,
         loadMorePurchases,
         loadAllTrade,
         tradeFullyLoaded,
+        purchasesFullyLoaded,
         openSalesCount,
         openPurchaseCount,
         customers,

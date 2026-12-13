@@ -38,38 +38,50 @@ export function usePaymentLinks(extra?: {
     link: LinkedPayment,
     change: { date: string; amount: number; mode?: PaymentMode }
   ) => {
-    if (link.kind === 'customer' && link.salePayments.length > 0) {
+    if (
+      link.kind === 'customer' &&
+      (link.salePayments.length > 0 ||
+        link.advances.some((a) => a.forOpening) ||
+        link.advances.length > 1)
+    ) {
       if (link.canChangeAmount && Math.abs(change.amount - link.covered) > 0.009 && !trade.tradeFullyLoaded) {
         throw new Error('Still loading customer bills — please try again.');
       }
       const first = link.salePayments[0];
+      const firstAdv = link.advances[0];
       const accounts = buildCustomerAccounts(
         trade.sales,
         trade.salesReturns,
         trade.customerAdvances,
         trade.savedCustomers
       );
-      const custKeyFromSale = getCustomerKey(first.sale.customer);
+      const custKeyFromSource = first
+        ? getCustomerKey(first.sale.customer)
+        : firstAdv?.partyKey || getCustomerKey({ name: firstAdv?.partyName, phone: firstAdv?.partyPhone });
       const account =
-        accounts.find((a) => a.sales.some((s) => s.id === first.sale.id)) ||
-        accounts.find((a) => a.key === custKeyFromSale);
+        (first ? accounts.find((a) => a.sales.some((s) => s.id === first.sale.id)) : undefined) ||
+        accounts.find((a) => a.key === custKeyFromSource) ||
+        (firstAdv ? accounts.find((a) => a.advances.some((adv) => adv.id === firstAdv.id)) : undefined);
       const candidateSaleIds = account
         ? account.sales.filter((s) => s.status !== 'cancelled').map((s) => s.id)
-        : [first.sale.id];
+        : first
+        ? [first.sale.id]
+        : [];
 
-      const primaryMode = change.mode ?? (first.payment.mode || link.advances[0]?.mode || 'cash');
-      const primaryNote = first.payment.note || link.advances[0]?.note || '';
+      const primaryMode = change.mode ?? (first?.payment.mode || firstAdv?.mode || 'cash');
+      const primaryNote = first?.payment.note || firstAdv?.note || '';
 
       await trade.editCustomerPaymentGroup({
         oldSalePayments: link.salePayments.map((x) => ({
           saleId: x.sale.id,
           paymentId: x.payment.id,
         })),
-        oldAdvanceId: link.advances[0]?.id,
+        oldAdvanceIds: link.advances.map((a) => a.id),
         customer: {
-          key: account?.key || custKeyFromSale,
-          name: account?.name || first.sale.customer.name || 'Customer',
-          phone: account?.phone || first.sale.customer.phone || undefined,
+          key: account?.key || custKeyFromSource,
+          name: account?.name || first?.sale.customer.name || firstAdv?.partyName || 'Customer',
+          phone: account?.phone || first?.sale.customer.phone || firstAdv?.partyPhone || undefined,
+          savedCustomerId: account?.savedCustomerId,
         },
         candidateSaleIds,
         amount: link.canChangeAmount ? change.amount : link.covered,

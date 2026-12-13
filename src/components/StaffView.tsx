@@ -2,17 +2,19 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ChevronRight,
+  Link2,
   MoreVertical,
   Pencil,
   Phone,
   Plus,
   Search,
-  Share2,
+  FileText,
   Trash2,
   UserPlus,
   Wallet,
   X,
   Minus,
+  Loader2,
 } from 'lucide-react';
 import {
   collection,
@@ -29,9 +31,26 @@ import { db } from '../firebase/config';
 import { useAuth } from '../context/AuthContext';
 import { mirrorPaymentsToCashBank, syncCashEntryFromPayment, useCashBank } from '../hooks/useCashBank';
 import { useInventory, removeUndefinedFields } from '../context/InventoryContext';
+import { useUnifiedParties } from '../hooks/useUnifiedParties';
 import { formatINR, todayISODate } from '../utils/tradeMath';
 import { canChangeEntry, formatLockReason } from '../utils/changeWindow';
+import {
+  findCrossRoleNameConflict,
+  findUnifiedPartyForAccount,
+  getLinkableTargetRoles,
+  PartyDirectoryAccount,
+  PartyLink,
+  PartyLinkMember,
+  PartyRole,
+  personNameKey,
+} from './trade/partyDirectory';
+import { DuplicateNameDot, LinkAccountSheet, NameConflictBox } from './trade/LinkAccountSheet';
+import { MergedPartyPage } from './trade/MergedPartyPage';
+import { ShareStatementSheet } from './trade/ShareStatementSheet';
+import { combinedStatementPdf, StatementDateRange } from '../utils/tradeDocuments';
+import { shareOrDownloadPdf } from '../utils/tradePdf';
 import { ErrorBox, Field, InfoBox, inputCls, PrimaryButton, Sheet } from './trade/TradeUI';
+import { usePartyNavigation } from '../context/PartyNavigationContext';
 
 // ---------------------------------------------------------------------------
 // Types (Firestore: 'staff' and 'staff_entries')
@@ -176,6 +195,27 @@ export const StaffView: React.FC = () => {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [staffForm, setStaffForm] = useState<{ edit?: StaffMember } | null>(null);
 
+  const {
+    parties: unifiedParties,
+    allAccounts,
+    duplicateAccountKeys,
+    links: partyLinks,
+    loaded: unifiedLoaded,
+    linkAccounts,
+  } = useUnifiedParties({ enabled: canView });
+
+  const { pendingTarget, clearPendingTarget } = usePartyNavigation();
+  useEffect(() => {
+    if (!pendingTarget || pendingTarget.role !== 'staff') return;
+    setSelectedId(pendingTarget.navKey);
+    clearPendingTarget();
+  }, [pendingTarget, clearPendingTarget]);
+
+  const linkableTargetRoles = useMemo(
+    () => getLinkableTargetRoles('staff', role, permissions),
+    [role, permissions]
+  );
+
   useEffect(() => {
     if (!canView) return;
     const unsub = onSnapshot(
@@ -230,8 +270,20 @@ export const StaffView: React.FC = () => {
     if (!isOnline()) throw new Error('No internet connection — nothing was saved.');
     const name = data.name.trim().replace(/\s+/g, ' ');
     const nk = nameKeyOf(name);
-    const clash = staff.find((s) => s.nameKey === nk && s.id !== edit?.id);
-    if (clash) throw new Error(`"${clash.name}" already exists.`);
+    const nameChanged = !edit || personNameKey(edit.name) !== nk;
+    if (nameChanged) {
+      const editLinkId = edit
+        ? findUnifiedPartyForAccount(unifiedParties, { role: 'staff', id: edit.id })?.linkId
+        : undefined;
+      const conflict = findCrossRoleNameConflict(name, allAccounts, {
+        excludeRole: 'staff',
+        excludeAccountId: edit?.id,
+        excludeLinkId: editLinkId,
+      });
+      if (conflict) throw new Error(conflict.message);
+      const localClash = staff.find((s) => s.nameKey === nk && s.id !== edit?.id);
+      if (localClash) throw new Error('This name is already used by Staff. Use a different name.');
+    }
     if (edit) {
       await updateDoc(doc(db, 'staff', edit.id), {
         name,
@@ -276,8 +328,32 @@ export const StaffView: React.FC = () => {
     );
   }
 
-  // ---------------- Worker page ----------------
+  // ---------------- Worker page / Merged party page ----------------
   if (selected) {
+    const matchedStaffParty = findUnifiedPartyForAccount(unifiedParties, {
+      role: 'staff',
+      id: selected.id,
+    });
+
+    if (!unifiedLoaded) {
+      return (
+        <div className="max-w-3xl mx-auto py-16 flex justify-center">
+          <Loader2 className="w-6 h-6 animate-spin text-slate-400" aria-label="Loading" />
+        </div>
+      );
+    }
+
+    if (matchedStaffParty && matchedStaffParty.roles.length >= 2) {
+      return (
+        <MergedPartyPage
+          party={matchedStaffParty}
+          primaryRole="staff"
+          backLabel="Staff"
+          onBack={() => setSelectedId(null)}
+        />
+      );
+    }
+
     return (
       <>
         <WorkerPage
@@ -298,6 +374,10 @@ export const StaffView: React.FC = () => {
           onEdit={() => setStaffForm({ edit: selected })}
           toast={showActionToast}
           products={products}
+          linkableRoles={linkableTargetRoles}
+          allAccounts={allAccounts}
+          partyLinks={partyLinks}
+          onLinkAccount={linkAccounts}
           onSaveRate={async (r) => {
             const list = [...(selected.pieceRates || []).filter((x) => x.itemId !== r.itemId), r];
             await updateDoc(doc(db, 'staff', selected.id), { pieceRates: removeUndefinedFields(list), updatedAt: new Date().toISOString() });
@@ -308,6 +388,8 @@ export const StaffView: React.FC = () => {
             edit={staffForm.edit}
             showSalary={canSeeSalary}
             products={products}
+            allAccounts={allAccounts}
+            excludeLinkId={matchedStaffParty?.linkId}
             onClose={() => setStaffForm(null)}
             onSave={(d) => saveStaff(d, staffForm.edit)}
           />
@@ -362,7 +444,10 @@ export const StaffView: React.FC = () => {
                 {initials(s.name)}
               </div>
               <div className="min-w-0 flex-1">
-                <div className="text-sm font-bold text-slate-900 truncate">{s.name}</div>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <div className="text-sm font-bold text-slate-900 truncate">{s.name}</div>
+                  {duplicateAccountKeys.has(`staff:${s.id}`) && <DuplicateNameDot />}
+                </div>
                 <div className="text-xs text-slate-500 truncate mt-0.5">
                   {[s.work, payTypeLabel(s.payType)].filter(Boolean).join(' · ')}
                 </div>
@@ -378,6 +463,7 @@ export const StaffView: React.FC = () => {
           edit={staffForm.edit}
           showSalary={canSeeSalary || canManage}
           products={products}
+          allAccounts={allAccounts}
           onClose={() => setStaffForm(null)}
           onSave={(d) => saveStaff(d, staffForm.edit)}
         />
@@ -411,13 +497,36 @@ const WorkerPage: React.FC<{
   onEdit: () => void;
   toast: (title: string, message?: string, tone?: 'saving' | 'success' | 'error') => void;
   products: { id: string; name: string; category?: string }[];
+  linkableRoles: PartyRole[];
+  allAccounts: PartyDirectoryAccount[];
+  partyLinks: PartyLink[];
+  onLinkAccount: (a: PartyLinkMember, b: PartyLinkMember) => Promise<string>;
   onSaveRate: (r: PieceRate) => Promise<void>;
-}> = ({ member, entries, perms, changeCheck, userUid, userName, onBack, onEdit, toast, products, onSaveRate }) => {
+}> = ({
+  member,
+  entries,
+  perms,
+  changeCheck,
+  userUid,
+  userName,
+  onBack,
+  onEdit,
+  toast,
+  products,
+  linkableRoles,
+  allAccounts,
+  partyLinks,
+  onLinkAccount,
+  onSaveRate,
+}) => {
   const [workPage, setWorkPage] = useState<{ edit?: StaffEntry } | null>(null);
   const [salarySheet, setSalarySheet] = useState<{ edit?: StaffEntry } | null>(null);
   const [moneySheet, setMoneySheet] = useState<{ kind: 'advance' | 'payment'; edit?: StaffEntry } | null>(null);
   const [removeTarget, setRemoveTarget] = useState<StaffEntry | null>(null);
   const [menuFor, setMenuFor] = useState<string | null>(null);
+  const [linkOpen, setLinkOpen] = useState(false);
+  const [statementOpen, setStatementOpen] = useState(false);
+  const [sharingPdf, setSharingPdf] = useState(false);
 
   const rows = useMemo(() => {
     const sorted = [...entries].sort(
@@ -464,30 +573,28 @@ const WorkerPage: React.FC<{
     }
   };
 
-  const shareStatement = async () => {
-    const lines = [
-      `Statement — ${member.name}`,
-      ...rows.map(({ e, bal }) => {
-        const what =
-          e.kind === 'work'
-            ? `Work ${plain(e.pieces || 0)} pcs +${plain(e.amount)}`
-            : e.kind === 'salary'
-            ? `Salary ${monthLabel(e.month)} +${plain(e.amount)}`
-            : `${e.kind === 'advance' ? 'Advance' : 'Salary paid'} -${plain(e.amount)}`;
-        return `${ddmmyy(e.date)}  ${what}  Bal ${bal < 0 ? 'ADV ' + plain(-bal) : plain(bal)}`;
-      }),
-      `To pay: ${toPay < 0 ? 'Advance ' + money(-toPay) : money(toPay)}`,
-    ];
-    const text = lines.join('\n');
+  const handleShareStatement = async (range: StatementDateRange) => {
+    if (sharingPdf) return;
+    setSharingPdf(true);
     try {
-      if ((navigator as any).share) {
-        await (navigator as any).share({ title: `Statement — ${member.name}`, text });
-        return;
-      }
-    } catch {
-      return;
+      const blob = combinedStatementPdf({
+        partyName: member.name,
+        staffEntries: entries,
+        dateRange: range,
+      });
+      const safeName = member.name.replace(/\s+/g, '_') || 'Staff';
+      await shareOrDownloadPdf(
+        blob,
+        `Statement_${safeName}.pdf`,
+        `${member.name} — Statement`,
+        'share'
+      );
+      setStatementOpen(false);
+    } catch (e: any) {
+      toast('Could not create PDF', e?.message || 'Please try again.', 'error');
+    } finally {
+      setSharingPdf(false);
     }
-    window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
   };
 
   if (workPage) {
@@ -598,6 +705,33 @@ const WorkerPage: React.FC<{
               </button>
             )}
           </div>
+        )}
+        {linkableRoles.length > 0 && (
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => setLinkOpen(true)}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 cursor-pointer active:scale-95 transition"
+            >
+              <Link2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+              <span>Link to another account</span>
+            </button>
+          </div>
+        )}
+        {linkOpen && (
+          <LinkAccountSheet
+            title="Link to another account"
+            source={{ role: 'staff', accountId: member.id, name: member.name }}
+            allowedRoles={linkableRoles}
+            allAccounts={allAccounts}
+            links={partyLinks}
+            tone="indigo"
+            onClose={() => setLinkOpen(false)}
+            onLink={async (target) => {
+              await onLinkAccount({ role: 'staff', accountId: member.id, name: member.name }, target);
+              toast('Accounts linked', `${member.name} · ${target.name}`, 'success');
+            }}
+          />
         )}
 
         {perms.canSeeSalary && (
@@ -736,11 +870,12 @@ const WorkerPage: React.FC<{
             <div className="flex justify-center pt-1">
               <button
                 type="button"
-                onClick={shareStatement}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 transition cursor-pointer active:scale-95"
+                onClick={() => setStatementOpen(true)}
+                disabled={sharingPdf}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 transition cursor-pointer active:scale-95 disabled:opacity-50"
               >
-                <Share2 className="w-4 h-4" />
-                <span>Share statement</span>
+                <FileText className="w-4 h-4" />
+                <span>{sharingPdf ? 'Creating PDF…' : 'Share statement'}</span>
               </button>
             </div>
           )}
@@ -795,6 +930,15 @@ const WorkerPage: React.FC<{
           }}
         />
       )}
+      <ShareStatementSheet
+        open={statementOpen}
+        onClose={() => setStatementOpen(false)}
+        tone="indigo"
+        entryDates={entries.map((e) => e.date)}
+        busy={sharingPdf}
+        onShare={handleShareStatement}
+      />
+
       {removeTarget && (
         <RemoveEntrySheet
           member={member}
@@ -1140,9 +1284,11 @@ const StaffFormSheet: React.FC<{
   edit?: StaffMember;
   showSalary: boolean;
   products: { id: string; name: string; category?: string }[];
+  allAccounts: PartyDirectoryAccount[];
+  excludeLinkId?: string;
   onClose: () => void;
   onSave: (d: Omit<StaffMember, 'id' | 'createdAt' | 'nameKey'>) => Promise<void>;
-}> = ({ edit, showSalary, products, onClose, onSave }) => {
+}> = ({ edit, showSalary, products, allAccounts, excludeLinkId, onClose, onSave }) => {
   const [pieceRates, setPieceRates] = useState<PieceRate[]>(edit?.pieceRates || []);
   const [pick, setPick] = useState('');
   const [name, setName] = useState(edit?.name || '');
@@ -1154,9 +1300,20 @@ const StaffFormSheet: React.FC<{
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const nameChanged = !edit || personNameKey(name) !== personNameKey(edit.name);
+  const nameConflict = useMemo(() => {
+    if (!nameChanged) return null;
+    return findCrossRoleNameConflict(name, allAccounts, {
+      excludeRole: 'staff',
+      excludeAccountId: edit?.id,
+      excludeLinkId,
+    });
+  }, [nameChanged, name, allAccounts, edit?.id, excludeLinkId]);
+
   const submit = async () => {
     const r = Number(rate);
     if (!name.trim()) return setError('Name is required.');
+    if (nameConflict) return setError(nameConflict.message);
     if (payType === 'piece') {
       if (pieceRates.length === 0) return setError('Add at least one product with its rate per piece.');
       if (pieceRates.some((x) => !(x.rate > 0))) return setError('Enter the rate for every product.');
@@ -1190,7 +1347,7 @@ const StaffFormSheet: React.FC<{
       title={edit ? 'Edit staff' : 'Add staff'}
       subtitle={edit?.name}
       footer={
-        <PrimaryButton tone="indigo" busy={busy} onClick={submit}>
+        <PrimaryButton tone="indigo" busy={busy} disabled={Boolean(nameConflict)} onClick={submit}>
           {edit ? 'Save changes' : 'Add staff'}
         </PrimaryButton>
       }
@@ -1198,6 +1355,7 @@ const StaffFormSheet: React.FC<{
       <Field label="Name *">
         <input className={inputCls} value={name} onChange={(e) => { setName(e.target.value); setError(null); }} placeholder="Staff name" />
       </Field>
+      <NameConflictBox conflict={nameConflict} onBeforeOpen={onClose} />
       <div className="grid grid-cols-2 gap-2">
         <Field label="Phone">
           <input className={inputCls} inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="Optional" />

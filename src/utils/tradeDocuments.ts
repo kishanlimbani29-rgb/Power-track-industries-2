@@ -315,7 +315,10 @@ export interface StatementSourceRow {
   sale?: Pick<Sale, 'invoiceNumber' | 'lines' | 'notes'>;
   salesReturn?: Pick<SalesReturn, 'returnNumber' | 'returnNo' | 'freeReturn' | 'invoiceNumber' | 'lines' | 'reason'>;
   paymentEntry?: { mode?: string; note?: string };
+  paymentGroup?: { payment: { mode?: string; note?: string } }[];
   advance?: { mode?: string; note?: string };
+  paymentAdvance?: { mode?: string; note?: string };
+  paymentAdvances?: { mode?: string; note?: string }[];
   isOpening?: boolean;
 }
 
@@ -341,14 +344,21 @@ interface LedgerRow {
 
 const MODE_ACCOUNT: Record<string, { type: string; account: string }> = {
   cash: { type: 'CRct', account: 'Cash Account' },
-  upi: { type: 'BRct', account: 'UPI' },
+  upi: { type: 'BRct', account: 'Bank Account' },
   bank: { type: 'BRct', account: 'Bank Account' },
-  cheque: { type: 'BRct', account: 'Cheque' },
-  other: { type: 'Rcpt', account: 'Other' },
+  cheque: { type: 'BRct', account: 'Bank Account' },
+  other: { type: 'BRct', account: 'Bank Account' },
 };
 
 function statementMode(r: StatementSourceRow): string {
-  const m = r.paymentEntry?.mode || r.advance?.mode || /\b(cash|upi|bank|cheque)\b/i.exec(r.detail || '')?.[1] || '';
+  const m =
+    r.paymentEntry?.mode ||
+    r.paymentGroup?.[0]?.payment.mode ||
+    r.advance?.mode ||
+    r.paymentAdvance?.mode ||
+    r.paymentAdvances?.[0]?.mode ||
+    /\b(cash|upi|bank|cheque|other)\b/i.exec(r.detail || '')?.[1] ||
+    '';
   return m.toLowerCase();
 }
 
@@ -375,7 +385,7 @@ function toLedgerRow(r: StatementSourceRow, ref: (text: string) => string): Ledg
     balanceAfter: r.balanceAfter,
   };
   if (r.isOpening) return { ...base, date: '', account: 'Opening Balance' };
-  const pay = MODE_ACCOUNT[statementMode(r)] || { type: 'Rcpt', account: 'Receipt' };
+  const pay = MODE_ACCOUNT[statementMode(r)] || { type: 'BRct', account: 'Bank Account' };
   switch (r.kind) {
     case 'advance_use':
       return null; // no money moves here: the advance was credited when it was received
@@ -402,9 +412,9 @@ function toLedgerRow(r: StatementSourceRow, ref: (text: string) => string): Ledg
       };
     }
     case 'payment':
-      return { ...base, type: pay.type, account: pay.account, notes: r.subDetail ? [ref(`Against ${r.subDetail}`)] : [] };
+      return { ...base, type: pay.type, account: pay.account, notes: [] };
     case 'advance':
-      return { ...base, type: pay.type, account: pay.account, notes: [`Advance${r.advance?.note ? ` · ${r.advance.note}` : ''}`] };
+      return { ...base, type: pay.type, account: pay.account, notes: [] };
     case 'refund':
       return { ...base, type: 'Pymt', account: pay.account, notes: [ref(`Refund${r.subDetail ? ` against ${r.subDetail}` : ''}`)] };
     default:
@@ -430,27 +440,162 @@ function ledgerWrap(text: string, size: number, maxWidth: number): string[] {
   const words = String(text || '').split(/\s+/).filter(Boolean);
   const out: string[] = [];
   let cur = '';
+  const pushOversized = (word: string) => {
+    let chunk = '';
+    for (const ch of word) {
+      const next = chunk + ch;
+      if (!chunk || textWidth(next, size) <= maxWidth) chunk = next;
+      else {
+        out.push(chunk);
+        chunk = ch;
+      }
+    }
+    if (chunk) cur = chunk;
+  };
   for (const w of words) {
     const test = cur ? `${cur} ${w}` : w;
-    if (!cur || textWidth(test, size) <= maxWidth) cur = test;
-    else {
+    if (textWidth(test, size) <= maxWidth) {
+      cur = test;
+    } else if (!cur) {
+      pushOversized(w);
+    } else {
       out.push(cur);
-      cur = w;
+      if (textWidth(w, size) <= maxWidth) cur = w;
+      else {
+        cur = '';
+        pushOversized(w);
+      }
     }
   }
   if (cur) out.push(cur);
   return out.length ? out : [''];
 }
 
+export interface StatementDateRange {
+  from: string; // YYYY-MM-DD
+  to: string; // YYYY-MM-DD
+}
+
+export function statementDayKey(iso?: string | null): string {
+  if (!iso) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? '' : `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+export function formatDmyShort(iso?: string | null): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+  if (!m) return iso || '';
+  return `${Number(m[3])}/${Number(m[2])}/${m[1].slice(-2)}`;
+}
+
+export function defaultStatementRange(todayIso: string): StatementDateRange {
+  const [y, m] = todayIso.split('-').map(Number);
+  const fyStartYear = m >= 4 ? y : y - 1;
+  return { from: `${fyStartYear}-04-01`, to: todayIso };
+}
+
+export function statementQuickRanges(
+  todayIso: string,
+  entryDates: (string | undefined | null)[]
+): {
+  thisMonth: StatementDateRange;
+  lastMonth: StatementDateRange;
+  thisYear: StatementDateRange;
+  all: StatementDateRange;
+} {
+  const [y, m] = todayIso.split('-').map(Number);
+  const thisMonth: StatementDateRange = {
+    from: `${y}-${pad2(m)}-01`,
+    to: todayIso,
+  };
+  const lastEnd = new Date(y, m - 1, 0);
+  const lastMonth: StatementDateRange = {
+    from: `${lastEnd.getFullYear()}-${pad2(lastEnd.getMonth() + 1)}-01`,
+    to: `${lastEnd.getFullYear()}-${pad2(lastEnd.getMonth() + 1)}-${pad2(lastEnd.getDate())}`,
+  };
+  const thisYear = defaultStatementRange(todayIso);
+  let earliest = '';
+  for (const d of entryDates) {
+    const k = statementDayKey(d);
+    if (k && (!earliest || k < earliest)) earliest = k;
+  }
+  const all: StatementDateRange = {
+    from: earliest ? (earliest <= todayIso ? earliest : todayIso) : todayIso,
+    to: todayIso,
+  };
+  return { thisMonth, lastMonth, thisYear, all };
+}
+
+const r2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
+
+function filterLedgerRowsByRange(rawRows: LedgerRow[], dateRange?: StatementDateRange): LedgerRow[] {
+  if (!dateRange) return rawRows;
+  const { from, to } = dateRange;
+  const openingRows: LedgerRow[] = [];
+  const datedRows: LedgerRow[] = [];
+  let firstDatedKey = '';
+  for (const r of rawRows) {
+    const k = statementDayKey(r.date);
+    if (!k) {
+      openingRows.push(r);
+    } else {
+      datedRows.push(r);
+      if (!firstDatedKey || k < firstDatedKey) firstDatedKey = k;
+    }
+  }
+  const initialOpening = r2(openingRows.reduce((acc, r) => acc + r.debit - r.credit, 0));
+
+  if (firstDatedKey && from > firstDatedKey) {
+    let beforeNet = initialOpening;
+    const inRange: LedgerRow[] = [];
+    for (const r of datedRows) {
+      const k = statementDayKey(r.date);
+      if (k < from) beforeNet = r2(beforeNet + r.debit - r.credit);
+      else if (k <= to) inRange.push(r);
+    }
+    const openingRow: LedgerRow = {
+      date: '',
+      docNo: '',
+      type: '',
+      account: 'Opening Balance',
+      notes: [],
+      items: [],
+      credit: 0,
+      debit: 0,
+      balanceAfter: beforeNet,
+    };
+    let running = beforeNet;
+    const mapped = inRange.map((r) => {
+      running = r2(running + r.debit - r.credit);
+      return { ...r, balanceAfter: running };
+    });
+    return [openingRow, ...mapped];
+  }
+
+  let running = initialOpening;
+  const inRange = datedRows
+    .filter((r) => {
+      const k = statementDayKey(r.date);
+      return k >= from && k <= to;
+    })
+    .map((r) => {
+      running = r2(running + r.debit - r.credit);
+      return { ...r, balanceAfter: running };
+    });
+  return [...openingRows, ...inRange];
+}
+
 export function customerStatementPdf(params: {
   customerName: string;
   /** Khata rows in the same order as on screen: oldest first. */
   rows: StatementSourceRow[];
+  dateRange?: StatementDateRange;
 }): Blob {
   // Customers see their own bill no. ("1196"), not the app's number (INV-2026-0044).
   const ref = billRefMapper(params.rows.map((r) => r.sale).filter((s): s is Pick<Sale, 'invoiceNumber' | 'lines' | 'notes'> => Boolean(s)));
   const rows = params.rows.map((r) => toLedgerRow(r, (t) => ref(t, 'words'))).filter((r): r is LedgerRow => r !== null);
-  return ledgerStatementPdf(params.customerName, rows);
+  return ledgerStatementPdf(params.customerName, rows, params.dateRange);
 }
 
 /** One line of a supplier statement. Purchases are Credit (you owe more), payments and returns are Debit. */
@@ -467,7 +612,11 @@ export interface SupplierStatementRow {
   owed: number;
 }
 
-export function supplierStatementPdf(params: { supplierName: string; rows: SupplierStatementRow[] }): Blob {
+export function supplierStatementPdf(params: {
+  supplierName: string;
+  rows: SupplierStatementRow[];
+  dateRange?: StatementDateRange;
+}): Blob {
   const rows: LedgerRow[] = params.rows.map((r) => ({
     date: r.date,
     docNo: r.docNo,
@@ -479,17 +628,289 @@ export function supplierStatementPdf(params: { supplierName: string; rows: Suppl
     debit: r.debit,
     balanceAfter: -r.owed, // shown as CR when you owe the supplier
   }));
-  return ledgerStatementPdf(params.supplierName, rows);
+  return ledgerStatementPdf(params.supplierName, rows, params.dateRange);
 }
 
-function ledgerStatementPdf(customerName: string, rows: LedgerRow[]): Blob {
+export interface CombinedRideInput {
+  id: string;
+  rideDate: string; // YYYY-MM-DD
+  status: string;
+  charge: number;
+  stops?: { transportName: string; parcels: number }[];
+  createdAt?: string;
+}
+
+export interface CombinedDriverPaymentInput {
+  id: string;
+  date: string; // YYYY-MM-DD
+  amount: number;
+  mode?: string;
+  note?: string;
+  createdAt?: string;
+}
+
+export interface CombinedStaffEntryInput {
+  id: string;
+  kind: 'salary' | 'work' | 'advance' | 'payment';
+  date: string; // YYYY-MM-DD
+  amount: number;
+  month?: string;
+  mode?: string;
+  note?: string;
+  items?: { itemName: string; qty: number; rate: number }[];
+  lines?: { name: string; qty: number; rate: number; amount?: number }[];
+  createdAt?: string;
+}
+
+export interface CombinedStatementInput {
+  partyName: string;
+  customerRows?: StatementSourceRow[];
+  supplierRows?: SupplierStatementRow[];
+  driverRides?: CombinedRideInput[];
+  driverPayments?: CombinedDriverPaymentInput[];
+  staffEntries?: CombinedStaffEntryInput[];
+  dateRange?: StatementDateRange;
+}
+
+const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function formatYmShort(ym?: string): string {
+  const m = /^(\d{4})-(\d{2})$/.exec(ym || '');
+  if (!m) return ym || '';
+  const idx = Number(m[2]) - 1;
+  return `${MONTH_SHORT[idx] || m[2]} ${m[1]}`;
+}
+
+function accountWordForMode(mode?: string): string {
+  return (mode || 'cash').toLowerCase() === 'cash' ? 'Cash Account' : 'Bank Account';
+}
+
+/**
+ * Builds unified LedgerRows across any combination of Customer, Supplier, Driver, and Staff
+ * in one chronological ledger.
+ * Sign convention matches ledgerStatementPdf:
+ *   running = running + debit - credit
+ *   + (DB) = they owe you, - (CR) = you owe them.
+ */
+export function buildCombinedLedgerRows(input: Omit<CombinedStatementInput, 'partyName' | 'dateRange'>): LedgerRow[] {
+  let openingNet = 0;
+  const dated: { sortKey: string; order: number; row: LedgerRow }[] = [];
+  let seq = 0;
+
+  // 1. Customer rows
+  if (input.customerRows && input.customerRows.length > 0) {
+    const ref = billRefMapper(
+      input.customerRows
+        .map((r) => r.sale)
+        .filter((s): s is Pick<Sale, 'invoiceNumber' | 'lines' | 'notes'> => Boolean(s))
+    );
+    for (const src of input.customerRows) {
+      const lr = toLedgerRow(src, (t) => ref(t, 'words'));
+      if (!lr) continue;
+      const dk = statementDayKey(lr.date);
+      if (!dk) {
+        openingNet = r2(openingNet + lr.debit - lr.credit);
+      } else {
+        const subRank = lr.type === 'Sale' ? '1' : lr.type === 'SRet' ? '3' : '2';
+        dated.push({ sortKey: `${dk}|${subRank}`, order: seq++, row: lr });
+      }
+    }
+  }
+
+  // 2. Supplier rows
+  if (input.supplierRows && input.supplierRows.length > 0) {
+    for (const sr of input.supplierRows) {
+      const lr: LedgerRow = {
+        date: sr.date,
+        docNo: sr.docNo,
+        type: sr.type,
+        account: sr.account,
+        notes: sr.notes,
+        items: sr.items.map((i) => ({ ...i, discountPct: 0 })),
+        credit: r2(sr.credit),
+        debit: r2(sr.debit),
+        balanceAfter: 0,
+      };
+      const dk = statementDayKey(lr.date);
+      if (!dk) {
+        openingNet = r2(openingNet + lr.debit - lr.credit);
+      } else {
+        const subRank = lr.type === 'Purc' ? '1' : lr.type === 'PRet' ? '3' : '2';
+        dated.push({ sortKey: `${dk}|${subRank}`, order: seq++, row: lr });
+      }
+    }
+  }
+
+  // 3. Driver rides (approved only) + payments
+  if (input.driverRides && input.driverRides.length > 0) {
+    for (const ride of input.driverRides) {
+      if (ride.status !== 'approved') continue;
+      const amt = r2(ride.charge);
+      if (amt <= 0) continue;
+      const dk = statementDayKey(ride.rideDate);
+      const stopsText = (ride.stops || [])
+        .map((s) => `${s.transportName} (${s.parcels})`)
+        .join(', ');
+      dated.push({
+        sortKey: `${dk}|1`,
+        order: seq++,
+        row: {
+          date: ride.rideDate,
+          docNo: '',
+          type: 'Ride',
+          account: 'Ride',
+          notes: stopsText ? [stopsText] : [],
+          items: [],
+          credit: amt,
+          debit: 0,
+          balanceAfter: 0,
+        },
+      });
+    }
+  }
+
+  if (input.driverPayments && input.driverPayments.length > 0) {
+    for (const pay of input.driverPayments) {
+      const amt = r2(pay.amount);
+      if (amt <= 0) continue;
+      const dk = statementDayKey(pay.date);
+      dated.push({
+        sortKey: `${dk}|2`,
+        order: seq++,
+        row: {
+          date: pay.date,
+          docNo: '',
+          type: 'Pymt',
+          account: accountWordForMode(pay.mode),
+          notes: [pay.note ? `Driver · ${pay.note}` : 'Driver payment'],
+          items: [],
+          credit: 0,
+          debit: amt,
+          balanceAfter: 0,
+        },
+      });
+    }
+  }
+
+  // 4. Staff entries
+  if (input.staffEntries && input.staffEntries.length > 0) {
+    for (const e of input.staffEntries) {
+      const amt = r2(e.amount);
+      if (amt <= 0) continue;
+      const dk = statementDayKey(e.date);
+      if (e.kind === 'salary') {
+        const notes = [e.month ? formatYmShort(e.month) : '', e.note || ''].filter(Boolean);
+        dated.push({
+          sortKey: `${dk}|1`,
+          order: seq++,
+          row: {
+            date: e.date,
+            docNo: '',
+            type: 'Sal',
+            account: 'Salary',
+            notes,
+            items: [],
+            credit: amt,
+            debit: 0,
+            balanceAfter: 0,
+          },
+        });
+      } else if (e.kind === 'work') {
+        const items: LedgerItem[] =
+          e.items && e.items.length > 0
+            ? e.items.map((it) => ({
+                name: it.itemName,
+                quantity: it.qty,
+                rate: it.rate,
+                discountPct: 0,
+                amount: r2(it.qty * it.rate),
+              }))
+            : (e.lines || []).map((ln) => ({
+                name: ln.name,
+                quantity: ln.qty,
+                rate: ln.rate,
+                discountPct: 0,
+                amount: r2(ln.amount ?? ln.qty * ln.rate),
+              }));
+        dated.push({
+          sortKey: `${dk}|1`,
+          order: seq++,
+          row: {
+            date: e.date,
+            docNo: '',
+            type: 'Work',
+            account: 'Piece Work',
+            notes: e.note ? [e.note] : [],
+            items,
+            credit: amt,
+            debit: 0,
+            balanceAfter: 0,
+          },
+        });
+      } else {
+        const kindLabel = e.kind === 'advance' ? 'Staff advance' : 'Staff salary paid';
+        dated.push({
+          sortKey: `${dk}|2`,
+          order: seq++,
+          row: {
+            date: e.date,
+            docNo: '',
+            type: 'Pymt',
+            account: accountWordForMode(e.mode),
+            notes: [e.note ? `${kindLabel} · ${e.note}` : kindLabel],
+            items: [],
+            credit: 0,
+            debit: amt,
+            balanceAfter: 0,
+          },
+        });
+      }
+    }
+  }
+
+  dated.sort((a, b) => a.sortKey.localeCompare(b.sortKey) || a.order - b.order);
+
+  const out: LedgerRow[] = [];
+  let running = 0;
+
+  if (Math.abs(openingNet) > 0.009) {
+    running = openingNet;
+    out.push({
+      date: '',
+      docNo: '',
+      type: '',
+      account: 'Opening Balance',
+      notes: [],
+      items: [],
+      credit: openingNet < 0 ? r2(-openingNet) : 0,
+      debit: openingNet > 0 ? r2(openingNet) : 0,
+      balanceAfter: running,
+    });
+  }
+
+  for (const item of dated) {
+    running = r2(running + item.row.debit - item.row.credit);
+    out.push({ ...item.row, balanceAfter: running });
+  }
+
+  return out;
+}
+
+export function combinedStatementPdf(params: CombinedStatementInput): Blob {
+  const rows = buildCombinedLedgerRows(params);
+  return ledgerStatementPdf(params.partyName, rows, params.dateRange);
+}
+
+function ledgerStatementPdf(customerName: string, rawRows: LedgerRow[], dateRange?: StatementDateRange): Blob {
+  const rows = filterLedgerRowsByRange(rawRows, dateRange);
   const params = { customerName };
   const pdf = new PdfDoc();
   pdf.pageNumbers = false; // "Page : n" is printed at the top of each page instead
 
   const SIZE = 8.5;
   const ITEM = 8;
-  const LH = SIZE + 3.5;
+  const LH = 10.2;
+  const ENTRY_GAP = 3.5;
   const L = pdf.left;
   const x = { date: L, doc: L + 50, type: L + 114, part: L + 146 };
   const balR = pdf.right; // right edge of Closing Balance
@@ -498,12 +919,39 @@ function ledgerStatementPdf(customerName: string, rows: LedgerRow[]): Blob {
   const partR = creditR - 60; // right edge of Particulars
   const partW = partR - x.part - 6;
   const labelR = partR - 8; // right edge of the "C/F", "B/F" and "Total" labels
-  const midR = partR - 52; // right edge of "50 x 900"
-  const amtR = partR - 4; // right edge of an item's amount
+
+  const itemMidText = (it: LedgerItem) =>
+    it.rate
+      ? `${ledgerQty(it.quantity)} x ${ledgerNum(it.rate)}${it.discountPct ? ` -${it.discountPct}%` : ''}`
+      : `${ledgerQty(it.quantity)} x FREE`;
+  const itemAmtText = (it: LedgerItem) => (it.rate ? ledgerNum(it.amount) : '-');
+
+  const partLeft = x.part + 2;
+  const partMaxW = partR - 4 - partLeft;
+  let maxNameW = 0;
+  let maxMidW = 0;
+  let maxAmtW = 0;
+  for (const r of rows) {
+    for (const it of r.items) {
+      maxNameW = Math.max(maxNameW, textWidth(it.name, ITEM));
+      maxMidW = Math.max(maxMidW, textWidth(itemMidText(it), ITEM));
+      maxAmtW = Math.max(maxAmtW, textWidth(itemAmtText(it), ITEM));
+    }
+  }
+  const availForName = partMaxW - 12 - maxMidW - 12 - maxAmtW;
+  const itemGap = availForName >= 45 ? 12 : Math.max(6, Math.floor((partMaxW - 45 - maxMidW - maxAmtW) / 2));
+  const maxNameAllowed = Math.max(40, partMaxW - itemGap * 2 - maxMidW - maxAmtW);
+  const nameW = Math.min(maxNameW, maxNameAllowed);
+  const midX = partLeft + nameW + itemGap;
+  const amtR = Math.min(partR - 4, midX + maxMidW + itemGap + maxAmtW);
 
   const today = dmy(new Date().toISOString());
   const times = rows.map((r) => new Date(r.date && r.date.length === 10 ? `${r.date}T00:00:00` : r.date).getTime()).filter((t) => !isNaN(t));
-  const fromLine = times.length ? `From ${dmy(new Date(Math.min(...times)).toISOString())} To ${today}` : `As on ${today}`;
+  const fromLine = dateRange
+    ? `From ${dmy(dateRange.from)} To ${dmy(dateRange.to)}`
+    : times.length
+    ? `From ${dmy(new Date(Math.min(...times)).toISOString())} To ${today}`
+    : `As on ${today}`;
 
   let creditSoFar = 0;
   let debitSoFar = 0;
@@ -556,16 +1004,13 @@ function ledgerStatementPdf(customerName: string, rows: LedgerRow[]): Blob {
     ledgerWrap(r.account, SIZE, partW).forEach((t) => lines.push({ text: t, size: SIZE }));
     for (const n of r.notes) ledgerWrap(n, SIZE, partW).forEach((t) => lines.push({ text: t, size: SIZE }));
     for (const it of r.items) {
-      const mid = it.rate
-        ? `${ledgerQty(it.quantity)} x ${ledgerNum(it.rate)}${it.discountPct ? ` -${it.discountPct}%` : ''}`
-        : `${ledgerQty(it.quantity)} x FREE`;
-      const amount = it.rate ? ledgerNum(it.amount) : '-';
-      const nameW = midR - textWidth(mid, ITEM) - 8 - (x.part + 2);
+      const mid = itemMidText(it);
+      const amount = itemAmtText(it);
       ledgerWrap(it.name, ITEM, nameW).forEach((t, k) =>
         lines.push(k === 0 ? { text: t, size: ITEM, mid, right: amount } : { text: t, size: ITEM })
       );
     }
-    const h = lines.length * LH + 7;
+    const h = lines.length * LH + ENTRY_GAP;
     if (pdf.y + h + 22 > pdf.bottom) nextPage();
 
     const by = pdf.y + SIZE;
@@ -577,8 +1022,8 @@ function ledgerStatementPdf(customerName: string, rows: LedgerRow[]): Blob {
     pdf.text(balR - 2, by, ledgerBalance(r.balanceAfter), SIZE, { align: 'right' });
     lines.forEach((ln, k) => {
       const ly = by + k * LH;
-      pdf.text(x.part + 2, ly, ln.text, ln.size);
-      if (ln.mid) pdf.text(midR, ly, ln.mid, ln.size, { align: 'right' });
+      pdf.text(partLeft, ly, ln.text, ln.size);
+      if (ln.mid) pdf.text(midX, ly, ln.mid, ln.size);
       if (ln.right) pdf.text(amtR, ly, ln.right, ln.size, { align: 'right' });
     });
     creditSoFar += r.credit;

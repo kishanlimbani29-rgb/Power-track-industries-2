@@ -639,6 +639,8 @@ export interface CustomerAdvance {
   date: string; // yyyy-mm-dd
   note?: string;
   uses: CustomerAdvanceUse[];
+  /** True when this payment portion cleared the customer's opening balance (not spendable on bills) */
+  forOpening?: boolean;
   /** Same id as the payment line it came from (links it to its Cash & Bank entry) */
   groupId?: string;
   createdAt: string;

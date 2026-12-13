@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
   FileText,
+  Link2,
   Loader2,
   MessageCircle,
   MoreVertical,
@@ -16,14 +17,23 @@ import { useAuth } from '../../context/AuthContext';
 import { useInventory } from '../../context/InventoryContext';
 import { useTrade } from '../../context/TradeContext';
 import { syncCashEntryFromPayment, useCashBank } from '../../hooks/useCashBank';
+import { useUnifiedParties } from '../../hooks/useUnifiedParties';
 import { CashAccount, CashEntry, CustomerAdvance, PartyInfo, PaymentEntry, PaymentMode, Sale, SalesReturn } from '../../types/inventory';
 import { checkCustomerGroupAmountEditable } from '../../utils/customerPaymentRealloc';
 import { findLinkedPayment } from '../cashbank/paymentLinkMatch';
 import { CustomerAccount, KhataEntry, getCustomerKey, customerNameKey, customerPhoneKey } from './customerKhata';
 import { CustomerAppCard } from './CustomerAppCard';
+import {
+  canLinkRolePair,
+  findCrossRoleNameConflict,
+  getCustomerAccountId,
+  personNameKey,
+} from './partyDirectory';
+import { LinkAccountSheet, NameConflictBox } from './LinkAccountSheet';
 import { formatINR, moneyPosition, round2, todayISODate } from '../../utils/tradeMath';
-import { billRefMapper, customerStatementPdf, saleBillNumber } from '../../utils/tradeDocuments';
+import { billRefMapper, customerStatementPdf, saleBillNumber, StatementDateRange } from '../../utils/tradeDocuments';
 import { shareOrDownloadPdf } from '../../utils/tradePdf';
+import { ShareStatementSheet } from './ShareStatementSheet';
 import { formatShortDate } from '../../utils/numberFormat';
 import { canChangeEntry, formatLockReason } from '../../utils/changeWindow';
 import {
@@ -107,7 +117,7 @@ const buildWhatsAppPhone = (phone: string): string => {
   return digits;
 };
 
-type PaymentTarget =
+export type PaymentTarget =
   | {
       kind: 'sale_payment';
       sale: Sale;
@@ -126,19 +136,30 @@ type PaymentTarget =
       note: string;
     };
 
-type PaymentGroupPayload = {
+export type PaymentGroupPayload = {
   salePayments: { sale: Sale; payment: PaymentEntry }[];
+  advances: CustomerAdvance[];
   advance?: CustomerAdvance;
 };
 
-function groupFromRow(row: KhataEntry): PaymentGroupPayload | null {
+export function groupFromRow(row: KhataEntry): PaymentGroupPayload | null {
   if (row.kind !== 'payment') return null;
   const sp = row.paymentGroup && row.paymentGroup.length ? row.paymentGroup : [];
-  if (sp.length === 0 && !row.paymentAdvance) return null;
-  return { salePayments: sp, advance: row.paymentAdvance };
+  const advs =
+    row.paymentAdvances && row.paymentAdvances.length > 0
+      ? row.paymentAdvances
+      : row.paymentAdvance
+      ? [row.paymentAdvance]
+      : [];
+  if (sp.length === 0 && advs.length === 0) return null;
+  return {
+    salePayments: sp,
+    advances: advs,
+    advance: advs.find((a) => !a.forOpening) || advs[0],
+  };
 }
 
-function targetFromRow(row: KhataEntry): PaymentTarget | null {
+export function targetFromRow(row: KhataEntry): PaymentTarget | null {
   if (row.kind === 'payment' && row.sale && row.paymentEntry) {
     return {
       kind: 'sale_payment',
@@ -150,7 +171,7 @@ function targetFromRow(row: KhataEntry): PaymentTarget | null {
       note: row.paymentEntry.note || '',
     };
   }
-  if (row.kind === 'advance' && row.advance) {
+  if ((row.kind === 'advance' || (row.kind === 'payment' && !row.sale)) && row.advance) {
     return {
       kind: 'advance',
       advance: row.advance,
@@ -210,12 +231,12 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
 
   const findCashEntryForGroup = (
     salePayments: { sale: Sale; payment: PaymentEntry }[],
-    advance?: CustomerAdvance
+    advances: CustomerAdvance[] = []
   ): CashEntry | null => {
     if (!canCashBank || cashEntries.length === 0) return null;
     const gids = [
       ...salePayments.map((x) => x.payment.groupId),
-      advance?.groupId,
+      ...advances.map((a) => a.groupId),
     ].filter(Boolean) as string[];
     const uniqueGid = gids.length > 0 && gids.every((g) => g === gids[0]) ? gids[0] : undefined;
     if (uniqueGid) {
@@ -228,7 +249,7 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
 
     // Fallback: link only when a single Cash & Bank entry maps 1:1 to this exact payment group
     const targetSalePayIds = new Set(salePayments.map((x) => `${x.sale.id}:${x.payment.id}`));
-    const targetAdvId = advance?.id || '';
+    const targetAdvIds = new Set(advances.map((a) => a.id));
     const matchedEntries: CashEntry[] = [];
     for (const ce of cashEntries) {
       if (ce.source !== 'payment' || ce.kind !== 'in') continue;
@@ -239,9 +260,16 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
         cashEntries,
       });
       if (!linked || linked.kind !== 'customer') continue;
-      if (linked.advances.length > 1) continue;
-      const linkedAdvId = linked.advances[0]?.id || '';
-      if (linkedAdvId !== targetAdvId) continue;
+      const linkedAdvIds = new Set(linked.advances.map((a) => a.id));
+      if (linkedAdvIds.size !== targetAdvIds.size) continue;
+      let advMatch = true;
+      for (const id of targetAdvIds) {
+        if (!linkedAdvIds.has(id)) {
+          advMatch = false;
+          break;
+        }
+      }
+      if (!advMatch) continue;
       const linkedSalePayIds = new Set(
         linked.salePayments.map((x) => `${x.sale.id}:${x.payment.id}`)
       );
@@ -262,7 +290,18 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
     loadAllTrade();
   }, [loadAllTrade]);
 
+  const {
+    allAccounts,
+    links: partyLinks,
+    linkAccounts,
+  } = useUnifiedParties();
+
+  const canLinkSupplier = canLinkRolePair('customer', 'supplier', role, permissions);
+
   const [sharingPdf, setSharingPdf] = useState(false);
+  const [statementOpen, setStatementOpen] = useState(false);
+  const [linkSupplierOpen, setLinkSupplierOpen] = useState(false);
+  const [pendingShare, setPendingShare] = useState<StatementDateRange | null>(null);
   const [editCustomerOpen, setEditCustomerOpen] = useState(false);
 
   // Floating ⋮ menu state
@@ -323,23 +362,44 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
     ? `https://wa.me/${waPhone}?text=${encodeURIComponent(waMessage)}`
     : `https://wa.me/?text=${encodeURIComponent(waMessage)}`;
 
-  const handleShareStatement = async () => {
+  const runShareStatement = async (range: StatementDateRange) => {
     if (sharingPdf) return;
     setSharingPdf(true);
     try {
-      const blob = customerStatementPdf({ customerName: account.name, rows: account.khataRows });
       const safeName = account.name.replace(/\s+/g, '_') || 'Customer';
+      const blob = customerStatementPdf({
+        customerName: account.name,
+        rows: account.khataRows,
+        dateRange: range,
+      });
       await shareOrDownloadPdf(
         blob,
         `Statement_${safeName}.pdf`,
         `${account.name} — Khata Statement`,
         'share'
       );
+      setStatementOpen(false);
     } catch (e: any) {
       onError(e?.message || 'Could not generate statement PDF.');
     } finally {
       setSharingPdf(false);
     }
+  };
+
+  useEffect(() => {
+    if (!pendingShare || !tradeFullyLoaded) return;
+    const range = pendingShare;
+    setPendingShare(null);
+    void runShareStatement(range);
+  }, [pendingShare, tradeFullyLoaded, account.name, account.khataRows]);
+
+  const handleShareStatement = (range: StatementDateRange) => {
+    if (!tradeFullyLoaded) {
+      loadAllTrade();
+      setPendingShare(range);
+      return;
+    }
+    void runShareStatement(range);
   };
 
   const openMenuForRow = (e: React.MouseEvent<HTMLButtonElement>, row: KhataEntry) => {
@@ -378,22 +438,22 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
 
       {/* Header Card */}
       <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs space-y-4">
-        <div className="flex items-start justify-between gap-3">
+        <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0 flex-1">
             <div className="w-12 h-12 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700 font-bold text-sm flex items-center justify-center shrink-0">
               {getInitials(account.name)}
             </div>
-            <div className="min-w-0">
-              <h1 className="text-base sm:text-lg font-bold text-slate-900 truncate">
+            <div className="min-w-0 flex-1">
+              <h1 className="text-base sm:text-lg font-bold text-slate-900 leading-snug break-words">
                 {account.name}
               </h1>
-              <p className="text-xs text-slate-500 truncate mt-0.5">
+              <p className="text-xs text-slate-500 mt-0.5 break-words">
                 {[account.city, account.phone].filter(Boolean).join(' · ') || 'No contact details'}
               </p>
             </div>
           </div>
 
-          <div className="text-right shrink-0">
+          <div className="text-right shrink-0 whitespace-nowrap">
             {!tradeFullyLoaded ? (
               <div className="py-1 flex justify-end">
                 <Loader2 className="w-5 h-5 animate-spin text-slate-400" aria-label="Loading" />
@@ -426,12 +486,12 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
 
         {/* Action Buttons: small actions row, then main actions row */}
         <div className="pt-3 border-t border-slate-100 space-y-2">
-          {(hasPhone || canEditCustomer || (tradeFullyLoaded && hasBalanceDue)) && (
-            <div className="flex items-center gap-2">
+          {(hasPhone || canEditCustomer || canLinkSupplier || (tradeFullyLoaded && hasBalanceDue)) && (
+            <div className="flex flex-wrap items-center gap-2">
               {hasPhone && (
                 <a
                   href={`tel:${account.phone.replace(/\s+/g, '')}`}
-                  className="inline-flex flex-1 items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition active:scale-95 bg-white border border-slate-300 text-slate-700 hover:bg-slate-50"
+                  className="inline-flex flex-1 min-w-[76px] items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition active:scale-95 bg-white border border-slate-300 text-slate-700 hover:bg-slate-50"
                 >
                   <Phone className="w-3.5 h-3.5 text-slate-600" />
                   <span>Call</span>
@@ -442,10 +502,21 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
                 <button
                   type="button"
                   onClick={() => setEditCustomerOpen(true)}
-                  className="inline-flex flex-1 items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition active:scale-95 bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  className="inline-flex flex-1 min-w-[76px] items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition active:scale-95 bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 cursor-pointer"
                 >
                   <Pencil className="w-3.5 h-3.5 text-slate-600" />
                   <span>Edit</span>
+                </button>
+              )}
+
+              {canLinkSupplier && (
+                <button
+                  type="button"
+                  onClick={() => setLinkSupplierOpen(true)}
+                  className="inline-flex flex-1 min-w-[118px] items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition active:scale-95 bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                >
+                  <Link2 className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                  <span>Also a supplier</span>
                 </button>
               )}
 
@@ -454,7 +525,7 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
                   href={waHref}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex flex-1 items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition active:scale-95 bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-100"
+                  className="inline-flex flex-1 min-w-[84px] items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition active:scale-95 bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-100"
                 >
                   <MessageCircle className="w-3.5 h-3.5" />
                   <span>Remind</span>
@@ -573,7 +644,7 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
                 const isPaymentEntry =
                   Boolean(groupParts) ||
                   (row.kind === 'payment' && Boolean(row.sale) && Boolean(row.paymentEntry)) ||
-                  (row.kind === 'advance' && Boolean(row.advance));
+                  ((row.kind === 'advance' || (row.kind === 'payment' && !row.sale)) && Boolean(row.advance));
 
                 const checkGroupLock = () => {
                   if (!groupParts) return null;
@@ -590,20 +661,18 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
                         role
                       )
                     ),
-                    ...(groupParts.advance
-                      ? [
-                          canChangeEntry(
-                            {
-                              createdByUid: groupParts.advance.createdBy,
-                              createdByName: groupParts.advance.createdByName,
-                              createdAt: groupParts.advance.createdAt || groupParts.advance.date,
-                            },
-                            realUserUid,
-                            permissions,
-                            role
-                          ),
-                        ]
-                      : []),
+                    ...groupParts.advances.map((adv) =>
+                      canChangeEntry(
+                        {
+                          createdByUid: adv.createdBy,
+                          createdByName: adv.createdByName,
+                          createdAt: adv.createdAt || adv.date,
+                        },
+                        realUserUid,
+                        permissions,
+                        role
+                      )
+                    ),
                   ];
                   return checks.find((c) => !c.allowed) || checks[0] || null;
                 };
@@ -754,12 +823,16 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
       <div className="flex justify-center pt-1">
         <button
           type="button"
-          onClick={handleShareStatement}
-          disabled={sharingPdf || account.khataRows.length === 0}
+          onClick={() => setStatementOpen(true)}
+          disabled={
+            sharingPdf ||
+            Boolean(pendingShare) ||
+            (tradeFullyLoaded && account.khataRows.length === 0)
+          }
           className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 transition cursor-pointer active:scale-95 disabled:opacity-50"
         >
           <FileText className="w-4 h-4" />
-          <span>{sharingPdf ? 'Creating PDF…' : 'Share statement'}</span>
+          <span>{sharingPdf || pendingShare ? 'Creating PDF…' : 'Share statement'}</span>
         </button>
       </div>
 
@@ -817,6 +890,16 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
           account={account}
           otherCustomerNames={otherCustomerNames}
           otherCustomerPhones={otherCustomerPhones}
+          excludeLinkId={
+            partyLinks.find((l) =>
+              l.members.some(
+                (m) =>
+                  m.role === 'customer' &&
+                  (m.accountId === getCustomerAccountId(account) ||
+                    (m.altKey && m.altKey === account.key))
+              )
+            )?.id
+          }
           onClose={() => setEditCustomerOpen(false)}
           onSave={async (details, openingDue) => {
             await updateCustomerDetails(
@@ -832,12 +915,41 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
         />
       )}
 
-      {/* Edit one payment that covered several bills and/or an advance */}
+      {linkSupplierOpen && (
+        <LinkAccountSheet
+          title="Also a supplier"
+          source={{
+            role: 'customer',
+            accountId: getCustomerAccountId(account),
+            altKey: account.key,
+            name: account.name,
+          }}
+          allowedRoles={['supplier']}
+          allAccounts={allAccounts}
+          links={partyLinks}
+          tone="indigo"
+          onClose={() => setLinkSupplierOpen(false)}
+          onLink={async (target) => {
+            await linkAccounts(
+              {
+                role: 'customer',
+                accountId: getCustomerAccountId(account),
+                altKey: account.key,
+                name: account.name,
+              },
+              target
+            );
+            showActionToast('Accounts linked', `${account.name} · ${target.name}`, 'success');
+          }}
+        />
+      )}
+
+      {/* Edit one payment that covered opening balance, several bills, and/or an advance */}
       {editingGroup && (() => {
-        const linkedCash = findCashEntryForGroup(editingGroup.salePayments, editingGroup.advance);
+        const linkedCash = findCashEntryForGroup(editingGroup.salePayments, editingGroup.advances);
         const gids = [
           ...editingGroup.salePayments.map((x) => x.payment.groupId),
-          editingGroup.advance?.groupId,
+          ...editingGroup.advances.map((a) => a.groupId),
         ].filter(Boolean) as string[];
         const existingGid = gids.length > 0 && gids.every((x) => x === gids[0]) ? gids[0] : undefined;
         return (
@@ -857,11 +969,12 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
                   saleId: x.sale.id,
                   paymentId: x.payment.id,
                 })),
-                oldAdvanceId: editingGroup.advance?.id,
+                oldAdvanceIds: editingGroup.advances.map((a) => a.id),
                 customer: {
                   key: account.key,
                   name: account.name,
                   phone: account.phone || undefined,
+                  savedCustomerId: account.savedCustomerId,
                 },
                 candidateSaleIds,
                 amount: input.amount,
@@ -882,9 +995,9 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
         );
       })()}
 
-      {/* Remove one payment that covered several bills and/or an advance */}
+      {/* Remove one payment that covered opening balance, several bills, and/or an advance */}
       {removingGroup && (() => {
-        const linkedCash = findCashEntryForGroup(removingGroup.salePayments, removingGroup.advance);
+        const linkedCash = findCashEntryForGroup(removingGroup.salePayments, removingGroup.advances);
         return (
           <RemovePaymentGroupSheet
             group={removingGroup}
@@ -894,26 +1007,29 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
               for (const part of removingGroup.salePayments) {
                 await deleteSalePayment(part.sale.id, part.payment.id);
               }
-              if (removingGroup.advance) {
-                await deleteCustomerAdvance(removingGroup.advance.id);
+              for (const adv of removingGroup.advances) {
+                await deleteCustomerAdvance(adv.id);
               }
               const totalAmt = round2(
                 removingGroup.salePayments.reduce((a, x) => a + (x.payment.amount || 0), 0) +
-                  (removingGroup.advance?.amount || 0)
+                  removingGroup.advances.reduce((a, x) => a + (x.amount || 0), 0)
               );
               const gids = [
                 ...removingGroup.salePayments.map((x) => x.payment.groupId),
-                removingGroup.advance?.groupId,
+                ...removingGroup.advances.map((a) => a.groupId),
               ].filter(Boolean) as string[];
               const gid = gids.length > 0 && gids.every((x) => x === gids[0]) ? gids[0] : undefined;
               await syncCashBank(gid, {
                 amountDelta: -totalAmt,
                 entryId: linkedCash?.id,
               });
+              const hasOpen = removingGroup.advances.some((a) => a.forOpening);
+              const hasRegAdv = removingGroup.advances.some((a) => !a.forOpening);
               const summaryLabel =
                 [
+                  hasOpen ? 'Opening balance' : '',
                   removingGroup.salePayments.map((p) => p.sale.invoiceNumber).join(', '),
-                  removingGroup.advance ? 'Advance' : '',
+                  hasRegAdv ? 'Advance' : '',
                 ]
                   .filter(Boolean)
                   .join(' + ') || account.name;
@@ -928,10 +1044,18 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
         const linkedCash =
           editingTarget.kind === 'sale_payment'
             ? findCashEntryForGroup([{ sale: editingTarget.sale, payment: editingTarget.payment }])
-            : findCashEntryForGroup([], editingTarget.advance);
+            : findCashEntryForGroup([], [editingTarget.advance]);
         const canMultiAllocate =
-          editingTarget.kind === 'sale_payment' &&
-          (Boolean(editingTarget.payment.groupId) || Boolean(linkedCash));
+          editingTarget.kind === 'sale_payment'
+            ? Boolean(editingTarget.payment.groupId) ||
+              Boolean(linkedCash) ||
+              account.openingRemaining > 0.009 ||
+              account.unpaidBillsCount > 1
+            : Boolean(editingTarget.advance.forOpening) ||
+              Boolean(editingTarget.advance.groupId) ||
+              Boolean(linkedCash) ||
+              account.openingRemaining > 0.009 ||
+              account.unpaidBillsCount > 0;
         return (
           <EditPaymentEntrySheet
             target={editingTarget}
@@ -941,25 +1065,35 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
             canMultiAllocate={canMultiAllocate}
             onClose={() => setEditingTarget(null)}
             onSave={async (input) => {
-              if (editingTarget.kind === 'sale_payment' && canMultiAllocate) {
+              if (canMultiAllocate) {
                 const candidateSaleIds = account.sales
                   .filter((s) => s.status !== 'cancelled')
                   .map((s) => s.id);
+                const oldGid =
+                  editingTarget.kind === 'sale_payment'
+                    ? editingTarget.payment.groupId
+                    : editingTarget.advance.groupId;
                 const res = await editCustomerPaymentGroup({
-                  oldSalePayments: [{ saleId: editingTarget.sale.id, paymentId: editingTarget.payment.id }],
+                  oldSalePayments:
+                    editingTarget.kind === 'sale_payment'
+                      ? [{ saleId: editingTarget.sale.id, paymentId: editingTarget.payment.id }]
+                      : [],
+                  oldAdvanceIds:
+                    editingTarget.kind === 'advance' ? [editingTarget.advance.id] : [],
                   customer: {
                     key: account.key,
                     name: account.name,
                     phone: account.phone || undefined,
+                    savedCustomerId: account.savedCustomerId,
                   },
                   candidateSaleIds,
                   amount: input.amount,
                   date: input.date,
                   mode: input.mode,
                   note: input.note,
-                  groupId: editingTarget.payment.groupId,
+                  groupId: oldGid,
                 });
-                await syncCashBank(res.groupId || editingTarget.payment.groupId, {
+                await syncCashBank(res.groupId || oldGid, {
                   date: input.date,
                   amountDelta: round2(res.nextTotal - res.oldTotal),
                   accountId: input.accountId,
@@ -995,7 +1129,7 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
         const linkedCash =
           removingTarget.kind === 'sale_payment'
             ? findCashEntryForGroup([{ sale: removingTarget.sale, payment: removingTarget.payment }])
-            : findCashEntryForGroup([], removingTarget.advance);
+            : findCashEntryForGroup([], [removingTarget.advance]);
         return (
           <RemovePaymentConfirmSheet
             target={removingTarget}
@@ -1015,12 +1149,28 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
                   amountDelta: -round2(removingTarget.advance.amount),
                   entryId: linkedCash?.id,
                 });
-                showActionToast('Advance removed', `${account.name}`, 'success');
+                showActionToast(
+                  removingTarget.advance.forOpening ? 'Payment removed' : 'Advance removed',
+                  `${account.name}`,
+                  'success'
+                );
               }
             }}
           />
         );
       })()}
+
+      <ShareStatementSheet
+        open={statementOpen}
+        onClose={() => {
+          setPendingShare(null);
+          setStatementOpen(false);
+        }}
+        tone="indigo"
+        entryDates={account.khataRows.map((r) => r.date)}
+        busy={sharingPdf || Boolean(pendingShare)}
+        onShare={handleShareStatement}
+      />
     </div>
   );
 };
@@ -1028,13 +1178,15 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
 // ---------------------------------------------------------------------------
 // Edit Payment / Advance Bottom Sheet
 // ---------------------------------------------------------------------------
-const EditCustomerSheet: React.FC<{
+export const EditCustomerSheet: React.FC<{
   account: CustomerAccount;
   otherCustomerNames: string[];
   otherCustomerPhones: { name: string; phone: string }[];
+  excludeLinkId?: string;
   onClose: () => void;
   onSave: (details: PartyInfo, openingDue?: number) => Promise<void>;
-}> = ({ account, otherCustomerNames, otherCustomerPhones, onClose, onSave }) => {
+}> = ({ account, otherCustomerNames, otherCustomerPhones, excludeLinkId, onClose, onSave }) => {
+  const { allAccounts } = useUnifiedParties();
   const [obType, setObType] = useState<'cr' | 'db'>(account.openingDue > 0 ? 'db' : 'cr');
   const [oldDue, setOldDue] = useState(account.openingDue ? String(Math.abs(account.openingDue)) : '');
   const [name, setName] = useState(account.name || '');
@@ -1044,7 +1196,30 @@ const EditCustomerSheet: React.FC<{
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const clash = otherCustomerNames.find((n) => customerNameKey(n) === customerNameKey(name) && customerNameKey(name) !== '') || '';
+  const nameChanged = personNameKey(name) !== personNameKey(account.name);
+  const crossRoleConflict = useMemo(() => {
+    if (!nameChanged) return null;
+    const conflict = findCrossRoleNameConflict(name, allAccounts, {
+      excludeRole: 'customer',
+      excludeAccountId: getCustomerAccountId(account),
+      excludeAltKey: account.key,
+      excludeLinkId,
+    });
+    if (conflict) return conflict;
+    const nk = customerNameKey(name);
+    const localClash = nk ? otherCustomerNames.find((n) => customerNameKey(n) === nk) : undefined;
+    if (localClash) {
+      return {
+        role: 'customer' as const,
+        roleLabel: 'Customer',
+        accountId: '',
+        navKey: '',
+        name: localClash,
+        message: 'This name is already used by Customer. Use a different name.',
+      };
+    }
+    return null;
+  }, [nameChanged, name, allAccounts, account, excludeLinkId, otherCustomerNames]);
 
   const phoneOwner =
     (customerPhoneKey(phone) &&
@@ -1056,8 +1231,8 @@ const EditCustomerSheet: React.FC<{
       setError('Customer name is required.');
       return;
     }
-    if (clash) {
-      setError(`A customer named "${clash}" already exists.`);
+    if (crossRoleConflict) {
+      setError(crossRoleConflict.message);
       return;
     }
     if (phoneOwner) {
@@ -1087,7 +1262,7 @@ const EditCustomerSheet: React.FC<{
       title="Edit customer"
       subtitle={account.name}
       footer={
-        <PrimaryButton tone="indigo" busy={busy} onClick={submit}>
+        <PrimaryButton tone="indigo" busy={busy} disabled={Boolean(crossRoleConflict || phoneOwner)} onClick={submit}>
           Save
         </PrimaryButton>
       }
@@ -1095,11 +1270,7 @@ const EditCustomerSheet: React.FC<{
       <Field label="Name *">
         <input className={inputCls} value={name} onChange={(e) => { setName(e.target.value); setError(null); }} placeholder="Customer name" />
       </Field>
-      {clash && (
-        <div className="text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
-          "{clash}" already exists. Use a different name.
-        </div>
-      )}
+      <NameConflictBox conflict={crossRoleConflict} onBeforeOpen={onClose} />
       <Field label="Phone">
         <input className={inputCls} inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="Optional" />
       </Field>
@@ -1120,7 +1291,7 @@ const EditCustomerSheet: React.FC<{
   );
 };
 
-const EditPaymentEntrySheet: React.FC<{
+export const EditPaymentEntrySheet: React.FC<{
   target: PaymentTarget;
   salesReturns: SalesReturn[];
   cashAccounts: CashAccount[];
@@ -1234,7 +1405,7 @@ const EditPaymentEntrySheet: React.FC<{
       onClose={onClose}
       tone="emerald"
       icon={CheckCircle2}
-      title={isSalePay ? 'Edit payment' : 'Edit advance payment'}
+      title={isSalePay || target.advance.forOpening ? 'Edit payment' : 'Edit advance payment'}
       subtitle={
         isSalePay
           ? canMultiAllocate
@@ -1255,7 +1426,7 @@ const EditPaymentEntrySheet: React.FC<{
           Max for {target.sale.invoiceNumber}:{' '}
           <b>{formatINR(maxForInvoice, maxForInvoice % 1 !== 0)}</b>
         </InfoBox>
-      ) : target.kind === 'advance' && usedAdvance > 0.009 ? (
+      ) : target.kind === 'advance' && !target.advance.forOpening && usedAdvance > 0.009 ? (
         <InfoBox>
           Minimum <b>{formatINR(usedAdvance, usedAdvance % 1 !== 0)}</b> (already used on{' '}
           <b>{usedInvoicesLabel || 'invoices'}</b>)
@@ -1323,7 +1494,7 @@ const EditPaymentEntrySheet: React.FC<{
   );
 };
 
-const EditPaymentGroupSheet: React.FC<{
+export const EditPaymentGroupSheet: React.FC<{
   group: PaymentGroupPayload;
   customerName: string;
   salesReturns: SalesReturn[];
@@ -1348,21 +1519,22 @@ const EditPaymentGroupSheet: React.FC<{
 }) => {
   const editCheck = checkCustomerGroupAmountEditable({
     salePayments: group.salePayments,
-    advances: group.advance ? [group.advance] : [],
+    advances: group.advances,
     salesReturns,
   });
   const canEditAmount = editCheck.editable;
 
   const totalAmt = round2(
-    group.salePayments.reduce((a, p) => a + (p.payment.amount || 0), 0) + (group.advance?.amount || 0)
+    group.salePayments.reduce((a, p) => a + (p.payment.amount || 0), 0) +
+      group.advances.reduce((a, x) => a + (x.amount || 0), 0)
   );
-  const firstMode = group.salePayments[0]?.payment.mode || group.advance?.mode || 'cash';
+  const firstMode = group.salePayments[0]?.payment.mode || group.advances[0]?.mode || 'cash';
   const firstDate = (
     group.salePayments[0]?.payment.date ||
-    group.advance?.date ||
+    group.advances[0]?.date ||
     todayISODate()
   ).slice(0, 10);
-  const firstNote = group.salePayments[0]?.payment.note || group.advance?.note || '';
+  const firstNote = group.salePayments[0]?.payment.note || group.advances[0]?.note || '';
 
   const [amount, setAmount] = useState(String(totalAmt));
   const [accountId, setAccountId] = useState(linkedCashEntry?.accountId || '');
@@ -1490,7 +1662,7 @@ const EditPaymentGroupSheet: React.FC<{
 // ---------------------------------------------------------------------------
 // Remove Payment / Advance Confirm Sheet
 // ---------------------------------------------------------------------------
-const RemovePaymentGroupSheet: React.FC<{
+export const RemovePaymentGroupSheet: React.FC<{
   group: PaymentGroupPayload;
   currentPartyDue: number;
   onClose: () => void;
@@ -1500,17 +1672,23 @@ const RemovePaymentGroupSheet: React.FC<{
   const [error, setError] = useState<string | null>(null);
   const amt = round2(
     group.salePayments.reduce((a, p) => a + (p.payment.amount || 0), 0) +
-      (group.advance?.amount || 0)
+      group.advances.reduce((a, x) => a + (x.amount || 0), 0)
   );
   const nextDue = round2(currentPartyDue + amt);
-  const payDate = group.salePayments[0]?.payment.date || group.advance?.date || '';
+  const payDate = group.salePayments[0]?.payment.date || group.advances[0]?.date || '';
+  const openAdv = group.advances.find((a) => a.forOpening);
+  const regAdv = group.advances.find((a) => !a.forOpening);
   const coveredLabel = [
+    openAdv ? `${fmtCompactMoney(openAdv.amount)} opening balance` : '',
     group.salePayments.map((p) => p.sale.invoiceNumber).filter(Boolean).join(', '),
-    group.advance ? `${fmtCompactMoney(group.advance.amount)} advance` : '',
+    regAdv ? `${fmtCompactMoney(regAdv.amount)} advance` : '',
   ]
     .filter(Boolean)
     .join(' + ');
-  const isAdvanceUsed = Boolean(group.advance && (group.advance.uses || []).length > 0);
+  const usedInvs = Array.from(
+    new Set(group.advances.flatMap((a) => (a.uses || []).map((u) => u.invoiceNumber)).filter(Boolean))
+  );
+  const isAdvanceUsed = usedInvs.length > 0;
 
   const submit = async () => {
     setError(null);
@@ -1558,9 +1736,9 @@ const RemovePaymentGroupSheet: React.FC<{
         <b>{coveredLabel}</b>. Party due goes from{' '}
         <b>{fmtPartyBalanceText(currentPartyDue)}</b> to <b>{fmtPartyBalanceText(nextDue)}</b>.
       </p>
-      {isAdvanceUsed && group.advance && (
+      {isAdvanceUsed && (
         <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-2.5">
-          Part of the advance was applied to bills ({group.advance.uses.map((u) => u.invoiceNumber).join(', ')}). Removing it will also remove those advance adjustments.
+          Part of the advance was applied to bills ({usedInvs.join(', ')}). Removing it will also remove those advance adjustments.
         </div>
       )}
       <ErrorBox message={error} />
@@ -1568,7 +1746,7 @@ const RemovePaymentGroupSheet: React.FC<{
   );
 };
 
-const RemovePaymentConfirmSheet: React.FC<{
+export const RemovePaymentConfirmSheet: React.FC<{
   target: PaymentTarget;
   currentPartyDue: number;
   onClose: () => void;

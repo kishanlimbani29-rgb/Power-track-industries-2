@@ -77,6 +77,8 @@ export interface DriverStatementViewProps {
   onDecideRide?: (ride: Ride, decision: 'approved' | 'rejected') => void | Promise<void>;
   decidingId?: string | null;
   onPay?: () => void;
+  ownerTopSlot?: React.ReactNode;
+  ownerBottomSlot?: React.ReactNode;
 }
 
 export const DriverStatementView: React.FC<DriverStatementViewProps> = ({
@@ -94,6 +96,8 @@ export const DriverStatementView: React.FC<DriverStatementViewProps> = ({
   onDecideRide,
   decidingId = null,
   onPay,
+  ownerTopSlot,
+  ownerBottomSlot,
 }) => {
   const toast = useToast();
   const [selectedMonth, setSelectedMonth] = useState<string>(() => istCurrentMonth());
@@ -187,6 +191,8 @@ export const DriverStatementView: React.FC<DriverStatementViewProps> = ({
           </button>
         )}
       </header>
+
+      {isOwnerMode && ownerTopSlot}
 
       {error && <ErrorBox message={error} />}
 
@@ -520,6 +526,8 @@ export const DriverStatementView: React.FC<DriverStatementViewProps> = ({
             <span>Pay {fmtRupees(overallDue)}</span>
           </button>
         )}
+
+        {isOwnerMode && ownerBottomSlot}
       </section>
 
       {/* Privacy footer (driver mode only) */}

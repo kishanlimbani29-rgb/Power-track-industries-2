@@ -299,6 +299,7 @@ export const CustomerReceivePaymentPage: React.FC<CustomerReceivePaymentPageProp
       for (const dateKey of sortedDates) {
         const itemsForDate = byDate.get(dateKey)!;
         const groupInput: BatchCustomerPaymentInput = {
+          savedCustomerId: account.savedCustomerId,
           partyKey: account.key,
           partyName: account.name,
           partyPhone: account.phone || undefined,

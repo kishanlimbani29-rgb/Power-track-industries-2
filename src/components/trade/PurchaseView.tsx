@@ -1,5 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  ChevronDown,
   ShoppingBag,
   Plus,
   Search,
@@ -15,8 +17,11 @@ import {
   Pencil,
   ChevronRight,
   FileText,
+  Link2,
   MoreVertical,
+  UserPlus,
   X,
+  Loader2,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { mirrorPaymentsToCashBank, syncCashEntryFromPayment } from '../../hooks/useCashBank';
@@ -25,11 +30,45 @@ import { useInventory } from '../../context/InventoryContext';
 import { useTrade, PurchaseLineInput } from '../../context/TradeContext';
 import { buildSupplierSummaries, SupplierSummary } from './supplierKhata';
 import { MakePaymentsPage } from './MakePaymentsPage';
+import { useUnifiedParties } from '../../hooks/useUnifiedParties';
+import {
+  canLinkRolePair,
+  findCrossRoleNameConflict,
+  findMatchingUnifiedParty,
+  findUnifiedPartyForAccount,
+  formatUnifiedPartyBalance,
+  getSupplierAccountId,
+  PARTY_ROLE_LABELS,
+  personNameKey,
+  personPhoneKey,
+  searchAndOrderUnifiedParties,
+  UnifiedParty,
+} from './partyDirectory';
+import { UnifiedPartyOptionRow } from './UnifiedPartyOptionRow';
+import { DuplicateNameDot, LinkAccountSheet, NameConflictBox } from './LinkAccountSheet';
+import { MergedPartyPage } from './MergedPartyPage';
+import { usePartyNavigation } from '../../context/PartyNavigationContext';
 import { PartyInfo, PaymentEntry, PaymentMode, Purchase, PurchaseReturn } from '../../types/inventory';
 import { getItemQuantity } from '../../utils/itemResolver';
 import { newId, calcLine, formatINR, formatINRShort, GST_RATES, moneyPosition, round2, sumLines, todayISODate, weightedAverageCost } from '../../utils/tradeMath';
-import { purchaseOrderPdf, purchaseReturnPdf, purchaseFileName, purchaseTitle, supplierStatementPdf, SupplierStatementRow } from '../../utils/tradeDocuments';
+import { purchaseOrderPdf, purchaseReturnPdf, purchaseFileName, purchaseTitle, StatementDateRange, supplierStatementPdf, SupplierStatementRow } from '../../utils/tradeDocuments';
 import { shareOrDownloadPdf } from '../../utils/tradePdf';
+import { ShareStatementSheet } from './ShareStatementSheet';
+import {
+  PO_PAY_STATUS as PAY,
+  PO_STATUS as STATUS,
+  EditSupplierSheet,
+  NewPurchasePage,
+  PoMenuItem,
+  PurchaseDetailPage,
+  PurchaseItemPicker,
+  PurchaseReturnDetailSheet as ReturnDetailSheet,
+  billDateOf,
+  isPoLate,
+  poBillNo,
+  poDayKey,
+  poToLocalDayKey as toLocalDayKey,
+} from './PurchaseSubViews';
 import { downloadExcelFile } from '../../utils/fileDownload';
 import { formatShortDate } from '../../utils/numberFormat';
 import { canChangeEntry, formatLockReason } from '../../utils/changeWindow';
@@ -50,24 +89,13 @@ import {
   SmallButton,
   Totals,
   Tone,
+  useBackClose,
   useToast,
   fmtDate,
   fmtDateTime,
   OpeningBalanceField,
 } from './TradeUI';
 
-const STATUS: Record<Purchase['status'], { label: string; tone: Tone }> = {
-  ordered: { label: 'Ordered', tone: 'indigo' },
-  partly_received: { label: 'Partly received', tone: 'sky' },
-  received: { label: 'Received', tone: 'emerald' },
-  cancelled: { label: 'Cancelled', tone: 'slate' },
-};
-const PAY: Record<string, { label: string; tone: Tone }> = {
-  unpaid: { label: 'Unpaid', tone: 'rose' },
-  partly_paid: { label: 'Partly paid', tone: 'amber' },
-  paid: { label: 'Paid', tone: 'emerald' },
-  refund_due: { label: 'Refund due', tone: 'amber' },
-};
 type PurchaseTab = 'orders' | 'suppliers';
 type Filter = 'all' | 'open' | 'late' | 'unpaid' | 'received' | 'cancelled' | 'returns';
 
@@ -76,14 +104,6 @@ type PurchaseFeedEntry =
   | { type: 'return'; data: PurchaseReturn; timestamp: string; dayKey: string };
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-
-const toLocalDayKey = (iso?: string): string => {
-  if (!iso) return todayISODate();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return todayISODate();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-};
 
 const shiftDayKey = (daysOffset: number): string => {
   const d = new Date();
@@ -99,11 +119,6 @@ const formatDayHeading = (dayKey: string, todayKey: string, yesterdayKey: string
   return `${WEEKDAYS[d.getDay()]}, ${formatShortDate(d, true)}`;
 };
 
-const isPoLate = (p: Purchase, todayKey: string): boolean =>
-  (p.status === 'ordered' || p.status === 'partly_received') &&
-  Boolean(p.expectedDate) &&
-  toLocalDayKey(p.expectedDate) < todayKey;
-
 // Purchase list rows: Bill no. · Supplier · Amount (same look as the Sales list)
 const PO_ROW_GRID: React.CSSProperties = { gridTemplateColumns: '52px minmax(0, 1fr) auto' };
 const CLAMP_2_LINES: React.CSSProperties = {
@@ -114,16 +129,6 @@ const CLAMP_2_LINES: React.CSSProperties = {
   overflowWrap: 'anywhere',
 };
 const fmtMoney = (n: number): string => formatINR(n, Math.abs(n % 1) > 0.0001);
-
-// Supplier's own bill no. (typed on the purchase), or '' if none.
-const poBillNo = (p: Purchase): string =>
-  ((p.receipts || []).find((r) => r.billNumber && String(r.billNumber).trim())?.billNumber || '').toString().trim();
-
-// Day a purchase belongs to in the list: its bill date, else the day it was entered.
-const poDayKey = (p: Purchase): string => {
-  const bd = (p.receipts || []).find((r) => r.billDate)?.billDate;
-  return bd ? toLocalDayKey(bd) : toLocalDayKey(p.createdAt);
-};
 
 // Newest day first, then newest entry first inside a day.
 const cmpFeed = (a: { dayKey: string; timestamp: string }, b: { dayKey: string; timestamp: string }): number =>
@@ -151,6 +156,7 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
   const [newOpen, setNewOpen] = useState<null | 'blank' | 'lowstock'>(null);
+  const [nestedPurchaseParty, setNestedPurchaseParty] = useState<UnifiedParty | null>(null);
   const [detailId, setDetailId] = useState<string | null>(null);
   const [returnDetail, setReturnDetail] = useState<PurchaseReturn | null>(null);
   const [receiveFor, setReceiveFor] = useState<Purchase | null>(null);
@@ -339,6 +345,33 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
     [purchases, trade.savedSuppliers]
   );
 
+  const {
+    parties: unifiedParties,
+    duplicateAccountKeys,
+    loaded: unifiedLoaded,
+  } = useUnifiedParties({
+    enabled: activeTab === 'suppliers' || Boolean(supplierKey),
+    supplierList,
+    showSupplierAmounts: showPrices,
+  });
+
+  const { pendingTarget, clearPendingTarget } = usePartyNavigation();
+  useEffect(() => {
+    if (!pendingTarget || pendingTarget.role !== 'supplier') return;
+    const match = supplierList.find(
+      (s) =>
+        s.key === pendingTarget.navKey ||
+        (s.savedId && s.savedId === pendingTarget.accountId)
+    );
+    if (match) {
+      setSupplierKey(match.key);
+      clearPendingTarget();
+    } else if (trade.purchasesFullyLoaded) {
+      setSupplierKey(pendingTarget.navKey);
+      clearPendingTarget();
+    }
+  }, [pendingTarget, supplierList, trade.purchasesFullyLoaded, clearPendingTarget]);
+
   const exportExcel = () => {
     downloadExcelFile(
       filtered.map((p) => {
@@ -480,34 +513,76 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
 
   if (newOpen) {
     return (
-      <NewPurchasePage
-        lowStock={newOpen === 'lowstock'}
-        initialSupplier={selectedSupplier ? { name: selectedSupplier.name, phone: selectedSupplier.phone, gstin: '', address: '' } : undefined}
-        supplierList={supplierList}
-        purchases={purchases}
-        showPrices={showPrices}
-        onClose={() => setNewOpen(null)}
-        onSaved={(po, warning) => setSavedPrompt({ id: po.id, supplier: po.supplier.name, total: po.grandTotal, warning })}
-      />
+      <>
+        {nestedPurchaseParty && (
+          <div className="space-y-3.5 max-w-5xl mx-auto pb-28 overflow-x-clip">
+            <MergedPartyPage
+              party={nestedPurchaseParty}
+              backLabel="New purchase"
+              onBack={() => setNestedPurchaseParty(null)}
+            />
+          </div>
+        )}
+        <div className={nestedPurchaseParty ? 'hidden' : undefined}>
+          <NewPurchasePage
+            lowStock={newOpen === 'lowstock'}
+            initialSupplier={selectedSupplier ? { name: selectedSupplier.name, phone: selectedSupplier.phone, gstin: '', address: '' } : undefined}
+            supplierList={supplierList}
+            purchases={purchases}
+            showPrices={showPrices}
+            onOpenParty={(p) => setNestedPurchaseParty(p)}
+            onClose={() => {
+              setNestedPurchaseParty(null);
+              setNewOpen(null);
+            }}
+            onSaved={(po, warning) => {
+              setNestedPurchaseParty(null);
+              setSavedPrompt({ id: po.id, supplier: po.supplier.name, total: po.grandTotal, warning });
+            }}
+          />
+        </div>
+      </>
     );
   }
 
+  const matchedSupplierParty = selectedSupplier
+    ? findUnifiedPartyForAccount(unifiedParties, {
+        role: 'supplier',
+        key: selectedSupplier.key,
+        savedId: selectedSupplier.savedId,
+      })
+    : null;
+  const isMergedSupplier = Boolean(selectedSupplier && unifiedLoaded && matchedSupplierParty && matchedSupplierParty.roles.length >= 2);
+
   return (
-    <div className="space-y-3.5 max-w-[900px] mx-auto pb-28 overflow-x-clip">
+    <div className={`space-y-3.5 ${isMergedSupplier ? 'max-w-5xl' : 'max-w-[900px]'} mx-auto pb-28 overflow-x-clip`}>
       {selectedSupplier ? (
-        <SupplierAccountPage
-          supplier={selectedSupplier}
-          purchases={purchases.filter((p) => selectedSupplier.purchaseIds.includes(p.id))}
-          returns={purchaseReturns.filter((r) => selectedSupplier.purchaseIds.includes(r.purchaseId))}
-          showPrices={showPrices}
-          canPay={permissions.canRecordPurchasePayments}
-          canCreate={permissions.canCreatePurchase}
-          onBack={() => setSupplierKey(null)}
-          onOpenBill={(id) => setDetailId(id)}
-          onPay={() => setPayPageOpen(true)}
-          onNewPurchase={() => setNewOpen('blank')}
-          onEdit={permissions.canEditPurchase || permissions.canCreatePurchase ? () => setEditSupplierOpen(true) : undefined}
-        />
+        !unifiedLoaded ? (
+          <div className="py-16 flex justify-center">
+            <Loader2 className="w-6 h-6 animate-spin text-slate-400" aria-label="Loading" />
+          </div>
+        ) : isMergedSupplier && matchedSupplierParty ? (
+          <MergedPartyPage
+            party={matchedSupplierParty}
+            primaryRole="supplier"
+            backLabel="Suppliers"
+            onBack={() => setSupplierKey(null)}
+          />
+        ) : (
+          <SupplierAccountPage
+            supplier={selectedSupplier}
+            purchases={purchases.filter((p) => selectedSupplier.purchaseIds.includes(p.id))}
+            returns={purchaseReturns.filter((r) => selectedSupplier.purchaseIds.includes(r.purchaseId))}
+            showPrices={showPrices}
+            canPay={permissions.canRecordPurchasePayments}
+            canCreate={permissions.canCreatePurchase}
+            onBack={() => setSupplierKey(null)}
+            onOpenBill={(id) => setDetailId(id)}
+            onPay={() => setPayPageOpen(true)}
+            onNewPurchase={() => setNewOpen('blank')}
+            onEdit={permissions.canEditPurchase || permissions.canCreatePurchase ? () => setEditSupplierOpen(true) : undefined}
+          />
+        )
       ) : (
       <>
       {trade.tradeError && <ErrorBox message={trade.tradeError} />}
@@ -783,7 +858,10 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
                         {initials(s.name)}
                       </div>
                       <div className="min-w-0 flex-1">
-                        <div className="text-[15px] font-semibold text-slate-900 leading-snug" style={CLAMP_2_LINES}>{s.name}</div>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <div className="text-[15px] font-semibold text-slate-900 leading-snug" style={CLAMP_2_LINES}>{s.name}</div>
+                          {duplicateAccountKeys.has(`supplier:${s.key}`) && <DuplicateNameDot />}
+                        </div>
                         {sub && <div className="text-xs text-slate-500 truncate">{sub}</div>}
                       </div>
                       {showPrices && (
@@ -995,6 +1073,8 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
       {editFor && (
         <EditPurchaseSheet
           po={editFor}
+          showPrices={showPrices}
+          supplierList={supplierList}
           onClose={() => setEditFor(null)}
           onSaved={(p) => {
             setEditFor(null);
@@ -1099,75 +1179,6 @@ export const PurchaseView: React.FC<{ mode?: 'bills' | 'suppliers' }> = ({ mode 
 
 const Empty: React.FC<{ text: string }> = ({ text }) => (
   <div className="bg-white rounded-2xl border border-dashed border-slate-300 p-8 text-center text-sm text-slate-500">{text}</div>
-);
-
-const ReturnDetailSheet: React.FC<{
-  r: PurchaseReturn;
-  po?: Purchase;
-  showPrices: boolean;
-  canEdit?: boolean;
-  canDelete?: boolean;
-  onClose: () => void;
-  onOpenParentPo: (poId: string) => void;
-  onEdit?: (r: PurchaseReturn) => void;
-  onDelete?: (r: PurchaseReturn) => void;
-  onError: (m: string) => void;
-}> = ({ r, po, showPrices, canEdit, canDelete, onClose, onOpenParentPo, onEdit, onDelete, onError }) => (
-  <Sheet
-    open
-    onClose={onClose}
-    tone="amber"
-    icon={Undo2}
-    title={`${r.returnNumber} · Purchase Return`}
-    subtitle={`${r.supplierName} · Against ${r.poNumber}`}
-  >
-    <div className="flex gap-1.5 flex-wrap">
-      <Chip tone="amber">Purchase Return</Chip>
-      <Chip tone="slate">Against {r.poNumber}</Chip>
-    </div>
-
-    <div className="rounded-xl border border-slate-200 divide-y divide-slate-100">
-      {r.lines.map((l) => (
-        <div key={l.itemId} className="p-3 text-xs flex justify-between gap-2">
-          <div className="min-w-0">
-            <div className="font-bold text-slate-800 truncate">{l.itemName}</div>
-            <div className="text-slate-500">
-              {l.quantity} {l.unit}
-              {showPrices ? ` × ${formatINR(l.rate)}` : ''}
-            </div>
-          </div>
-          {showPrices && <div className="font-bold text-slate-900 shrink-0">{formatINR(l.amount)}</div>}
-        </div>
-      ))}
-    </div>
-
-    {showPrices && <Totals rows={[{ label: 'Debit note total', value: formatINR(r.total), bold: true }]} />}
-
-    <div className="text-xs text-slate-500">
-      Reason: <b className="text-slate-800">{r.reason}</b> · {fmtDate(r.date || r.createdAt)} · by {r.createdByName || '—'}
-    </div>
-
-    <div className="flex flex-wrap gap-2 pt-1">
-      {showPrices && (
-        <PdfButtons build={() => purchaseReturnPdf(r, po)} fileName={`${r.returnNumber}.pdf`} title={`Debit note ${r.returnNumber}`} onError={onError} />
-      )}
-      {po && (
-        <SmallButton icon={Eye} onClick={() => onOpenParentPo(po.id)}>
-          View {po.poNumber}
-        </SmallButton>
-      )}
-      {canEdit && onEdit && po && (
-        <SmallButton tone="indigo" icon={Pencil} onClick={() => onEdit(r)}>
-          Edit
-        </SmallButton>
-      )}
-      {canDelete && onDelete && (
-        <SmallButton tone="rose" icon={Trash2} onClick={() => onDelete(r)}>
-          Delete
-        </SmallButton>
-      )}
-    </div>
-  </Sheet>
 );
 
 // ---------------------------------------------------------------------------
@@ -1801,484 +1812,38 @@ const EditPurchaseReturnSheet: React.FC<{
 // ---------------------------------------------------------------------------
 // Order details: full page, same layout as the Sales bill screen
 // ---------------------------------------------------------------------------
-type PoMenuItem = { label: string; tone: 'indigo' | 'amber' | 'rose'; onClick: () => void };
 
-const PurchaseDetailPage: React.FC<{
-  po: Purchase;
-  returns: PurchaseReturn[];
-  showPrices: boolean;
-  supplierDue: number | null;
-  pdf: React.ReactNode;
-  menuItems: PoMenuItem[];
-  onReceive?: () => void;
-  onPay?: () => void;
-  onRefund?: () => void;
-  onClose: () => void;
-}> = ({ po, returns, showPrices, supplierDue, pdf, menuItems, onReceive, onPay, onRefund, onClose }) => {
-  const [menuOpen, setMenuOpen] = useState(false);
-  const { permissions: authPerms } = useAuth();
-  const { showActionToast: toastMsg } = useInventory();
-  const { editPurchasePayment, deletePurchasePayment } = useTrade();
-  const [editPay, setEditPay] = useState<PaymentEntry | null>(null);
-  const [delPay, setDelPay] = useState<PaymentEntry | null>(null);
-  const canChangePay = !!authPerms.canRecordPurchasePayments && po.status !== 'cancelled';
-  // Keep the payment's Cash & Bank entry in step (only for users who can see Cash & Bank)
-  const syncCashBank = async (groupId: string | undefined, change: { date?: string; amountDelta?: number }) => {
-    if (!groupId || !authPerms.canManageCashBank) return;
-    const msg = await syncCashEntryFromPayment('supplier_payment', groupId, change);
-    if (msg) toastMsg('Payment changed, but Cash & Bank was not updated', msg, 'error');
-  };
-  const pos = moneyPosition(po);
-  const cancelled = po.status === 'cancelled';
-  const billNo = poBillNo(po);
-  const late = isPoLate(po, todayISODate());
-  const payments = [
-    ...(po.payments || []).map((p) => ({ ...p, refund: false })),
-    ...(po.refunds || []).map((p) => ({ ...p, refund: true })),
-  ];
-  const toneCls: Record<PoMenuItem['tone'], string> = {
-    indigo: 'text-indigo-700',
-    amber: 'text-amber-700',
-    rose: 'text-rose-600',
-  };
-  const STRIP: Record<string, { box: string; dot: string; text: string }> = {
-    rose: { box: 'bg-rose-50 border-rose-200', dot: 'bg-rose-600', text: 'text-rose-800' },
-    amber: { box: 'bg-amber-50 border-amber-200', dot: 'bg-amber-500', text: 'text-amber-800' },
-    emerald: { box: 'bg-emerald-50 border-emerald-200', dot: 'bg-emerald-600', text: 'text-emerald-800' },
-    slate: { box: 'bg-slate-100 border-slate-200', dot: 'bg-slate-400', text: 'text-slate-700' },
-  };
-  const strip = STRIP[cancelled ? 'slate' : pos.status === 'paid' ? 'emerald' : pos.status === 'unpaid' ? 'rose' : 'amber'];
-  const stripRight = cancelled
-    ? ''
-    : pos.balance > 0.009
-    ? `${formatINR(pos.balance)} due`
-    : pos.balance < -0.009
-    ? `${formatINR(-pos.balance)} refund due`
-    : `${formatINR(pos.netPaid)} paid`;
-  const plainMoney = (n: number) => formatINR(n).replace('₹', '');
-  const billDateLabel = new Date(`${toLocalDayKey(billDateOf(po))}T12:00:00`).toLocaleDateString('en-GB', {
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-  });
-
-  // Goods: how much of the order has arrived
-  const totalOrd = po.lines.reduce((a, l) => a + (l.quantity || 0), 0);
-  const totalGot = po.lines.reduce((a, l) => a + Math.min(l.quantity || 0, (po.receivedQty || {})[l.itemId] || 0), 0);
-  const unit = po.lines.length === 1 && po.lines[0].unit ? po.lines[0].unit : 'pcs';
-  const goodsText = cancelled
-    ? 'Cancelled'
-    : po.status === 'received'
-    ? `Received ${totalGot} of ${totalOrd} ${unit}`
-    : po.status === 'partly_received'
-    ? `Part received · ${totalGot} of ${totalOrd} ${unit}`
-    : `To receive · ${totalOrd} ${unit}`;
-  const goodsCls = cancelled ? 'text-slate-500' : po.status === 'received' ? 'text-emerald-700' : late ? 'text-rose-700' : 'text-sky-700';
-  const ITEM_GRID = showPrices
-    ? 'grid grid-cols-[minmax(0,1fr)_40px_72px_84px] gap-x-1.5'
-    : 'grid grid-cols-[minmax(0,1fr)_60px] gap-x-1.5';
-
-  return (
-    <div className="fixed inset-0 z-50 bg-slate-100 flex flex-col">
-      {/* Top bar: back, bill no., PDF, Share, menu */}
-      <div className="bg-white px-2 py-2 flex items-center gap-0.5 shrink-0">
-        <button
-          type="button"
-          onClick={onClose}
-          className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-lg text-slate-700 shrink-0"
-          aria-label="Back"
-        >
-          ←
-        </button>
-        <div className="flex-1 min-w-0 pl-1 text-[17px] font-extrabold text-slate-900 truncate">
-          {billNo ? `Bill ${billNo}` : 'Bill'}
-        </div>
-        {pdf}
-        {menuItems.length > 0 && (
-          <div className="relative shrink-0">
-            <button
-              type="button"
-              onClick={() => setMenuOpen((v) => !v)}
-              className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-700"
-              aria-label="More actions"
-            >
-              <MoreVertical className="w-5 h-5" />
-            </button>
-            {menuOpen && (
-              <>
-                <div className="fixed inset-0 z-10" onClick={() => setMenuOpen(false)} />
-                <div className="absolute right-0 top-11 z-20 w-52 bg-white rounded-xl shadow-xl border border-slate-200 overflow-hidden">
-                  {menuItems.map((it) => (
-                    <button
-                      key={it.label}
-                      type="button"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        it.onClick();
-                      }}
-                      className={`w-full text-left px-3.5 py-2.5 text-sm font-semibold border-b border-slate-100 hover:bg-slate-50 ${toneCls[it.tone]}`}
-                    >
-                      {it.label}
-                    </button>
-                  ))}
-                </div>
-              </>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Status strip */}
-      <div className={`border-y px-4 py-2.5 flex items-center justify-between gap-3 shrink-0 ${strip.box}`}>
-        <span className={`flex items-center gap-2 text-sm font-extrabold min-w-0 ${strip.text}`}>
-          <span className={`w-2 h-2 rounded-full shrink-0 ${strip.dot}`} />
-          {cancelled ? 'Cancelled' : showPrices ? PAY[pos.status].label : STATUS[po.status].label}
-          {po.returnStatus && po.returnStatus !== 'none' && (
-            <span className="font-semibold">· {po.returnStatus === 'fully_returned' ? 'Returned' : 'Partly returned'}</span>
-          )}
-        </span>
-        {showPrices && stripRight && (
-          <span className={`font-mono text-[15px] font-extrabold whitespace-nowrap ${strip.text}`}>{stripRight}</span>
-        )}
-      </div>
-
-      {/* Body */}
-      <div className="flex-1 overflow-y-auto">
-        <div className="max-w-xl mx-auto p-3 space-y-2.5 pb-6">
-          {/* Bill details */}
-          <div className="bg-white rounded-2xl border border-slate-200 px-4 divide-y divide-slate-100 text-sm">
-            <div className="flex justify-between gap-3 py-2.5">
-              <span className="text-slate-500">Bill no.</span>
-              <span className="font-extrabold text-slate-900">{billNo || '—'}</span>
-            </div>
-            <div className="flex justify-between gap-3 py-2.5">
-              <span className="text-slate-500">Bill date</span>
-              <span className="font-bold text-slate-900">{billDateLabel}</span>
-            </div>
-            <div className="flex justify-between items-start gap-3 py-2.5">
-              <span className="text-slate-500 shrink-0">Supplier</span>
-              <div className="text-right min-w-0">
-                <div className="font-bold text-slate-900 break-words">{po.supplier.name}</div>
-                {po.supplier.phone && <div className="text-xs text-slate-500">{po.supplier.phone}</div>}
-                {showPrices && supplierDue !== null && supplierDue > 0.009 && (
-                  <div className="text-xs font-semibold text-rose-700">you owe {formatINR(supplierDue)} in total</div>
-                )}
-              </div>
-            </div>
-            <div className="flex justify-between gap-3 py-2.5">
-              <span className="text-slate-500 shrink-0">Stock</span>
-              <span className={`font-semibold text-right min-w-0 break-words ${goodsCls}`}>{goodsText}</span>
-            </div>
-          </div>
-
-          {/* Items and money */}
-          <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-            <div className={`${ITEM_GRID} px-4 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500`}>
-              <span>Item</span>
-              <span className="text-right">Qty</span>
-              {showPrices && <span className="text-right">Rate</span>}
-              {showPrices && <span className="text-right">Amount</span>}
-            </div>
-            {po.lines.map((l) => {
-              const got = (po.receivedQty || {})[l.itemId] || 0;
-              const returned = (po.returnedQty || {})[l.itemId];
-              const waiting = !cancelled && got < l.quantity - 1e-9;
-              return (
-                <div key={l.itemId} className={`${ITEM_GRID} px-4 py-2.5 border-b border-slate-100 items-baseline text-xs`}>
-                  <div className="min-w-0">
-                    <div className="font-bold text-slate-900 text-[13px] break-words">{l.itemName}</div>
-                    {(waiting || returned) ? (
-                      <div className="text-[11px] text-slate-500">
-                        {waiting ? <span className="text-sky-700">received {got} of {l.quantity}</span> : null}
-                        {returned ? (
-                          <span className="text-amber-700">{waiting ? ' · ' : ''}returned {returned}</span>
-                        ) : null}
-                      </div>
-                    ) : null}
-                  </div>
-                  <span className="text-right font-mono">{l.quantity}</span>
-                  {showPrices && <span className="text-right font-mono">{plainMoney(l.rate)}</span>}
-                  {showPrices && <span className="text-right font-mono font-bold text-slate-900">{plainMoney(l.amount)}</span>}
-                </div>
-              );
-            })}
-            {showPrices && (
-              <div className="px-4 py-2.5 text-sm space-y-1.5">
-                <div className="flex justify-between gap-3">
-                  <span className="text-slate-500">Total</span>
-                  <span className="font-mono font-bold text-slate-900">{formatINR(po.grandTotal)}</span>
-                </div>
-                {po.returnsTotal ? (
-                  <div className="flex justify-between gap-3">
-                    <span className="text-slate-500">Returns</span>
-                    <span className="font-mono font-bold text-amber-700">− {formatINR(po.returnsTotal)}</span>
-                  </div>
-                ) : null}
-                <div className="flex justify-between gap-3">
-                  <span className="text-slate-500">Paid</span>
-                  <span className="font-mono font-bold text-emerald-700">{formatINR(pos.netPaid)}</span>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Deliveries */}
-          {(po.receipts || []).length > 0 && (
-            <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3 text-[13px]">
-              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-2">Deliveries</div>
-              <div className="space-y-2">
-                {po.receipts.map((r) => (
-                  <div key={r.id} className="flex gap-2">
-                    <span className="text-sky-600">●</span>
-                    <span className="text-slate-700 min-w-0">
-                      <b>{fmtDateTime(r.receivedAt)}</b> · {r.lines.map((l) => `${l.itemName} ${l.quantity}`).join(', ')} · by {r.receivedByName || '—'}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* History */}
-          <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3 text-[13px]">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-2">History</div>
-            <div className="space-y-2">
-              <div className="flex gap-2">
-                <span className="text-indigo-600">●</span>
-                <span className="text-slate-700">
-                  Created by <b>{po.createdByName || '—'}</b> · {fmtDateTime(po.createdAt)}
-                </span>
-              </div>
-              {showPrices &&
-                payments.map((p) => (
-                  <div key={p.id} className="flex gap-2">
-                    <span className={p.refund ? 'text-amber-500' : 'text-emerald-600'}>●</span>
-                    <span className="text-slate-700 flex-1">
-                      {p.refund ? 'Refund received' : 'Paid'} · {fmtDate(p.date)} · {p.mode.toUpperCase()}
-                      {p.note ? ` · ${p.note}` : ''}
-                    </span>
-                    <b className={`font-mono ${p.refund ? 'text-amber-600' : 'text-emerald-700'}`}>
-                      {p.refund ? '−' : '+'}
-                      {formatINR(p.amount)}
-                    </b>
-                    {!p.refund && canChangePay && (
-                      <span className="flex items-center gap-0.5 -my-1">
-                        <button
-                          type="button"
-                          onClick={() => setEditPay(p)}
-                          aria-label="Edit payment"
-                          className="w-8 h-8 rounded-lg text-slate-500 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDelPay(p)}
-                          aria-label="Remove payment"
-                          className="w-8 h-8 rounded-lg text-rose-500 hover:bg-rose-50 flex items-center justify-center cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </span>
-                    )}
-                  </div>
-                ))}
-              {returns.map((r) => (
-                <div key={r.id} className="flex gap-2">
-                  <span className="text-amber-500">●</span>
-                  <span className="text-slate-700 flex-1 min-w-0 truncate">
-                    Return {r.returnNumber} · {r.lines.map((l) => `${l.itemName} × ${l.quantity}`).join(', ')}
-                  </span>
-                  {showPrices && <b className="font-mono text-amber-700">{formatINR(r.total)}</b>}
-                </div>
-              ))}
-              {cancelled && (
-                <div className="flex gap-2">
-                  <span className="text-slate-400">●</span>
-                  <span className="text-slate-600">Cancelled{po.cancelReason ? `: ${po.cancelReason}` : ''}</span>
-                </div>
-              )}
-              {showPrices && payments.length === 0 && !cancelled && (
-                <div className="flex gap-2 text-slate-500">
-                  <span>○</span>
-                  <span>No payments yet</span>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Bottom: receive goods / make payment / refund received */}
-      {(onReceive || onPay || onRefund) && (
-        <div className="bg-white border-t border-slate-200 px-3 pt-2.5 pb-3 shrink-0">
-          <div className="max-w-xl mx-auto flex gap-2">
-            {onReceive && (
-              <button
-                type="button"
-                onClick={onReceive}
-                className="flex-1 h-12 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-base font-extrabold"
-              >
-                Receive goods
-              </button>
-            )}
-            {onPay && (
-              <button
-                type="button"
-                onClick={onPay}
-                className="flex-1 h-12 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-base font-extrabold"
-              >
-                ₹ Make payment
-              </button>
-            )}
-            {onRefund && (
-              <button
-                type="button"
-                onClick={onRefund}
-                className="flex-1 h-12 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-base font-extrabold"
-              >
-                Refund received
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      {editPay && (
-        <EditSupplierPaymentSheet
-          po={po}
-          payment={editPay}
-          onClose={() => setEditPay(null)}
-          onSave={async (input) => {
-            const old = editPay;
-            await editPurchasePayment(po.id, old.id, { ...input, groupId: old.groupId });
-            await syncCashBank(old.groupId, { date: input.date, amountDelta: round2(input.amount - old.amount) });
-            toastMsg('Payment updated', po.poNumber, 'success');
-          }}
-        />
-      )}
-      <ConfirmDialog
-        open={!!delPay}
-        title="Remove this payment?"
-        message={
-          delPay
-            ? `${formatINR(delPay.amount)} paid on ${fmtDate(delPay.date)} will be removed from ${po.poNumber}, and its Cash & Bank entry too. The amount due goes back up.`
-            : ''
-        }
-        confirmLabel="Remove"
-        onCancel={() => setDelPay(null)}
-        onConfirm={async () => {
-          const old = delPay;
-          if (!old) return;
-          await deletePurchasePayment(po.id, old.id);
-          await syncCashBank(old.groupId, { amountDelta: -round2(old.amount) });
-          setDelPay(null);
-          toastMsg('Payment removed', po.poNumber, 'success');
-        }}
-      />
-    </div>
-  );
-};
-
-const SUPPLIER_PAY_MODES: { id: PaymentMode; label: string }[] = [
-  { id: 'cash', label: 'Cash' },
-  { id: 'upi', label: 'UPI' },
-  { id: 'bank', label: 'Bank' },
-  { id: 'cheque', label: 'Cheque' },
-  { id: 'other', label: 'Other' },
-];
-
-/** Change the date, amount, mode or note of one supplier payment. */
-const EditSupplierPaymentSheet: React.FC<{
-  po: Purchase;
-  payment: PaymentEntry;
-  onClose: () => void;
-  onSave: (p: { amount: number; date: string; mode: PaymentMode; note: string }) => Promise<void>;
-}> = ({ po, payment, onClose, onSave }) => {
-  const [amount, setAmount] = useState(String(payment.amount));
-  const [date, setDate] = useState(payment.date || todayISODate());
-  const [mode, setMode] = useState<PaymentMode>(SUPPLIER_PAY_MODES.some((m) => m.id === payment.mode) ? payment.mode : 'other');
-  const [note, setNote] = useState(payment.note || '');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const maxAllowed = Math.max(0, round2(moneyPosition(po).balance + payment.amount));
-  const submit = async () => {
-    setError(null);
-    const n = round2(Number(amount));
-    if (!(n > 0)) return setError('Enter an amount more than 0.');
-    if (n > maxAllowed + 0.009) return setError(`Amount can't be more than ${formatINR(maxAllowed)}.`);
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return setError('No internet connection — nothing was saved. Please try again.');
-    setBusy(true);
-    try {
-      await onSave({ amount: n, date: date || todayISODate(), mode, note });
-      onClose();
-    } catch (e: any) {
-      setError(e?.message || 'Could not update the payment.');
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <Sheet
-      open
-      onClose={onClose}
-      tone="emerald"
-      icon={Wallet}
-      title="Edit payment"
-      subtitle={`${po.poNumber} · ${po.supplier.name}`}
-      footer={
-        <PrimaryButton tone="emerald" busy={busy} onClick={submit}>
-          Save changes
-        </PrimaryButton>
-      }
-    >
-      <InfoBox>
-        Most you can enter: <b>{formatINR(maxAllowed)}</b>
-      </InfoBox>
-      <div className="grid grid-cols-2 gap-2">
-        <Field label="Amount (₹) *">
-          <input
-            type="number"
-            inputMode="decimal"
-            min="0"
-            step="any"
-            value={amount}
-            onChange={(e) => {
-              setAmount(e.target.value);
-              setError(null);
-            }}
-            className={inputCls}
-            autoFocus
-          />
-        </Field>
-        <Field label="Date">
-          <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={inputCls} />
-        </Field>
-      </div>
-      <Field label="Mode">
-        <select value={mode} onChange={(e) => setMode(e.target.value as PaymentMode)} className={inputCls}>
-          {SUPPLIER_PAY_MODES.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.label}
-            </option>
-          ))}
-        </select>
-      </Field>
-      <Field label="Note">
-        <input type="text" value={note} onChange={(e) => setNote(e.target.value)} className={inputCls} />
-      </Field>
-      <ErrorBox message={error} />
-    </Sheet>
-  );
-};
 
 // ---------------------------------------------------------------------------
 // Edit Purchase Order
 // ---------------------------------------------------------------------------
-const EditPurchaseSheet: React.FC<{ po: Purchase; onClose: () => void; onSaved: (p: Purchase) => void }> = ({ po, onClose }) => {
+const EDIT_SUPPLIER_TAG_CLS: Record<'rose' | 'amber' | 'emerald' | 'neutral', string> = {
+  rose: 'bg-rose-50 text-rose-700 border-rose-200',
+  amber: 'bg-amber-50 text-amber-700 border-amber-200',
+  emerald: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  neutral: 'bg-slate-100 text-slate-600 border-slate-200',
+};
+
+const formatEditBillDate = (iso: string): string => {
+  if (!iso) return '';
+  const d = /^\d{4}-\d{2}-\d{2}$/.test(iso) ? new Date(`${iso}T12:00:00`) : new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+};
+
+export const EditPurchaseSheet: React.FC<{
+  po: Purchase;
+  showPrices?: boolean;
+  supplierList?: SupplierSummary[];
+  onClose: () => void;
+  onSaved: (p: Purchase) => void;
+}> = ({ po, showPrices: showPricesProp, supplierList: supplierListProp, onClose }) => {
   const { items, showActionToast } = useInventory();
-  const { suppliers, editPurchase, editPurchaseBill } = useTrade();
-  // A saved purchase whose goods are already in stock: stock moves by the difference when you save
+  const { permissions } = useAuth();
+  const { purchases, savedSuppliers, editPurchase, editPurchaseBill } = useTrade();
+  useBackClose(true, onClose);
+
+  const showPrices = showPricesProp ?? permissions.canViewCostPerUnit;
   const isBill = po.status === 'received';
   const firstReceipt = (po.receipts || [])[0];
 
@@ -2288,15 +1853,22 @@ const EditPurchaseSheet: React.FC<{ po: Purchase; onClose: () => void; onSaved: 
     gstin: po.supplier.gstin || '',
     address: po.supplier.address || '',
   }));
+  const [pickedParty, setPickedParty] = useState<UnifiedParty | null>(null);
+  const [supDropdownOpen, setSupDropdownOpen] = useState(false);
+  const [supQuery, setSupQuery] = useState('');
+  const supDropdownRef = useRef<HTMLDivElement>(null);
+  const supSearchRef = useRef<HTMLInputElement>(null);
+  const dateInputRef = useRef<HTMLInputElement>(null);
 
   const [rows, setRows] = useState<Row[]>(() =>
     po.lines.map((l) => ({
-      key: Math.random().toString(36).slice(2),
+      key: rowKey(),
       itemId: l.itemId,
       quantity: String(l.quantity),
       rate: String(l.rate || ''),
     }))
   );
+  const [pickerTarget, setPickerTarget] = useState<null | { mode: 'add' } | { mode: 'replace'; rowKey: string }>(null);
 
   const [expected, setExpected] = useState(po.expectedDate || '');
   const [billNo, setBillNo] = useState(firstReceipt?.billNumber || '');
@@ -2305,17 +1877,105 @@ const EditPurchaseSheet: React.FC<{ po: Purchase; onClose: () => void; onSaved: 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const sorted = useMemo(
-    () => [...items].sort((a, b) => (a.type === 'raw_material' ? 0 : 1) - (b.type === 'raw_material' ? 0 : 1) || a.name.localeCompare(b.name)),
-    [items]
+  const effectiveSupplierList = useMemo(
+    () => supplierListProp || buildSupplierSummaries(purchases, savedSuppliers || []),
+    [supplierListProp, purchases, savedSuppliers]
   );
 
-  const computed = rows.map((r) => ({
-    r,
-    item: items.find((i) => i.id === r.itemId),
-    ...calcLine({ quantity: Number(r.quantity) || 0, rate: Number(r.rate) || 0 }),
-  }));
-  const totals = sumLines(computed.filter((c) => c.item));
+  const { parties: unifiedParties, allAccounts } = useUnifiedParties({
+    supplierList: effectiveSupplierList,
+    showSupplierAmounts: showPrices,
+  });
+
+  const supMatches = useMemo(
+    () => searchAndOrderUnifiedParties(unifiedParties, supQuery, 'purchase', 30),
+    [unifiedParties, supQuery]
+  );
+
+  const matchedParty = useMemo(
+    () =>
+      pickedParty && personNameKey(pickedParty.name) === personNameKey(supplier.name)
+        ? pickedParty
+        : findMatchingUnifiedParty(unifiedParties, supplier.name, supplier.phone, 'supplier'),
+    [pickedParty, unifiedParties, supplier.name, supplier.phone]
+  );
+
+  const supplierNameConflict = useMemo(() => {
+    const nm = supplier.name.trim();
+    const nk = personNameKey(nm);
+    if (!nk) return null;
+    if (personNameKey(po.supplier?.name) === nk) return null;
+    const isExistingSupplier =
+      Boolean(pickedParty?.hasSupplier && pickedParty.nameKey === nk) ||
+      effectiveSupplierList.some((s) => personNameKey(s.name) === nk) ||
+      savedSuppliers.some((s) => s.nameKey === nk);
+    if (isExistingSupplier) return null;
+    return findCrossRoleNameConflict(nm, allAccounts);
+  }, [supplier.name, po.supplier?.name, pickedParty, effectiveSupplierList, savedSuppliers, allAccounts]);
+
+  useEffect(() => {
+    if (!supDropdownOpen) return;
+    const onPointerDown = (e: MouseEvent | TouchEvent) => {
+      if (supDropdownRef.current && !supDropdownRef.current.contains(e.target as Node)) {
+        setSupDropdownOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSupDropdownOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('touchstart', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('touchstart', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [supDropdownOpen]);
+
+  const lastRate = useMemo(() => {
+    const map = new Map<string, number>();
+    const sortedPurchases = [...purchases]
+      .filter((p) => p.status !== 'cancelled')
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+    for (const p of sortedPurchases) {
+      for (const l of p.lines) {
+        if (!map.has(l.itemId) && l.rate > 0) map.set(l.itemId, l.rate);
+      }
+    }
+    return map;
+  }, [purchases]);
+
+  const rateFor = (id: string) => {
+    const it = items.find((i) => i.id === id);
+    return lastRate.get(id) ?? (it?.unitCost || 0);
+  };
+
+  const fmtMoney = (n: number) => formatINR(round2(n), Math.abs(round2(n) % 1) > 0.004);
+
+  const supplierTag = useMemo<{ text: string; tone: 'rose' | 'amber' | 'emerald' | 'neutral' } | null>(() => {
+    if (!supplier.name.trim()) return null;
+    if (!matchedParty) return null;
+    const roleLabel = matchedParty.roles.map((r) => PARTY_ROLE_LABELS[r]).join(' + ');
+    const badge = formatUnifiedPartyBalance(matchedParty, fmtMoney);
+    if (!badge) return { text: roleLabel, tone: 'neutral' };
+    if (matchedParty.roles.length === 1) {
+      return { text: `${roleLabel} · ${badge.text}`, tone: badge.tone };
+    }
+    return { text: `${roleLabel} · ${badge.text.replace(/^Net · /, '')}`, tone: badge.tone };
+  }, [supplier.name, matchedParty]);
+
+  const computed = rows.map((r) => {
+    const item = items.find((i) => i.id === r.itemId);
+    const fallbackLine = po.lines.find((l) => l.itemId === r.itemId);
+    return {
+      r,
+      item,
+      fallbackLine,
+      ...calcLine({ quantity: Number(r.quantity) || 0, rate: Number(r.rate) || 0 }),
+    };
+  });
+  const totals = sumLines(computed.filter((c) => c.item || c.r.itemId));
   const update = (key: string, patch: Partial<Row>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...patch } : r)));
 
   const returnedOf = (itemId: string) => Number((po.returnedQty || {})[itemId]) || 0;
@@ -2329,12 +1989,11 @@ const EditPurchaseSheet: React.FC<{ po: Purchase; onClose: () => void; onSaved: 
         })
         .filter((c) => Math.abs(c.delta) > 1e-9)
     : [];
-  const paid = moneyPosition(po).netPaid;
-  const balanceAfter = round2(totals.grandTotal - (po.returnsTotal || 0) - paid);
 
   const submit = async () => {
     setError(null);
     if (!supplier.name.trim()) return setError('Enter the supplier name.');
+    if (supplierNameConflict) return setError(supplierNameConflict.message);
     const filled = rows.filter((r) => r.itemId);
     if (!filled.length) return setError('Add at least one item.');
     if (filled.some((r) => !(Number(r.quantity) > 0))) return setError('Enter a quantity on every item row.');
@@ -2380,131 +2039,391 @@ const EditPurchaseSheet: React.FC<{ po: Purchase; onClose: () => void; onSaved: 
       });
   };
 
+  const activeDateValue = isBill ? billDate : expected;
+  const formattedDate = formatEditBillDate(activeDateValue);
+
   return (
-    <Sheet
-      open
-      onClose={onClose}
-      tone="indigo"
-      icon={Pencil}
-      title={isBill ? `Edit purchase · ${po.poNumber}` : `Edit PO · ${po.poNumber}`}
-      subtitle={isBill ? 'Stock changes by the difference when you save' : 'Modify order details before receiving items'}
-      wide
-      footer={
-        <PrimaryButton tone="indigo" busy={busy} onClick={submit}>
-          {isBill ? 'Save changes' : 'Save Purchase Order'}
-        </PrimaryButton>
-      }
-    >
-      <PartyFields label="Supplier" value={supplier} onChange={setSupplier} suggestions={suppliers} listId="edit-po-suppliers" />
-      <div className="flex justify-between items-center pt-1">
-        <div className="text-xs font-bold text-slate-700">Items</div>
-        <SmallButton tone="indigo" icon={Plus} onClick={() => setRows((rs) => [...rs, { key: Math.random().toString(36).slice(2), itemId: '', quantity: '', rate: '' }])}>
-          Add Item
-        </SmallButton>
-      </div>
-      {computed.map(({ r, item, amount }) => {
-        const usedElsewhere = new Set(rows.filter((x) => x.key !== r.key).map((x) => x.itemId));
-        const returned = isBill ? returnedOf(r.itemId) : 0;
-        return (
-          <div key={r.key} className="rounded-xl border border-slate-200 p-3 space-y-2">
-            <div className="flex gap-2 items-start">
-              <select
-                className={inputCls}
-                value={r.itemId}
-                onChange={(e) => {
-                  const it = items.find((i) => i.id === e.target.value);
-                  update(r.key, { itemId: e.target.value, rate: it ? String(it.unitCost || '') : '' });
-                }}
-              >
-                <option value="">— Choose item —</option>
-                {sorted
-                  .filter((it) => !usedElsewhere.has(it.id))
-                  .map((it) => (
-                    <option key={it.id} value={it.id}>
-                      {it.name} ({it.type.replace('_', ' ')})
-                    </option>
-                  ))}
-              </select>
-              {rows.length > 1 && returned <= 0 && (
-                <button type="button" onClick={() => setRows((rs) => rs.filter((x) => x.key !== r.key))} className="p-2 text-slate-400 hover:text-rose-600 cursor-pointer" aria-label="Remove row">
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <Field label={`Qty${item ? ` (${item.unit})` : ''}`}>
-                <input className={qtyInputCls} type="number" inputMode="decimal" min="0" step="any" value={r.quantity} onChange={(e) => update(r.key, { quantity: e.target.value })} />
-              </Field>
-              <Field label="Rate (₹)">
-                <input className={inputCls} type="number" inputMode="decimal" min="0" step="any" value={r.rate} onChange={(e) => update(r.key, { rate: e.target.value })} />
-              </Field>
-            </div>
-            <div className="flex justify-between items-center gap-2 text-xs text-slate-600">
-              <span className="text-[11px] font-semibold text-amber-700">{returned > 0 ? `Returned ${returned}` : ''}</span>
-              <span className="font-mono">
-                Line total: <b className="text-slate-900">{formatINR(amount)}</b>
-              </span>
+    <div className="fixed inset-0 z-[55] bg-white flex flex-col h-[100dvh]">
+      {/* Header */}
+      <header className="shrink-0 bg-white border-b border-slate-200 px-3 sm:px-5 py-2.5">
+        <div className="max-w-5xl mx-auto flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Back"
+            className="w-9 h-9 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-700 cursor-pointer shrink-0 transition"
+          >
+            <ArrowLeft className="w-5 h-5" />
+          </button>
+          <div className="min-w-0 flex-1">
+            <h1 className="text-[15px] sm:text-base font-extrabold text-slate-900 leading-tight truncate">
+              {isBill ? 'Edit purchase' : 'Edit PO'}
+            </h1>
+            <div className="text-[11px] font-semibold text-slate-500 leading-tight truncate mt-0.5">
+              {po.poNumber}
             </div>
           </div>
-        );
-      })}
-
-      {isBill ? (
-        <div className="grid grid-cols-2 gap-2">
-          <Field label="Supplier bill no.">
-            <input className={inputCls} value={billNo} onChange={(e) => setBillNo(e.target.value)} placeholder="Optional" />
-          </Field>
-          <Field label="Bill date">
-            <input className={inputCls} type="date" value={billDate} onChange={(e) => setBillDate(e.target.value)} />
-          </Field>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="w-9 h-9 rounded-full bg-slate-100 hover:bg-slate-200 flex items-center justify-center text-slate-600 hover:text-slate-900 cursor-pointer shrink-0 transition"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
-      ) : (
-        <div className="grid grid-cols-2 gap-2">
-          <Field label="Expected by">
-            <input className={inputCls} type="date" value={expected} onChange={(e) => setExpected(e.target.value)} />
-          </Field>
-          <Field label="Notes">
-            <input className={inputCls} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Optional" />
-          </Field>
-        </div>
-      )}
-      {isBill && (
-        <Field label="Notes">
-          <input className={inputCls} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Optional" />
-        </Field>
-      )}
+      </header>
 
-      <Totals
-        rows={[
-          { label: 'Subtotal', value: formatINR(totals.subtotal) },
-          { label: isBill ? 'Bill total' : 'Grand total', value: formatINR(totals.grandTotal), bold: true },
-        ]}
-      />
-      {stockChanges.length > 0 && (
-        <InfoBox>
-          Stock when you save:{' '}
-          {stockChanges.map((c, i) => (
-            <span key={c.id}>
-              {i > 0 ? ', ' : ''}
-              <b>{c.name}</b> {c.delta > 0 ? '+' : '−'}
-              {Math.abs(c.delta)}
-              {c.it ? ` ${c.it.unit}` : ''}
-            </span>
-          ))}
-        </InfoBox>
+      {/* Scrollable Body */}
+      <main className="flex-1 overflow-y-auto bg-slate-100">
+        <div className="max-w-5xl mx-auto p-3 sm:p-5 grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)] md:items-start gap-3 md:gap-4 pb-6">
+          {/* Left column: Details card */}
+          <div className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 shadow-2xs">
+            {/* Supplier row + inline dropdown */}
+            <div ref={supDropdownRef} className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setSupDropdownOpen((open) => {
+                    const next = !open;
+                    if (next) setSupQuery('');
+                    return next;
+                  });
+                }}
+                className={`w-full min-h-[44px] px-3.5 py-2 flex items-center gap-2.5 text-left cursor-pointer rounded-t-2xl transition ${
+                  supDropdownOpen ? 'bg-indigo-50/50' : 'hover:bg-slate-50/80'
+                }`}
+              >
+                <span className="w-20 shrink-0 text-xs font-medium text-slate-500">Supplier</span>
+                <div className="flex-1 min-w-0 flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
+                  <span className={`text-sm font-bold text-right break-words leading-snug ${supplier.name.trim() ? 'text-slate-900' : 'text-slate-400 font-normal'}`}>
+                    {supplier.name.trim() || 'Select supplier'}
+                  </span>
+                  {supplierTag && (
+                    <span
+                      className={`inline-flex items-center px-1.5 py-0.5 rounded-md border text-[10px] font-semibold leading-none whitespace-nowrap shrink-0 ${EDIT_SUPPLIER_TAG_CLS[supplierTag.tone]}`}
+                    >
+                      {supplierTag.text}
+                    </span>
+                  )}
+                </div>
+                <ChevronDown
+                  className={`w-4 h-4 text-slate-400 shrink-0 transition-transform ${supDropdownOpen ? 'rotate-180 text-indigo-600' : ''}`}
+                />
+              </button>
+              {supplierNameConflict && (
+                <div className="px-3.5 py-2 border-t border-slate-100">
+                  <NameConflictBox conflict={supplierNameConflict} onBeforeOpen={onClose} />
+                </div>
+              )}
+
+              {supDropdownOpen && (
+                <div className="border-t border-slate-200 bg-slate-50/70">
+                  <div className="p-2 border-b border-slate-200/80 bg-white">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        ref={supSearchRef}
+                        type="text"
+                        autoFocus
+                        value={supQuery}
+                        onChange={(e) => setSupQuery(e.target.value)}
+                        placeholder="Search or type supplier…"
+                        className="w-full pl-8 pr-7 py-1.5 text-xs sm:text-sm rounded-lg border border-slate-200 bg-slate-50 focus:bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                      {supQuery && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSupQuery('');
+                            supSearchRef.current?.focus();
+                          }}
+                          aria-label="Clear search"
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="max-h-60 overflow-y-auto divide-y divide-slate-100 bg-white">
+                    {supMatches.length === 0 ? (
+                      <div className="px-3.5 py-3 text-xs text-slate-400 text-center">No matching people</div>
+                    ) : (
+                      supMatches.map((p) => (
+                        <UnifiedPartyOptionRow
+                          key={p.id}
+                          party={p}
+                          formatMoney={fmtMoney}
+                          hoverTone="sky"
+                          onSelect={(picked) => {
+                            setPickedParty(picked);
+                            setSupplier({
+                              name: picked.name,
+                              phone: picked.phone || '',
+                              gstin: picked.gstin || '',
+                              address: picked.address || '',
+                            });
+                            setSupDropdownOpen(false);
+                            setError(null);
+                          }}
+                        />
+                      ))
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const typed = supQuery.trim();
+                      if (!typed) {
+                        supSearchRef.current?.focus();
+                        return;
+                      }
+                      setPickedParty(null);
+                      setSupplier((prev) => ({ ...prev, name: typed }));
+                      setSupDropdownOpen(false);
+                      setError(null);
+                    }}
+                    className="w-full px-3.5 py-2.5 border-t border-slate-200 bg-slate-50 hover:bg-indigo-50 text-indigo-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition"
+                  >
+                    <UserPlus className="w-3.5 h-3.5 shrink-0" />
+                    <span>{supQuery.trim() ? `+ New supplier "${supQuery.trim()}"` : '+ New supplier'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Phone */}
+            <label className="min-h-[44px] px-3.5 py-2 flex items-center gap-2.5">
+              <span className="w-20 shrink-0 text-xs font-medium text-slate-500">Phone</span>
+              <input
+                type="tel"
+                inputMode="tel"
+                value={supplier.phone || ''}
+                onChange={(e) => setSupplier({ ...supplier, phone: e.target.value })}
+                placeholder="Optional"
+                className="flex-1 min-w-0 text-right text-sm font-semibold text-slate-900 placeholder:text-slate-400 placeholder:font-normal bg-transparent focus:outline-none"
+              />
+            </label>
+
+            {/* Bill no. (for received bills) */}
+            {isBill && (
+              <label className="min-h-[44px] px-3.5 py-2 flex items-center gap-2.5">
+                <span className="w-20 shrink-0 text-xs font-medium text-slate-500">Bill no.</span>
+                <input
+                  type="text"
+                  value={billNo}
+                  onChange={(e) => setBillNo(e.target.value)}
+                  placeholder="Optional"
+                  className="flex-1 min-w-0 text-right text-sm font-semibold text-slate-900 placeholder:text-slate-400 placeholder:font-normal bg-transparent focus:outline-none"
+                />
+              </label>
+            )}
+
+            {/* Bill date (or Expected date for non-received PO) */}
+            <div
+              onClick={() => {
+                try {
+                  dateInputRef.current?.showPicker?.();
+                } catch {
+                  // Fallback handled by overlay input
+                }
+              }}
+              className="relative min-h-[44px] px-3.5 py-2 flex items-center gap-2.5 cursor-pointer hover:bg-slate-50/70 transition"
+            >
+              <span className="w-20 shrink-0 text-xs font-medium text-slate-500">
+                {isBill ? 'Bill date' : 'Expected'}
+              </span>
+              <span className={`flex-1 min-w-0 text-right text-sm ${formattedDate ? 'font-semibold text-slate-900' : 'text-slate-400'}`}>
+                {formattedDate || 'Optional'}
+              </span>
+              <input
+                ref={dateInputRef}
+                type="date"
+                aria-label={isBill ? 'Bill date' : 'Expected date'}
+                value={activeDateValue}
+                onChange={(e) => (isBill ? setBillDate(e.target.value) : setExpected(e.target.value))}
+                className="absolute inset-0 opacity-0 w-full h-full cursor-pointer"
+              />
+            </div>
+
+            {/* Notes */}
+            <label className="min-h-[44px] px-3.5 py-2 flex items-center gap-2.5 rounded-b-2xl">
+              <span className="w-20 shrink-0 text-xs font-medium text-slate-500">Notes</span>
+              <input
+                type="text"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="Optional"
+                className="flex-1 min-w-0 text-right text-sm font-semibold text-slate-900 placeholder:text-slate-400 placeholder:font-normal bg-transparent focus:outline-none"
+              />
+            </label>
+          </div>
+
+          {/* Right column: Items card + validation error */}
+          <div className="space-y-3 min-w-0">
+            <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
+              <table className="w-full table-fixed text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                    <th className="py-2 pl-3 pr-1">Item</th>
+                    <th className="py-2 px-1 text-right w-[52px] sm:w-[68px]">Qty</th>
+                    <th className="py-2 px-1 text-right w-[68px] sm:w-[82px]">Rate</th>
+                    <th className="py-2 px-1 text-right w-[68px] sm:w-[86px]">Amount</th>
+                    <th className="py-2 pr-2 w-[28px] sm:w-[32px]" aria-label="Remove" />
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-xs">
+                  {computed.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-5 px-3 text-center text-xs text-slate-400">
+                        No items added
+                      </td>
+                    </tr>
+                  ) : (
+                    computed.map(({ r, item, fallbackLine, amount }) => {
+                      const returned = isBill ? returnedOf(r.itemId) : 0;
+                      const belowReturned = isBill && returned > 0 && (Number(r.quantity) || 0) < returned - 1e-9;
+                      const displayName = item?.name || fallbackLine?.itemName || '';
+                      return (
+                        <tr key={r.key}>
+                          <td className="py-2.5 pl-3 pr-1 align-middle">
+                            <button
+                              type="button"
+                              disabled={returned > 0}
+                              onClick={() => setPickerTarget({ mode: 'replace', rowKey: r.key })}
+                              className={`text-left w-full text-xs sm:text-sm font-bold leading-snug break-words rounded px-1 -mx-1 py-0.5 transition ${
+                                returned > 0
+                                  ? 'text-slate-900 cursor-default'
+                                  : displayName
+                                  ? 'text-slate-900 hover:bg-slate-100 cursor-pointer'
+                                  : 'text-indigo-600 hover:bg-indigo-50 cursor-pointer'
+                              }`}
+                            >
+                              {displayName || 'Select item'}
+                            </button>
+                            {returned > 0 && (
+                              <div className={`text-[10px] font-semibold mt-0.5 ${belowReturned ? 'text-rose-600' : 'text-amber-700'}`}>
+                                min {returned}
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="py-2 px-1 align-middle text-right">
+                            <input
+                              type="number"
+                              inputMode="decimal"
+                              min="0"
+                              step="any"
+                              aria-label={`Quantity for ${displayName || 'item'}`}
+                              value={r.quantity}
+                              onChange={(e) => update(r.key, { quantity: e.target.value })}
+                              placeholder="0"
+                              className={`w-full px-1 sm:px-1.5 py-1.5 text-right text-xs font-semibold rounded-lg border tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                                belowReturned ? 'border-rose-400 bg-rose-50 text-rose-900' : 'border-slate-300 bg-white text-slate-900'
+                              }`}
+                            />
+                          </td>
+
+                          <td className="py-2 px-1 align-middle text-right">
+                            <input
+                              type="number"
+                              inputMode="decimal"
+                              min="0"
+                              step="any"
+                              aria-label={`Rate for ${displayName || 'item'}`}
+                              value={r.rate}
+                              onChange={(e) => update(r.key, { rate: e.target.value })}
+                              placeholder="0"
+                              className="w-full px-1 sm:px-1.5 py-1.5 text-right text-xs font-semibold rounded-lg border border-slate-300 bg-white text-slate-900 tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                          </td>
+
+                          <td className="py-2.5 px-1 align-middle text-right font-mono font-bold text-xs sm:text-sm text-slate-900 tabular-nums whitespace-nowrap">
+                            {fmtMoney(amount)}
+                          </td>
+
+                          <td className="py-2 pr-2 align-middle text-right">
+                            <button
+                              type="button"
+                              disabled={rows.length <= 1 || returned > 0}
+                              onClick={() => setRows((rs) => rs.filter((x) => x.key !== r.key))}
+                              aria-label="Remove item"
+                              className="p-1 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer disabled:opacity-25 disabled:cursor-not-allowed transition"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+
+              <button
+                type="button"
+                onClick={() => setPickerTarget({ mode: 'add' })}
+                className="w-full py-2.5 px-3.5 border-t border-slate-100 text-left text-xs sm:text-sm font-bold text-indigo-700 hover:bg-slate-50 cursor-pointer transition"
+              >
+                + Add item
+              </button>
+            </div>
+
+            <ErrorBox message={error} />
+          </div>
+        </div>
+      </main>
+
+      {/* Fixed Full-Width Bottom Bar */}
+      <footer
+        style={{ paddingBottom: 'calc(0.75rem + env(safe-area-inset-bottom))' }}
+        className="shrink-0 bg-white border-t border-slate-200 px-3 sm:px-5 pt-3 shadow-[0_-6px_16px_rgba(0,0,0,0.05)] z-20"
+      >
+        <div className="max-w-5xl mx-auto flex items-center gap-4">
+          <div className="shrink-0">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 leading-none">
+              Total
+            </div>
+            <div className="text-lg sm:text-xl font-black font-mono tabular-nums text-slate-900 mt-1 leading-none">
+              {fmtMoney(totals.grandTotal)}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={submit}
+            disabled={busy}
+            className="flex-1 py-3 px-5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm shadow-sm cursor-pointer active:scale-[0.99] transition disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {isBill ? 'Save changes' : 'Save Purchase Order'}
+          </button>
+        </div>
+      </footer>
+
+      {pickerTarget && (
+        <PurchaseItemPicker
+          title={pickerTarget.mode === 'replace' ? 'Change item' : 'Add item'}
+          singleSelect={pickerTarget.mode === 'replace'}
+          exclude={
+            pickerTarget.mode === 'replace'
+              ? rows.filter((x) => x.key !== pickerTarget.rowKey && x.itemId).map((x) => x.itemId)
+              : rows.filter((x) => x.itemId).map((x) => x.itemId)
+          }
+          rateFor={rateFor}
+          lastRate={lastRate}
+          onClose={() => setPickerTarget(null)}
+          onPick={(id) => {
+            if (pickerTarget.mode === 'replace') {
+              const it = items.find((i) => i.id === id);
+              update(pickerTarget.rowKey, { itemId: id, rate: String((lastRate.get(id) ?? it?.unitCost) || '') });
+              setPickerTarget(null);
+            } else {
+              setRows((rs) => [...rs, { key: rowKey(), itemId: id, quantity: '', rate: String(rateFor(id) || '') }]);
+            }
+          }}
+        />
       )}
-      {isBill && paid > 0.009 && (
-        <InfoBox>
-          {formatINR(paid)} is already paid on this purchase.{' '}
-          {balanceAfter < -0.009
-            ? `After this change the supplier owes you ${formatINR(-balanceAfter)} back.`
-            : balanceAfter > 0.009
-            ? `${formatINR(balanceAfter)} will be left to pay.`
-            : 'It stays fully paid.'}
-        </InfoBox>
-      )}
-      <ErrorBox message={error} />
-    </Sheet>
+    </div>
   );
 };
 
@@ -2519,7 +2438,6 @@ const ddmmyySup = (iso?: string) => {
   return `${String(d.getDate()).padStart(2, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getFullYear()).slice(-2)}`;
 };
 const plainSup = (n: number) => Math.round(n).toLocaleString('en-IN');
-const billDateOf = (p: Purchase) => (p.receipts || []).find((r) => r.billDate)?.billDate || p.createdAt;
 
 type SupRow = {
   id: string;
@@ -2547,6 +2465,12 @@ const SupplierAccountPage: React.FC<{
   onNewPurchase: () => void;
   onEdit?: () => void;
 }> = ({ supplier, purchases, returns, showPrices, canPay, canCreate, onBack, onOpenBill, onPay, onNewPurchase, onEdit }) => {
+  const { role, permissions } = useAuth();
+  const { showActionToast } = useInventory();
+  const { loadAllTrade, purchasesFullyLoaded } = useTrade();
+  useEffect(() => {
+    loadAllTrade();
+  }, [loadAllTrade]);
   const live = purchases.filter((p) => p.status !== 'cancelled');
   const rows = useMemo(() => {
     const ev: Omit<SupRow, 'bal'>[] = [];
@@ -2639,15 +2563,28 @@ const SupplierAccountPage: React.FC<{
     });
   }, [live, returns, supplier.openingDue]);
 
+  const {
+    allAccounts,
+    links: partyLinks,
+    linkAccounts,
+  } = useUnifiedParties({ showSupplierAmounts: showPrices });
+
+  const canLinkCustomer = canLinkRolePair('supplier', 'customer', role, permissions);
+
   const totalBought = live.reduce((a, p) => a + (p.grandTotal || 0), 0);
   const toPay = Math.round((live.reduce((a, p) => a + moneyPosition(p).balance, 0) - supplier.openingDue) * 100) / 100;
   const totalPaid = live.reduce((a, p) => a + moneyPosition(p).netPaid, 0);
   const hasPhone = (supplier.phone || '').replace(/\D/g, '').length >= 6;
   const [sharing, setSharing] = useState(false);
-  const shareStatement = async () => {
+  const [statementOpen, setStatementOpen] = useState(false);
+  const [linkCustomerOpen, setLinkCustomerOpen] = useState(false);
+  const [pendingShare, setPendingShare] = useState<StatementDateRange | null>(null);
+
+  const runShareStatement = async (range: StatementDateRange) => {
     if (sharing) return;
     setSharing(true);
     try {
+      const safeName = supplier.name.replace(/\s+/g, '_') || 'Supplier';
       const blob = supplierStatementPdf({
         supplierName: supplier.name,
         rows: rows.map((r) => ({
@@ -2657,13 +2594,36 @@ const SupplierAccountPage: React.FC<{
           debit: r.paid || 0,
           owed: r.bal,
         })),
+        dateRange: range,
       });
-      await shareOrDownloadPdf(blob, `Statement_${supplier.name.replace(/\s+/g, '_') || 'Supplier'}.pdf`, `${supplier.name} — Statement`, 'share');
+      await shareOrDownloadPdf(
+        blob,
+        `Statement_${safeName}.pdf`,
+        `${supplier.name} — Statement`,
+        'share'
+      );
+      setStatementOpen(false);
     } catch {
       /* cancelled or failed share: nothing to do */
     } finally {
       setSharing(false);
     }
+  };
+
+  useEffect(() => {
+    if (!pendingShare || !purchasesFullyLoaded) return;
+    const range = pendingShare;
+    setPendingShare(null);
+    void runShareStatement(range);
+  }, [pendingShare, purchasesFullyLoaded, supplier.name, rows]);
+
+  const shareStatement = (range: StatementDateRange) => {
+    if (!purchasesFullyLoaded) {
+      loadAllTrade();
+      setPendingShare(range);
+      return;
+    }
+    void runShareStatement(range);
   };
 
   return (
@@ -2678,8 +2638,8 @@ const SupplierAccountPage: React.FC<{
             {(supplier.name.trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join('') || '?').toUpperCase()}
           </div>
           <div className="min-w-0 flex-1">
-            <div className="text-base font-black text-slate-900 leading-snug break-words" style={CLAMP_2_LINES}>{supplier.name}</div>
-            {supplier.phone && <div className="text-xs text-slate-500">{supplier.phone}</div>}
+            <div className="text-base sm:text-lg font-black text-slate-900 leading-snug break-words">{supplier.name}</div>
+            {supplier.phone && <div className="text-xs text-slate-500 mt-0.5 break-words">{supplier.phone}</div>}
           </div>
           {onEdit && (
             <button type="button" onClick={onEdit} aria-label="Edit supplier" className="w-9 h-9 rounded-full border border-slate-200 text-slate-600 hover:bg-slate-50 flex items-center justify-center shrink-0 cursor-pointer">
@@ -2687,7 +2647,7 @@ const SupplierAccountPage: React.FC<{
             </button>
           )}
           {showPrices && (
-            <div className="text-right shrink-0">
+            <div className="text-right shrink-0 whitespace-nowrap">
               <div className={`text-[10px] font-bold uppercase tracking-wider ${toPay > 0.009 ? 'text-amber-700' : 'text-emerald-700'}`}>
                 {toPay > 0.009 ? 'To pay' : toPay < -0.009 ? 'Refund due' : 'Settled'}
               </div>
@@ -2697,19 +2657,29 @@ const SupplierAccountPage: React.FC<{
             </div>
           )}
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           {hasPhone && (
-            <a href={`tel:${supplier.phone.replace(/\s+/g, '')}`} className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-50">
+            <a href={`tel:${supplier.phone.replace(/\s+/g, '')}`} className="flex-1 min-w-[78px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-50">
               📞 Call
             </a>
           )}
+          {canLinkCustomer && (
+            <button
+              type="button"
+              onClick={() => setLinkCustomerOpen(true)}
+              className="flex-1 min-w-[122px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 cursor-pointer active:scale-95 whitespace-nowrap"
+            >
+              <Link2 className="w-3.5 h-3.5 text-purple-600 shrink-0" />
+              <span>Also a customer</span>
+            </button>
+          )}
           {canPay && showPrices && toPay > 0.009 && (
-            <button type="button" onClick={onPay} className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer active:scale-95 whitespace-nowrap">
+            <button type="button" onClick={onPay} className="flex-1 min-w-[116px] inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer active:scale-95 whitespace-nowrap">
               ₹ Pay supplier
             </button>
           )}
           {canCreate && (
-            <button type="button" onClick={onNewPurchase} className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-700 text-white cursor-pointer active:scale-95 whitespace-nowrap">
+            <button type="button" onClick={onNewPurchase} className="flex-1 min-w-[100px] inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-700 text-white cursor-pointer active:scale-95 whitespace-nowrap">
               <Plus className="w-3.5 h-3.5" /> Purchase
             </button>
           )}
@@ -2768,522 +2738,58 @@ const SupplierAccountPage: React.FC<{
         <div className="flex justify-center pt-1">
           <button
             type="button"
-            onClick={shareStatement}
-            disabled={sharing}
+            onClick={() => setStatementOpen(true)}
+            disabled={sharing || Boolean(pendingShare)}
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold text-sky-700 bg-sky-50 hover:bg-sky-100 border border-sky-200 transition cursor-pointer active:scale-95 disabled:opacity-50"
           >
             <FileText className="w-4 h-4" />
-            <span>{sharing ? 'Creating PDF…' : 'Share statement'}</span>
+            <span>{sharing || pendingShare ? 'Creating PDF…' : 'Share statement'}</span>
           </button>
         </div>
       )}
-    </div>
-  );
-};
 
-// ---------------------------------------------------------------------------
-// Edit supplier — phone, address, GSTIN and opening balance (Cr / Db)
-// ---------------------------------------------------------------------------
-const EditSupplierSheet: React.FC<{
-  supplier: SupplierSummary;
-  onClose: () => void;
-  onSaved: () => void;
-}> = ({ supplier, onClose, onSaved }) => {
-  const { saveSupplier } = useTrade();
-  // Cr = you owe the supplier (stored negative), Db = the supplier owes you (stored positive)
-  const [obType, setObType] = useState<'cr' | 'db'>(supplier.openingDue > 0 ? 'db' : 'cr');
-  const [oldDue, setOldDue] = useState(supplier.openingDue ? String(Math.abs(supplier.openingDue)) : '');
-  const [phone, setPhone] = useState(supplier.phone || '');
-  const [address, setAddress] = useState(supplier.address || '');
-  const [gstin, setGstin] = useState(supplier.gstin || '');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+      <ShareStatementSheet
+        open={statementOpen}
+        onClose={() => {
+          setPendingShare(null);
+          setStatementOpen(false);
+        }}
+        tone="sky"
+        entryDates={rows.map((r) => r.date)}
+        busy={sharing || Boolean(pendingShare)}
+        onShare={shareStatement}
+      />
 
-  const submit = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const amt = Math.max(0, Number(oldDue) || 0);
-      await saveSupplier({
-        docId: supplier.savedId,
-        details: { name: supplier.name, phone: phone.trim(), address: address.trim(), gstin: gstin.trim() },
-        openingDue: obType === 'db' ? amt : -amt,
-      });
-      onSaved();
-      onClose();
-    } catch (e: any) {
-      setError(e?.message || 'Could not save supplier.');
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Sheet
-      open
-      onClose={onClose}
-      tone="sky"
-      icon={Pencil}
-      title="Edit supplier"
-      subtitle={supplier.name}
-      footer={
-        <PrimaryButton tone="sky" busy={busy} onClick={submit}>
-          Save
-        </PrimaryButton>
-      }
-    >
-      <Field label="Phone">
-        <input className={inputCls} inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="Optional" />
-      </Field>
-      <Field label="Address">
-        <input className={inputCls} value={address} onChange={(e) => setAddress(e.target.value)} placeholder="Address, city" />
-      </Field>
-      <Field label="GSTIN">
-        <input className={inputCls} value={gstin} onChange={(e) => setGstin(e.target.value.toUpperCase())} placeholder="Optional" />
-      </Field>
-      <OpeningBalanceField type={obType} amount={oldDue} onType={setObType} onAmount={setOldDue} />
-      <ErrorBox message={error} />
-    </Sheet>
-  );
-};
-
-// ---------------------------------------------------------------------------
-// New Purchase — full page (like New Sale). Saves, adds stock, optional paid now
-// ---------------------------------------------------------------------------
-type NPRow = { key: string; itemId: string; qty: string; rate: string };
-
-const NewPurchasePage: React.FC<{
-  lowStock: boolean;
-  initialSupplier?: PartyInfo;
-  supplierList: SupplierSummary[];
-  purchases: Purchase[];
-  showPrices: boolean;
-  onClose: () => void;
-  onSaved: (po: Purchase, warning?: string) => void;
-}> = ({ lowStock, initialSupplier, supplierList, purchases, showPrices, onClose, onSaved }) => {
-  const { items, showActionToast } = useInventory();
-  const { suppliers, createPurchase, receivePurchase, recordPurchasePayment } = useTrade();
-  const { permissions, realUserUid, realUserName } = useAuth();
-  const [payCashAccountId, setPayCashAccountId] = useState('');
-
-  const lastRate = useMemo(() => {
-    const map = new Map<string, number>();
-    const sorted = [...purchases].filter((p) => p.status !== 'cancelled').sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
-    for (const p of sorted) for (const l of p.lines) if (!map.has(l.itemId) && l.rate > 0) map.set(l.itemId, l.rate);
-    return map;
-  }, [purchases]);
-  const rateFor = (id: string) => {
-    const it = items.find((i) => i.id === id);
-    return lastRate.get(id) ?? (it?.unitCost || 0);
-  };
-
-  const [supplier, setSupplier] = useState<PartyInfo>(initialSupplier || { name: '', phone: '', gstin: '', address: '' });
-  const [showSupList, setShowSupList] = useState(false);
-  const [billNo, setBillNo] = useState('');
-  const [billDate, setBillDate] = useState(todayISODate());
-  const [notes, setNotes] = useState('');
-  const [rows, setRows] = useState<NPRow[]>(() => {
-    if (!lowStock) return [];
-    return items
-      .filter((i) => getItemQuantity(i) <= (i.minStock || 0) && i.type !== 'finished_good')
-      .map((i) => ({
-        key: rowKey(),
-        itemId: i.id,
-        qty: String(Math.max(1, round2((i.minStock || 0) * 2 - getItemQuantity(i)))),
-        rate: String(rateFor(i.id) || ''),
-      }));
-  });
-  const [adding, setAdding] = useState(false);
-  const [payOpen, setPayOpen] = useState(false);
-  const [payType, setPayType] = useState<'none' | 'full' | 'part'>('none');
-  const [payAmt, setPayAmt] = useState('');
-  const [payMode, setPayMode] = useState<string>('cash');
-  const [error, setError] = useState<string | null>(null);
-
-  const computed = rows.map((r) => {
-    const item = items.find((i) => i.id === r.itemId);
-    return { r, item, ...calcLine({ quantity: Number(r.qty) || 0, rate: Number(r.rate) || 0 }) };
-  });
-  const totals = sumLines(computed.filter((c) => c.item));
-  const total = totals.grandTotal;
-  const paidNow = payType === 'full' ? total : payType === 'part' ? Math.min(total, Number(payAmt) || 0) : 0;
-  const update = (key: string, patch: Partial<NPRow>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...patch } : r)));
-
-  const supQ = supplier.name.trim().toLowerCase();
-  const supMatches = (suppliers || [])
-    .filter((s) => !supQ || s.name.toLowerCase().includes(supQ))
-    .slice(0, 8);
-  const dueFor = (name: string) => supplierList.find((s) => s.name.trim().toLowerCase() === name.trim().toLowerCase())?.balanceToPay || 0;
-  const currentDue = supplier.name.trim() ? dueFor(supplier.name) : 0;
-
-  const submit = () => {
-    setError(null);
-    if (!supplier.name.trim()) return setError('Enter the supplier name.');
-    const filled = rows.filter((r) => r.itemId);
-    if (!filled.length) return setError('Add at least one item.');
-    if (filled.some((r) => !(Number(r.qty) > 0))) return setError('Enter a quantity on every item.');
-    if (payType === 'part' && !(Number(payAmt) > 0)) return setError('Enter the amount paid now.');
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return setError('No internet connection — nothing was saved. Please try again.');
-    const lines: PurchaseLineInput[] = filled.map((r) => ({ itemId: r.itemId, quantity: Number(r.qty), rate: Number(r.rate) || 0, gstPct: 0 }));
-    const pay = paidNow;
-    const mode = payMode;
-    const date = billDate || todayISODate();
-    showActionToast('Saving…', `Purchase from ${supplier.name.trim()}`, 'saving');
-    onClose();
-    createPurchase({ supplier, lines, notes })
-      .then(async (po) => {
-        let stockMsg = 'Stock added';
-        if (permissions.canReceivePurchase) {
-          try {
-            await receivePurchase(po.id, {
-              lines: po.lines.map((l) => ({ itemId: l.itemId, quantity: l.quantity })),
-              billNumber: billNo.trim() || undefined,
-              billDate: date,
-            });
-          } catch (e: any) {
-            stockMsg = 'Stock NOT added — open the bill and tap Receive';
-          }
-        } else {
-          stockMsg = 'Your role cannot add stock';
-        }
-        if (pay > 0.009 && permissions.canRecordPurchasePayments) {
-          try {
-            const linkId = newId();
-            await recordPurchasePayment(po.id, { amount: round2(pay), date, mode: mode as any, note: 'Paid at purchase', groupId: linkId });
-            if (payCashAccountId) {
-              const msg = await mirrorPaymentsToCashBank({ uid: realUserUid, name: realUserName || 'User' }, [
-                { accountId: payCashAccountId, date, kind: 'out', amount: round2(pay), title: supplier.name.trim() || 'Supplier', note: po.poNumber, linkType: 'supplier_payment', linkId },
-              ]);
-              if (msg) showActionToast('Saved, but not added to Cash & Bank', msg, 'error');
-            }
-          } catch (e: any) {
-            showActionToast('Payment not saved', e?.message || 'Add it from the supplier page.', 'error');
-          }
-        }
-        onSaved(po, stockMsg === 'Stock added' ? undefined : stockMsg);
-      })
-      .catch((e: any) => showActionToast('Could not save purchase', e?.message || 'The purchase could not be saved.', 'error'));
-  };
-
-  return (
-    <div className="max-w-3xl mx-auto pb-40 space-y-3">
-      <div className="flex items-center gap-2">
-        <button type="button" onClick={onClose} className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-600 hover:text-sky-700 cursor-pointer py-1">
-          <ChevronRight className="w-4 h-4 rotate-180" />
-          <span>Cancel</span>
-        </button>
-        <div className="flex-1 text-center font-black text-slate-900">{lowStock ? 'New Purchase (Low stock)' : 'New Purchase'}</div>
-        <div className="w-16" />
-      </div>
-
-      <div className="bg-white rounded-2xl border border-slate-200 p-3 space-y-2 shadow-2xs">
-        <Field label="Supplier *">
-          <div className="relative">
-            <input
-              className={inputCls}
-              value={supplier.name}
-              placeholder="Search or type supplier name"
-              onFocus={() => setShowSupList(true)}
-              onBlur={() => setTimeout(() => setShowSupList(false), 150)}
-              onChange={(e) => {
-                setSupplier({ ...supplier, name: e.target.value });
-                setShowSupList(true);
-                setError(null);
-              }}
-            />
-            {showSupList && supMatches.length > 0 && (
-              <div className="absolute left-0 right-0 mt-1 bg-white rounded-xl shadow-xl border border-slate-200 z-30 max-h-56 overflow-y-auto divide-y divide-slate-100">
-                {supMatches.map((s) => {
-                  const due = dueFor(s.name);
-                  return (
-                    <button
-                      key={s.key}
-                      type="button"
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => {
-                        setSupplier({ name: s.name, phone: s.phone || '', gstin: s.gstin || '', address: s.address || '' });
-                        setShowSupList(false);
-                      }}
-                      className="w-full text-left px-3 py-2.5 flex items-center gap-2 hover:bg-slate-50 cursor-pointer"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="text-sm font-bold text-slate-800 truncate">{s.name}</div>
-                        {s.phone && <div className="text-[10px] text-slate-400">{s.phone}</div>}
-                      </div>
-                      {showPrices && due > 0.009 && <span className="text-[11px] font-bold text-amber-700 shrink-0">To pay {formatINR(due, false)}</span>}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </Field>
-        {showPrices && currentDue > 0.009 && (
-          <div className="text-[11px] font-semibold text-amber-700">Already to pay: {formatINR(currentDue, false)}</div>
-        )}
-        <div className="grid grid-cols-2 gap-2">
-          <Field label="Phone">
-            <input className={inputCls} inputMode="tel" value={supplier.phone || ''} onChange={(e) => setSupplier({ ...supplier, phone: e.target.value })} placeholder="Optional" />
-          </Field>
-          <Field label="Supplier bill no.">
-            <input className={inputCls} value={billNo} onChange={(e) => setBillNo(e.target.value)} placeholder="Optional" />
-          </Field>
-        </div>
-        <Field label="Bill date">
-          <input className={inputCls} type="date" value={billDate} onChange={(e) => setBillDate(e.target.value)} />
-        </Field>
-      </div>
-
-      <div className="flex items-center justify-between px-1">
-        <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Items ({rows.length})</div>
-        <button type="button" onClick={() => setAdding(true)} className="inline-flex items-center gap-1.5 text-xs font-bold text-sky-700 cursor-pointer py-1">
-          <Search className="w-4 h-4" />
-          <span>Add item</span>
-        </button>
-      </div>
-
-      {rows.length === 0 ? (
-        <button
-          type="button"
-          onClick={() => setAdding(true)}
-          className="w-full bg-white rounded-2xl border border-dashed border-slate-300 p-6 text-center text-sm text-slate-500 cursor-pointer hover:bg-slate-50"
-        >
-          Tap to add items
-        </button>
-      ) : (
-        <div className="bg-white rounded-2xl border border-slate-200 divide-y divide-slate-100 shadow-2xs">
-          <div className="grid grid-cols-3 gap-2 px-3 py-2 bg-slate-50 rounded-t-2xl text-[10px] font-bold uppercase tracking-wider text-slate-500">
-            <div>Qty</div>
-            <div>Rate</div>
-            <div className="text-right">Amount</div>
-          </div>
-          {computed.map(({ r, item, amount }) => (
-            <div key={r.key} className="p-3">
-              <div className="flex items-start gap-2">
-                <div className="min-w-0 flex-1">
-                  <div className="text-sm font-bold text-slate-900 truncate">{item?.name || 'Item'}</div>
-                  {item && (
-                    <div className="text-[11px] text-slate-400">
-                      Stock {getItemQuantity(item)} {item.unit}
-                      {getItemQuantity(item) <= (item.minStock || 0) ? ' · ⚠ low' : ''}
-                    </div>
-                  )}
-                </div>
-                <button type="button" onClick={() => setRows((rs) => rs.filter((x) => x.key !== r.key))} className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer" aria-label="Remove item">
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-              <div className="grid grid-cols-3 gap-2 mt-2 items-center">
-                <div className="relative">
-                  <input className={inputCls + ' pr-9'} type="number" inputMode="decimal" min="0" step="any" value={r.qty} placeholder="0" onChange={(e) => update(r.key, { qty: e.target.value })} />
-                  <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-slate-400">{item?.unit}</span>
-                </div>
-                <input className={inputCls} type="number" inputMode="decimal" min="0" step="any" value={r.rate} placeholder="₹" onChange={(e) => update(r.key, { rate: e.target.value })} />
-                <div className="text-right font-mono font-bold text-sm tabular-nums text-slate-900">{formatINR(amount, false)}</div>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-
-      <Field label="Notes">
-        <input className={inputCls} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Optional" />
-      </Field>
-      <ErrorBox message={error} />
-
-      <div className="fixed left-0 right-0 lg:left-64 bottom-0 z-30 bg-white border-t border-slate-200 shadow-[0_-6px_16px_rgba(0,0,0,0.06)]" style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
-        <div className="max-w-3xl mx-auto px-4 pt-2 pb-3">
-          <div className="flex justify-between text-xs text-slate-500">
-            <span>{rows.length} item{rows.length === 1 ? '' : 's'}</span>
-            {permissions.canRecordPurchasePayments && (
-              <button type="button" onClick={() => setPayOpen(true)} className="font-semibold text-slate-600 cursor-pointer">
-                Paid now: <b className="text-emerald-700">{formatINR(paidNow, false)}</b> ▸
-              </button>
-            )}
-          </div>
-          <div className="flex items-center gap-3 mt-1">
-            <div>
-              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Bill total</div>
-              <div className="text-xl font-black font-mono tabular-nums text-slate-900">{formatINR(total, false)}</div>
-            </div>
-            <button type="button" onClick={submit} className="ml-auto px-6 py-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-black text-sm cursor-pointer active:scale-95">
-              Save purchase
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {adding && (
-        <PurchaseItemPicker
-          exclude={rows.map((r) => r.itemId)}
-          rateFor={rateFor}
-          lastRate={lastRate}
-          onClose={() => setAdding(false)}
-          onPick={(id) => setRows((rs) => [...rs, { key: rowKey(), itemId: id, qty: '', rate: String(rateFor(id) || '') }])}
+      {linkCustomerOpen && (
+        <LinkAccountSheet
+          title="Also a customer"
+          source={{
+            role: 'supplier',
+            accountId: getSupplierAccountId(supplier),
+            altKey: supplier.key,
+            name: supplier.name,
+          }}
+          allowedRoles={['customer']}
+          allAccounts={allAccounts}
+          links={partyLinks}
+          tone="sky"
+          onClose={() => setLinkCustomerOpen(false)}
+          onLink={async (target) => {
+            await linkAccounts(
+              {
+                role: 'supplier',
+                accountId: getSupplierAccountId(supplier),
+                altKey: supplier.key,
+                name: supplier.name,
+              },
+              target
+            );
+            showActionToast('Accounts linked', `${supplier.name} · ${target.name}`, 'success');
+          }}
         />
       )}
-
-      {payOpen && (
-        <Sheet
-          open
-          onClose={() => setPayOpen(false)}
-          tone="emerald"
-          icon={Wallet}
-          title="Paid now"
-          subtitle={`Bill total ${formatINR(total, false)}`}
-          footer={
-            <PrimaryButton tone="emerald" onClick={() => setPayOpen(false)}>
-              Done
-            </PrimaryButton>
-          }
-        >
-          <div className="grid grid-cols-3 gap-1.5">
-            {(
-              [
-                ['none', 'Not paid'],
-                ['full', 'Full'],
-                ['part', 'Part'],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setPayType(id)}
-                className={`py-2.5 rounded-lg text-xs font-bold border cursor-pointer ${payType === id ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600 border-slate-200'}`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          {payType === 'part' && (
-            <Field label="Amount (₹)">
-              <input className={inputCls} type="number" inputMode="decimal" min="0" step="any" value={payAmt} onChange={(e) => setPayAmt(e.target.value)} autoFocus />
-            </Field>
-          )}
-          {payType !== 'none' && (
-            <Field label="Paid by">
-              <div className="grid grid-cols-4 gap-1.5">
-                {[
-                  ['cash', 'Cash'],
-                  ['upi', 'UPI'],
-                  ['bank', 'Bank'],
-                  ['cheque', 'Cheque'],
-                ].map(([id, label]) => (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => setPayMode(id)}
-                    className={`py-2 rounded-lg text-xs font-bold border cursor-pointer ${payMode === id ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600 border-slate-200'}`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </Field>
-          )}
-          {payType !== 'none' && (
-            <CashAccountSelect mode={payMode} value={payCashAccountId} onChange={setPayCashAccountId} label="Paid from (Cash & Bank)" />
-          )}
-          {payType !== 'none' && total - paidNow > 0.009 && (
-            <InfoBox>
-              Remaining <b>{formatINR(total - paidNow, false)}</b> goes to {supplier.name.trim() || 'the supplier'}'s account (to pay).
-            </InfoBox>
-          )}
-        </Sheet>
-      )}
     </div>
   );
 };
 
-const PurchaseItemPicker: React.FC<{
-  exclude: string[];
-  rateFor: (id: string) => number;
-  lastRate: Map<string, number>;
-  onClose: () => void;
-  onPick: (id: string) => void;
-}> = ({ exclude, rateFor, lastRate, onClose, onPick }) => {
-  const { items } = useInventory();
-  const [q, setQ] = useState('');
-  const [filter, setFilter] = useState<'all' | 'raw' | 'low'>('all');
-  const [added, setAdded] = useState<string[]>([]);
-  const list = items
-    .filter((i) => {
-      if (filter === 'raw' && i.type !== 'raw_material') return false;
-      if (filter === 'low' && !(getItemQuantity(i) <= (i.minStock || 0))) return false;
-      const s = q.trim().toLowerCase();
-      return !s || i.name.toLowerCase().includes(s) || (i.sku || '').toLowerCase().includes(s);
-    })
-    .sort((a, b) => (a.type === 'raw_material' ? 0 : 1) - (b.type === 'raw_material' ? 0 : 1) || a.name.localeCompare(b.name))
-    .slice(0, 60);
-  return (
-    <Sheet
-      open
-      onClose={onClose}
-      tone="sky"
-      icon={Search}
-      title="Add item"
-      footer={
-        <PrimaryButton tone="indigo" onClick={onClose}>
-          Done{added.length ? ` (${added.length} added)` : ''}
-        </PrimaryButton>
-      }
-    >
-      <div className="relative">
-        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-        <input className={inputCls + ' pl-9'} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search items…" autoFocus />
-      </div>
-      <div className="flex gap-1.5">
-        {(
-          [
-            ['all', 'All'],
-            ['raw', 'Raw Material'],
-            ['low', '⚠ Low stock'],
-          ] as const
-        ).map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            onClick={() => setFilter(id)}
-            className={`px-3 py-1.5 rounded-full text-[11px] font-bold border cursor-pointer ${filter === id ? 'bg-slate-900 text-white border-slate-900' : id === 'low' ? 'bg-white text-rose-700 border-rose-200' : 'bg-white text-slate-600 border-slate-300'}`}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-      <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl max-h-[50vh] overflow-y-auto">
-        {list.length === 0 ? (
-          <div className="p-4 text-center text-xs text-slate-400">No items found.</div>
-        ) : (
-          list.map((i) => {
-            const isAdded = exclude.includes(i.id) || added.includes(i.id);
-            const low = getItemQuantity(i) <= (i.minStock || 0);
-            const lr = lastRate.get(i.id);
-            return (
-              <button
-                key={i.id}
-                type="button"
-                disabled={isAdded}
-                onClick={() => {
-                  onPick(i.id);
-                  setAdded((a) => [...a, i.id]);
-                }}
-                className="w-full text-left px-3 py-2.5 flex items-center gap-2 hover:bg-slate-50 cursor-pointer disabled:cursor-default"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="text-sm font-bold text-slate-800 truncate">{i.name}</div>
-                  <div className="text-[10px] text-slate-400 truncate">
-                    {i.category ? `${i.category} · ` : ''}Stock {getItemQuantity(i)} {i.unit}
-                    {low ? ' · ⚠ low' : ''}
-                  </div>
-                </div>
-                <div className="text-right shrink-0">
-                  <div className="text-[11px] text-slate-500">{lr !== undefined ? `₹${lr} last` : rateFor(i.id) ? `₹${rateFor(i.id)}` : ''}</div>
-                  <div className={`text-[11px] font-bold ${isAdded ? 'text-slate-400' : 'text-sky-700'}`}>{isAdded ? '✓ Added' : '＋ Add'}</div>
-                </div>
-              </button>
-            );
-          })
-        )}
-      </div>
-    </Sheet>
-  );
-};
+
