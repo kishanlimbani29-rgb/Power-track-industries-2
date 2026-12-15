@@ -2,7 +2,7 @@
 // WhatsApp share text, and PDF generator for the Rides feature.
 
 import { Timestamp } from 'firebase/firestore';
-import { DriverPayment, DriverPaymentMode, Ride, RideStop } from '../types/inventory';
+import { DriverPayment, DriverPaymentMode, Ride, RideDaysBack, RideStop } from '../types/inventory';
 import { PdfDoc, pdfMoney, textWidth } from './tradePdf';
 
 const IST_TZ = 'Asia/Kolkata';
@@ -23,6 +23,25 @@ const MONTH_LONG = [
   'November',
   'December',
 ];
+
+const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const WEEKDAY_LONG = [
+  'Sunday',
+  'Monday',
+  'Tuesday',
+  'Wednesday',
+  'Thursday',
+  'Friday',
+  'Saturday',
+];
+
+export const DEFAULT_DRIVER_DAYS_BACK: RideDaysBack = 2;
+export const RIDE_DAYS_BACK_OPTIONS: RideDaysBack[] = [1, 2, 3, 7];
+
+export function normalizeRideDaysBack(val: any): RideDaysBack {
+  if (val === 1 || val === 2 || val === 3 || val === 7) return val;
+  return DEFAULT_DRIVER_DAYS_BACK;
+}
 
 const pad2 = (n: number) => String(n).padStart(2, '0');
 
@@ -60,6 +79,51 @@ export function istYesterdayISO(now: Date = new Date()): string {
 
 export function istDayBeforeYesterdayISO(now: Date = new Date()): string {
   return shiftDateISO(istTodayISO(now), -2);
+}
+
+/** Oldest calendar date (YYYY-MM-DD) a driver is allowed to pick for driverDaysBack (1=today, 2=yesterday, ...). */
+export function driverWindowStartISO(daysBack: RideDaysBack, now: Date = new Date()): string {
+  const days = normalizeRideDaysBack(daysBack);
+  return shiftDateISO(istTodayISO(now), -(days - 1));
+}
+
+/** Day before the oldest allowed date (YYYY-MM-DD), used for the lock notice. */
+export function driverWindowCutoffISO(daysBack: RideDaysBack, now: Date = new Date()): string {
+  const days = normalizeRideDaysBack(daysBack);
+  return shiftDateISO(istTodayISO(now), -days);
+}
+
+/** True when yyyyMmDd falls inside [today - (daysBack - 1), today] in India time. */
+export function isDateInDriverWindow(
+  yyyyMmDd: string,
+  daysBack: RideDaysBack,
+  now: Date = new Date()
+): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(yyyyMmDd)) return false;
+  const today = istTodayISO(now);
+  const start = driverWindowStartISO(daysBack, now);
+  return yyyyMmDd >= start && yyyyMmDd <= today;
+}
+
+/** Ordered list of selectable date buttons for the driver's Add/Edit ride screen. */
+export function driverAllowedDateOptions(
+  daysBack: RideDaysBack,
+  now: Date = new Date()
+): { iso: string; label: string; subLabel: string }[] {
+  const days = normalizeRideDaysBack(daysBack);
+  const today = istTodayISO(now);
+  const out: { iso: string; label: string; subLabel: string }[] = [];
+  for (let i = 0; i < days; i += 1) {
+    const iso = shiftDateISO(today, -i);
+    if (i === 0) {
+      out.push({ iso, label: 'Today', subLabel: fmtDayMon(iso) });
+    } else if (i === 1) {
+      out.push({ iso, label: 'Yesterday', subLabel: fmtDayMon(iso) });
+    } else {
+      out.push({ iso, label: fmtDayMon(iso), subLabel: fmtWeekdayShort(iso) });
+    }
+  }
+  return out;
 }
 
 /** Current month in India time ("YYYY-MM"). */
@@ -129,6 +193,28 @@ export function fmtDayMonYear(yyyyMmDd?: string): string {
   if (!yyyyMmDd || !/^\d{4}-\d{2}-\d{2}$/.test(yyyyMmDd)) return yyyyMmDd || '';
   const [y, m, d] = yyyyMmDd.split('-').map(Number);
   return `${d} ${MONTH_SHORT[(m || 1) - 1] || ''} ${y}`;
+}
+
+/** "Sun" */
+export function fmtWeekdayShort(yyyyMmDd?: string): string {
+  if (!yyyyMmDd || !/^\d{4}-\d{2}-\d{2}$/.test(yyyyMmDd)) return '';
+  const [y, m, d] = yyyyMmDd.split('-').map(Number);
+  const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+  return WEEKDAY_SHORT[dow] || '';
+}
+
+/** "Sun, 13 Dec" */
+export function fmtWeekdayDayMon(yyyyMmDd?: string): string {
+  if (!yyyyMmDd || !/^\d{4}-\d{2}-\d{2}$/.test(yyyyMmDd)) return yyyyMmDd || '';
+  return `${fmtWeekdayShort(yyyyMmDd)}, ${fmtDayMon(yyyyMmDd)}`;
+}
+
+/** "Monday, 14 December 2026" */
+export function fmtWeekdayFullDate(yyyyMmDd?: string): string {
+  if (!yyyyMmDd || !/^\d{4}-\d{2}-\d{2}$/.test(yyyyMmDd)) return yyyyMmDd || '';
+  const [y, m, d] = yyyyMmDd.split('-').map(Number);
+  const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+  return `${WEEKDAY_LONG[dow] || ''}, ${d} ${MONTH_LONG[(m || 1) - 1] || ''} ${y}`;
 }
 
 /** "Nov" */

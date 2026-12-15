@@ -9,7 +9,6 @@ import {
   Phone,
   Plus,
   Trash2,
-  Unlink,
   Wallet,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
@@ -74,7 +73,6 @@ import {
 } from './mergedPartyLedger';
 import { NewSalePage } from './NewSalePage';
 import {
-  canUnlinkPartyRoles,
   findUnifiedPartyForAccount,
   PARTY_ROLE_LABELS,
   PartyRole,
@@ -159,7 +157,6 @@ export const MergedPartyPage: React.FC<MergedPartyPageProps> = ({
     loaded: unifiedLoaded,
     visibility,
     raw,
-    unlinkParty,
   } = useUnifiedParties();
 
   // Resolve live party from Firestore-backed unified directory so edits/payments refresh immediately
@@ -217,9 +214,6 @@ export const MergedPartyPage: React.FC<MergedPartyPageProps> = ({
   const [editChooserOpen, setEditChooserOpen] = useState(false);
   const [editCustomerOpen, setEditCustomerOpen] = useState(false);
   const [editSupplierOpen, setEditSupplierOpen] = useState(false);
-  const [unlinkConfirmOpen, setUnlinkConfirmOpen] = useState(false);
-  const [unlinking, setUnlinking] = useState(false);
-  const [unlinkError, setUnlinkError] = useState<string | null>(null);
 
   const [detailSaleId, setDetailSaleId] = useState<string | null>(null);
   const [detailSaleReturn, setDetailSaleReturn] = useState<SalesReturn | null>(null);
@@ -591,11 +585,8 @@ export const MergedPartyPage: React.FC<MergedPartyPageProps> = ({
       ? 'text-amber-700 dark:text-amber-400'
       : 'text-slate-700 dark:text-slate-300';
 
-  const canUnlink = Boolean(
-    liveParty.linkId && canUnlinkPartyRoles(liveParty.roles, role, permissions)
-  );
   const hasPrimaryGrid = canReceivePayment || canPaySupplier || canNewSale || canNewPurchase;
-  const hasSecondaryActions = hasPhone || canEditAny || showRemind || showPayDriver || canUnlink;
+  const hasSecondaryActions = hasPhone || canEditAny || showRemind || showPayDriver;
 
   return (
     <div className="space-y-4 max-w-5xl mx-auto pb-14">
@@ -752,23 +743,8 @@ export const MergedPartyPage: React.FC<MergedPartyPageProps> = ({
                           <span>Pay driver</span>
                         </button>
                       )}
-
-                      {canUnlink && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setUnlinkError(null);
-                            setUnlinkConfirmOpen(true);
-                          }}
-                          className="inline-flex flex-1 min-w-[82px] min-h-[38px] items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition active:scale-95 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 dark:hover:bg-rose-950/40 dark:hover:text-rose-300 dark:hover:border-rose-800 cursor-pointer"
-                        >
-                          <Unlink className="w-3.5 h-3.5 shrink-0" />
-                          <span>Unlink</span>
-                        </button>
-                      )}
                     </div>
                   )}
-                  {unlinkError && <ErrorBox message={unlinkError} />}
                 </div>
               )}
 
@@ -1614,35 +1590,6 @@ export const MergedPartyPage: React.FC<MergedPartyPageProps> = ({
           });
           setRemovingSupPayment(null);
           showActionToast('Payment removed', target.purchase.poNumber, 'success');
-        }}
-      />
-
-      {/* Unlink Accounts Confirmation */}
-      <ConfirmDialog
-        open={unlinkConfirmOpen}
-        title={`Unlink ${liveParty.name}?`}
-        message="These accounts will be shown separately again. No bills, payments or balances will be deleted."
-        confirmLabel={unlinking ? 'Unlinking…' : 'Unlink'}
-        onCancel={() => {
-          if (!unlinking) setUnlinkConfirmOpen(false);
-        }}
-        onConfirm={async () => {
-          if (!liveParty.linkId || unlinking) return;
-          setUnlinking(true);
-          setUnlinkError(null);
-          try {
-            await unlinkParty(liveParty.linkId);
-            setUnlinkConfirmOpen(false);
-            showActionToast('Accounts unlinked', liveParty.name, 'success');
-            if (backLabel === 'New sale' || backLabel === 'New purchase') {
-              onBack();
-            }
-          } catch (e: any) {
-            setUnlinkConfirmOpen(false);
-            setUnlinkError(e?.message || 'Could not unlink accounts.');
-          } finally {
-            setUnlinking(false);
-          }
         }}
       />
     </div>

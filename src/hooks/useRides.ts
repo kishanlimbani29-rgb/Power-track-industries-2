@@ -11,6 +11,7 @@ import {
   onSnapshot,
   query,
   serverTimestamp,
+  setDoc,
   updateDoc,
   where,
 } from 'firebase/firestore';
@@ -20,14 +21,19 @@ import {
   DriverPaymentMode,
   DriverPaymentType,
   Ride,
+  RideDaysBack,
   RideStop,
   RideTransport,
 } from '../types/inventory';
 import {
   computeDriverDue,
+  DEFAULT_DRIVER_DAYS_BACK,
+  driverWindowStartISO,
+  fmtDayMon,
+  isDateInDriverWindow,
   istMidnightTimestamp,
   istTodayISO,
-  istYesterdayISO,
+  normalizeRideDaysBack,
   tsToMillis,
 } from '../utils/ridesUtils';
 
@@ -61,6 +67,7 @@ export interface OwnerRidesState {
   rides: Ride[];
   transports: RideTransport[];
   payments: DriverPayment[];
+  driverDaysBack: RideDaysBack;
   loaded: boolean;
   error: string | null;
 }
@@ -69,6 +76,7 @@ const EMPTY_OWNER_STATE: OwnerRidesState = {
   rides: [],
   transports: [],
   payments: [],
+  driverDaysBack: DEFAULT_DRIVER_DAYS_BACK,
   loaded: true,
   error: null,
 };
@@ -78,6 +86,7 @@ const ownerStore = {
     rides: [],
     transports: [],
     payments: [],
+    driverDaysBack: DEFAULT_DRIVER_DAYS_BACK,
     loaded: false,
     error: null,
   } as OwnerRidesState,
@@ -158,7 +167,19 @@ function retainOwnerRides() {
     handleErr('driver payments')
   );
 
-  ownerStore.unsubs = [u1, u2, u3];
+  const u4 = onSnapshot(
+    doc(db, 'ride_settings', 'config'),
+    (snap) => {
+      const driverDaysBack = snap.exists()
+        ? normalizeRideDaysBack(snap.data()?.driverDaysBack)
+        : DEFAULT_DRIVER_DAYS_BACK;
+      ownerStore.state = { ...ownerStore.state, driverDaysBack };
+      emitOwner();
+    },
+    (err) => console.warn('ride_settings listener error:', err?.message || err)
+  );
+
+  ownerStore.unsubs = [u1, u2, u3, u4];
 }
 
 function releaseOwnerRides() {
@@ -172,6 +193,7 @@ function releaseOwnerRides() {
     rides: [],
     transports: [],
     payments: [],
+    driverDaysBack: DEFAULT_DRIVER_DAYS_BACK,
     loaded: false,
     error: null,
   };
@@ -222,6 +244,7 @@ export interface DriverRidesState {
   rides: Ride[];
   transports: RideTransport[];
   payments: DriverPayment[];
+  driverDaysBack: RideDaysBack;
   loaded: boolean;
   error: string | null;
 }
@@ -230,6 +253,7 @@ export function useDriverRides(driverUid: string | null | undefined, enabled: bo
   const [rides, setRides] = useState<Ride[]>([]);
   const [transports, setTransports] = useState<RideTransport[]>([]);
   const [payments, setPayments] = useState<DriverPayment[]>([]);
+  const [driverDaysBack, setDriverDaysBack] = useState<RideDaysBack>(DEFAULT_DRIVER_DAYS_BACK);
   const [ridesLoaded, setRidesLoaded] = useState(false);
   const [paymentsLoaded, setPaymentsLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -239,6 +263,7 @@ export function useDriverRides(driverUid: string | null | undefined, enabled: bo
       setRides([]);
       setPayments([]);
       setTransports([]);
+      setDriverDaysBack(DEFAULT_DRIVER_DAYS_BACK);
       setRidesLoaded(true);
       setPaymentsLoaded(true);
       setError(null);
@@ -295,10 +320,25 @@ export function useDriverRides(driverUid: string | null | undefined, enabled: bo
       }
     );
 
+    const uSettings = onSnapshot(
+      doc(db, 'ride_settings', 'config'),
+      (snap) => {
+        setDriverDaysBack(
+          snap.exists()
+            ? normalizeRideDaysBack(snap.data()?.driverDaysBack)
+            : DEFAULT_DRIVER_DAYS_BACK
+        );
+      },
+      (err) => {
+        console.warn('ride_settings listener error:', err?.message || err);
+      }
+    );
+
     return () => {
       uRides();
       uPayments();
       uTransports();
+      uSettings();
     };
   }, [driverUid, enabled]);
 
@@ -306,6 +346,7 @@ export function useDriverRides(driverUid: string | null | undefined, enabled: bo
     rides,
     transports,
     payments,
+    driverDaysBack,
     loaded: ridesLoaded && paymentsLoaded,
     error,
   };
@@ -371,31 +412,45 @@ export async function createOrReuseRideTransport(
   }
 }
 
+export async function saveRideSettings(
+  driverDaysBack: RideDaysBack,
+  actor: RidesActor
+): Promise<void> {
+  assertOnline();
+  const days = normalizeRideDaysBack(driverDaysBack);
+  try {
+    await setDoc(doc(db, 'ride_settings', 'config'), {
+      driverDaysBack: days,
+      updatedByUid: actor.uid,
+      updatedByName: actor.name.trim() || 'Owner',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err: any) {
+    throw new Error(friendlyRidesError(err, 'Could not save ride settings.'));
+  }
+}
+
 export interface CreateRideInput {
   driverUid: string;
   driverName: string;
-  rideDate: string; // YYYY-MM-DD (IST today or yesterday)
+  rideDate: string; // YYYY-MM-DD (IST)
   stops: RideStop[];
   charge: number; // whole rupees > 0
   addedByUid: string;
   addedByName: string;
 }
 
-export async function createDriverRide(input: CreateRideInput): Promise<string> {
-  assertOnline();
-  const today = istTodayISO();
-  const yesterday = istYesterdayISO();
-  if (input.rideDate !== today && input.rideDate !== yesterday) {
-    throw new Error('Only rides from today or yesterday can be added here.');
-  }
-
-  if (!Array.isArray(input.stops) || input.stops.length === 0) {
+function validateStopsAndCharge(
+  stops: RideStop[],
+  rawCharge: number
+): { cleanStops: RideStop[]; totalParcels: number; charge: number } {
+  if (!Array.isArray(stops) || stops.length === 0) {
     throw new Error('Add at least one transport.');
   }
 
   const seenIds = new Set<string>();
   const cleanStops: RideStop[] = [];
-  for (const s of input.stops) {
+  for (const s of stops) {
     if (!s.transportId || !s.transportName.trim()) {
       throw new Error('Choose a transport on every row.');
     }
@@ -414,12 +469,26 @@ export async function createDriverRide(input: CreateRideInput): Promise<string> 
     });
   }
 
-  const charge = Math.floor(Number(input.charge));
+  const charge = Math.floor(Number(rawCharge));
   if (!Number.isFinite(charge) || charge <= 0) {
     throw new Error('Enter a ride charge more than ₹0.');
   }
 
   const totalParcels = cleanStops.reduce((sum, s) => sum + s.parcels, 0);
+  return { cleanStops, totalParcels, charge };
+}
+
+export async function createDriverRide(
+  input: CreateRideInput,
+  driverDaysBack: RideDaysBack = DEFAULT_DRIVER_DAYS_BACK
+): Promise<string> {
+  assertOnline();
+  const days = normalizeRideDaysBack(driverDaysBack);
+  if (!isDateInDriverWindow(input.rideDate, days)) {
+    throw new Error(`Only rides from ${fmtDayMon(driverWindowStartISO(days))} to today can be added here.`);
+  }
+
+  const { cleanStops, totalParcels, charge } = validateStopsAndCharge(input.stops, input.charge);
   const month = input.rideDate.slice(0, 7);
   const rideDateTs = istMidnightTimestamp(input.rideDate);
 
@@ -437,6 +506,75 @@ export async function createDriverRide(input: CreateRideInput): Promise<string> 
       addedByUid: input.addedByUid,
       addedByName: input.addedByName.trim() || 'Driver',
       addedAt: serverTimestamp(),
+    });
+    return ref.id;
+  } catch (err: any) {
+    throw new Error(friendlyRidesError(err, 'Could not save ride.'));
+  }
+}
+
+export async function updateDriverPendingRide(
+  rideId: string,
+  input: { rideDate: string; stops: RideStop[]; charge: number },
+  driverDaysBack: RideDaysBack = DEFAULT_DRIVER_DAYS_BACK
+): Promise<void> {
+  assertOnline();
+  const days = normalizeRideDaysBack(driverDaysBack);
+  if (!isDateInDriverWindow(input.rideDate, days)) {
+    throw new Error(`Only rides from ${fmtDayMon(driverWindowStartISO(days))} to today can be saved here.`);
+  }
+
+  const { cleanStops, totalParcels, charge } = validateStopsAndCharge(input.stops, input.charge);
+  const month = input.rideDate.slice(0, 7);
+  const rideDateTs = istMidnightTimestamp(input.rideDate);
+
+  try {
+    await updateDoc(doc(db, 'rides', rideId), {
+      rideDate: input.rideDate,
+      rideDateTs,
+      month,
+      stops: cleanStops,
+      totalParcels,
+      charge,
+      editedAt: serverTimestamp(),
+    });
+  } catch (err: any) {
+    throw new Error(friendlyRidesError(err, 'Could not update ride.'));
+  }
+}
+
+export async function createOwnerRide(input: CreateRideInput): Promise<string> {
+  assertOnline();
+  if (!input.driverUid) {
+    throw new Error('Choose a driver.');
+  }
+  const today = istTodayISO();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.rideDate) || input.rideDate > today) {
+    throw new Error('Choose today or an earlier date.');
+  }
+
+  const { cleanStops, totalParcels, charge } = validateStopsAndCharge(input.stops, input.charge);
+  const month = input.rideDate.slice(0, 7);
+  const rideDateTs = istMidnightTimestamp(input.rideDate);
+  const actorName = input.addedByName.trim() || 'Owner';
+
+  try {
+    const ref = await addDoc(collection(db, 'rides'), {
+      driverUid: input.driverUid,
+      driverName: input.driverName.trim() || 'Driver',
+      rideDate: input.rideDate,
+      rideDateTs,
+      month,
+      stops: cleanStops,
+      totalParcels,
+      charge,
+      status: 'approved',
+      addedByUid: input.addedByUid,
+      addedByName: actorName,
+      addedAt: serverTimestamp(),
+      decidedByUid: input.addedByUid,
+      decidedByName: actorName,
+      decidedAt: serverTimestamp(),
     });
     return ref.id;
   } catch (err: any) {

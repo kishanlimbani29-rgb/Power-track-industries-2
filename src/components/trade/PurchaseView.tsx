@@ -29,9 +29,11 @@ import { CashAccountSelect } from '../cashbank/CashAccountSelect';
 import { useInventory } from '../../context/InventoryContext';
 import { useTrade, PurchaseLineInput } from '../../context/TradeContext';
 import { buildSupplierSummaries, SupplierSummary } from './supplierKhata';
+import { getCustomerKey } from './customerKhata';
 import { MakePaymentsPage } from './MakePaymentsPage';
 import { useUnifiedParties } from '../../hooks/useUnifiedParties';
 import {
+  canCreatePartyRole,
   canLinkRolePair,
   findCrossRoleNameConflict,
   findMatchingUnifiedParty,
@@ -2467,7 +2469,7 @@ const SupplierAccountPage: React.FC<{
 }> = ({ supplier, purchases, returns, showPrices, canPay, canCreate, onBack, onOpenBill, onPay, onNewPurchase, onEdit }) => {
   const { role, permissions } = useAuth();
   const { showActionToast } = useInventory();
-  const { loadAllTrade, purchasesFullyLoaded } = useTrade();
+  const { loadAllTrade, purchasesFullyLoaded, createCustomer } = useTrade();
   useEffect(() => {
     loadAllTrade();
   }, [loadAllTrade]);
@@ -2773,6 +2775,39 @@ const SupplierAccountPage: React.FC<{
           allAccounts={allAccounts}
           links={partyLinks}
           tone="sky"
+          createActions={
+            canLinkCustomer && canCreatePartyRole('customer', role, permissions)
+              ? [
+                  {
+                    role: 'customer',
+                    label: `Add ${supplier.name} as a customer`,
+                    onCreateAndLink: async () => {
+                      const cust = await createCustomer({
+                        name: supplier.name,
+                        phone: supplier.phone,
+                        address: supplier.address,
+                        gstin: supplier.gstin,
+                      });
+                      await linkAccounts(
+                        {
+                          role: 'supplier',
+                          accountId: getSupplierAccountId(supplier),
+                          altKey: supplier.key,
+                          name: supplier.name,
+                        },
+                        {
+                          role: 'customer',
+                          accountId: cust.id,
+                          altKey: getCustomerKey(cust),
+                          name: cust.name,
+                        }
+                      );
+                      showActionToast('Customer added', supplier.name, 'success');
+                    },
+                  },
+                ]
+              : []
+          }
           onClose={() => setLinkCustomerOpen(false)}
           onLink={async (target) => {
             await linkAccounts(

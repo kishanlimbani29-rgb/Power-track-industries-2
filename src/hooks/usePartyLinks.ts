@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
   collection,
-  deleteDoc,
   doc,
   onSnapshot,
   writeBatch,
@@ -274,21 +273,5 @@ export async function linkPartyAccounts(
       throw new Error('Could not save link. Firestore rules for party_links are not enabled yet.');
     }
     throw new Error(msg || 'Could not link accounts.');
-  }
-}
-
-export async function unlinkPartyGroup(linkId: string): Promise<void> {
-  if (!linkId) return;
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    throw new Error('No internet connection — nothing was saved.');
-  }
-  try {
-    await deleteDoc(doc(db, PARTY_LINKS_COLLECTION, linkId));
-  } catch (err: any) {
-    const msg = String(err?.message || '');
-    if (/permission|insufficient/i.test(msg)) {
-      throw new Error('Could not unlink. Firestore rules for party_links are not enabled yet.');
-    }
-    throw new Error(msg || 'Could not unlink accounts.');
   }
 }

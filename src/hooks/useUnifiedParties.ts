@@ -24,7 +24,6 @@ import { computeStaffToPay, useStaffDirectory } from './useStaffData';
 import {
   linkPartyAccounts,
   migrateLegacyPartyLinksIfNeeded,
-  unlinkPartyGroup,
   usePartyLinks,
 } from './usePartyLinks';
 
@@ -47,7 +46,6 @@ export interface UnifiedPartiesResult {
   loaded: boolean;
   visibility: UnifiedPartyVisibility;
   linkAccounts: (memberA: PartyLinkMember, memberB: PartyLinkMember) => Promise<string>;
-  unlinkParty: (linkId: string) => Promise<void>;
   raw: {
     purchases: Purchase[];
     purchaseReturns: PurchaseReturn[];
@@ -286,8 +284,6 @@ export function useUnifiedParties(options: UseUnifiedPartiesOptions = {}): Unifi
     [effectiveLinks, realUserUid, realUserName]
   );
 
-  const unlinkParty = useCallback((linkId: string) => unlinkPartyGroup(linkId), []);
-
   const loaded = dataLoaded && (!enabled || linksLoaded);
 
   return {
@@ -301,7 +297,6 @@ export function useUnifiedParties(options: UseUnifiedPartiesOptions = {}): Unifi
     loaded,
     visibility,
     linkAccounts,
-    unlinkParty,
     raw: {
       purchases: canSeePurchases ? trade.purchases : [],
       purchaseReturns: canSeePurchases ? trade.purchaseReturns : [],

@@ -676,7 +676,7 @@ export function getDuplicateAccountKeys(allAccounts: PartyDirectoryAccount[]): S
   return flagged;
 }
 
-/** Role-specific permission check for linking/unlinking accounts. */
+/** Role-specific permission check for linking accounts. */
 export function hasRoleLinkPermission(
   role: PartyRole,
   userRole: UserRole | null | undefined,
@@ -688,6 +688,18 @@ export function hasRoleLinkPermission(
   if (role === 'supplier') return Boolean(permissions.canEditPurchase || permissions.canCreatePurchase);
   if (role === 'driver') return Boolean(permissions.canManageRides);
   return Boolean(permissions.canManageStaff);
+}
+
+/** Permission check for creating a new Customer or Supplier role on a person's page. */
+export function canCreatePartyRole(
+  targetRole: 'customer' | 'supplier',
+  userRole: UserRole | null | undefined,
+  permissions: Partial<RolePermissions> | null | undefined
+): boolean {
+  if (userRole === 'admin') return true;
+  if (!permissions) return false;
+  if (targetRole === 'customer') return Boolean(permissions.canCreateSales);
+  return Boolean(permissions.canCreatePurchase || permissions.canEditPurchase);
 }
 
 /** Owner OR users with permission for BOTH roles can link those two roles. */
@@ -703,17 +715,6 @@ export function canLinkRolePair(
     hasRoleLinkPermission(roleA, userRole, permissions) &&
     hasRoleLinkPermission(roleB, userRole, permissions)
   );
-}
-
-/** Owner OR users with permission for all roles on the linked party can unlink it. */
-export function canUnlinkPartyRoles(
-  roles: PartyRole[],
-  userRole: UserRole | null | undefined,
-  permissions: Partial<RolePermissions> | null | undefined
-): boolean {
-  if (roles.length < 2) return false;
-  if (userRole === 'admin') return true;
-  return roles.every((r) => hasRoleLinkPermission(r, userRole, permissions));
 }
 
 /** Returns target roles that can be linked from a given single-role page. */

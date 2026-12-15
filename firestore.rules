@@ -567,6 +567,56 @@ service cloud.firestore {
     }
 
     // ---------- Auto Rickshaw Rides & Month-End Driver Payments ----------
+    function isValidRideSettings(data) {
+      return data.keys().hasAll(['driverDaysBack', 'updatedByUid', 'updatedByName', 'updatedAt']) &&
+        data.keys().hasOnly(['driverDaysBack', 'updatedByUid', 'updatedByName', 'updatedAt']) &&
+        data.driverDaysBack is int &&
+        data.driverDaysBack in [1, 2, 3, 7] &&
+        data.updatedByUid == request.auth.uid &&
+        data.updatedByName is string && data.updatedByName.size() > 0 && data.updatedByName.size() <= 120 &&
+        data.updatedAt == request.time;
+    }
+
+    match /ride_settings/{settingId} {
+      allow get: if isValidId(settingId) && (isDriver() || canManageRides());
+      allow list: if isDriver() || canManageRides();
+      allow create, update: if settingId == 'config' && canManageRides() &&
+        isValidRideSettings(request.resource.data);
+      allow delete: if false;
+    }
+
+    function getRideDaysBack() {
+      return exists(/databases/$(database)/documents/ride_settings/config)
+        ? get(/databases/$(database)/documents/ride_settings/config).data.get('driverDaysBack', 2)
+        : 2;
+    }
+
+    function isValidRideStopsAndCharge(data) {
+      return data.rideDate is string && data.rideDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.month is string && data.month.matches('^\\d{4}-\\d{2}$') &&
+        data.month == data.rideDate[0:7] &&
+        data.rideDateTs is timestamp &&
+        data.rideDateTs <= request.time &&
+        data.stops is list && data.stops.size() > 0 && data.stops.size() <= 30 &&
+        data.stops[0] is map &&
+        data.stops[0].keys().hasOnly(['transportId', 'transportName', 'parcels']) &&
+        data.stops[0].transportId is string && data.stops[0].transportId.size() > 0 &&
+        data.stops[0].transportName is string && data.stops[0].transportName.size() > 0 &&
+        data.stops[0].parcels is int && data.stops[0].parcels >= 1 &&
+        data.totalParcels is int && data.totalParcels >= 1 &&
+        data.charge is number && data.charge > 0;
+    }
+
+    function isDriverRideWindowValid(oldTs, newTs, days) {
+      return days is int && days in [1, 2, 3, 7] &&
+        oldTs is timestamp &&
+        oldTs <= request.time &&
+        oldTs > request.time - duration.value(days, 'd') &&
+        newTs is timestamp &&
+        newTs <= request.time &&
+        newTs > request.time - duration.value(days, 'd');
+    }
+
     function isValidDriverRideCreate(data) {
       return data.keys().hasAll([
           'driverUid', 'driverName', 'rideDate', 'rideDateTs', 'month',
@@ -582,22 +632,45 @@ service cloud.firestore {
         data.addedByUid == request.auth.uid &&
         data.driverName is string && data.driverName.size() > 0 && data.driverName.size() <= 120 &&
         data.addedByName is string && data.addedByName.size() > 0 && data.addedByName.size() <= 120 &&
-        data.rideDate is string && data.rideDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
-        data.month is string && data.month.matches('^\\d{4}-\\d{2}$') &&
-        data.month == data.rideDate[0:7] &&
-        data.rideDateTs is timestamp &&
-        data.rideDateTs <= request.time &&
-        data.rideDateTs > request.time - duration.value(2, 'd') &&
-        data.stops is list && data.stops.size() > 0 && data.stops.size() <= 30 &&
-        data.stops[0] is map &&
-        data.stops[0].keys().hasOnly(['transportId', 'transportName', 'parcels']) &&
-        data.stops[0].transportId is string && data.stops[0].transportId.size() > 0 &&
-        data.stops[0].transportName is string && data.stops[0].transportName.size() > 0 &&
-        data.stops[0].parcels is int && data.stops[0].parcels >= 1 &&
-        data.totalParcels is int && data.totalParcels >= 1 &&
-        data.charge is number && data.charge > 0 &&
+        isValidRideStopsAndCharge(data) &&
+        data.rideDateTs > request.time - duration.value(getRideDaysBack(), 'd') &&
         data.status == 'pending' &&
         data.addedAt == request.time;
+    }
+
+    function isValidDriverRideUpdate(newData, oldData) {
+      return oldData.driverUid == request.auth.uid &&
+        oldData.status == 'pending' &&
+        newData.status == 'pending' &&
+        onlyChanges(['rideDate', 'rideDateTs', 'month', 'stops', 'totalParcels', 'charge', 'editedAt']) &&
+        newData.editedAt == request.time &&
+        isValidRideStopsAndCharge(newData) &&
+        isDriverRideWindowValid(oldData.rideDateTs, newData.rideDateTs, getRideDaysBack());
+    }
+
+    function isValidOwnerRideCreate(data) {
+      return data.keys().hasAll([
+          'driverUid', 'driverName', 'rideDate', 'rideDateTs', 'month',
+          'stops', 'totalParcels', 'charge', 'status',
+          'addedByUid', 'addedByName', 'addedAt',
+          'decidedByUid', 'decidedByName', 'decidedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'driverUid', 'driverName', 'rideDate', 'rideDateTs', 'month',
+          'stops', 'totalParcels', 'charge', 'status',
+          'addedByUid', 'addedByName', 'addedAt',
+          'decidedByUid', 'decidedByName', 'decidedAt'
+        ]) &&
+        data.driverUid is string && data.driverUid.size() > 0 && data.driverUid.size() <= 128 &&
+        data.driverName is string && data.driverName.size() > 0 && data.driverName.size() <= 120 &&
+        data.addedByUid == request.auth.uid &&
+        data.addedByName is string && data.addedByName.size() > 0 && data.addedByName.size() <= 120 &&
+        data.addedAt == request.time &&
+        data.decidedByUid == request.auth.uid &&
+        data.decidedByName is string && data.decidedByName.size() > 0 && data.decidedByName.size() <= 120 &&
+        data.decidedAt == request.time &&
+        data.status == 'approved' &&
+        isValidRideStopsAndCharge(data);
     }
 
     match /rides/{rideId} {
@@ -605,15 +678,26 @@ service cloud.firestore {
         canManageRides() || (isDriver() && resource.data.driverUid == request.auth.uid)
       );
       allow list: if canManageRides() || (isDriver() && resource.data.driverUid == request.auth.uid);
-      allow create: if isDriver() && isValidId(rideId) && isValidDriverRideCreate(request.resource.data);
-      allow update: if canManageRides() && isValidId(rideId) &&
-        onlyChanges(['status', 'decidedByUid', 'decidedByName', 'decidedAt']) &&
-        request.resource.data.status in ['approved', 'rejected'] &&
-        request.resource.data.decidedByUid == request.auth.uid &&
-        request.resource.data.decidedByName is string &&
-        request.resource.data.decidedByName.size() > 0 &&
-        request.resource.data.decidedByName.size() <= 120 &&
-        request.resource.data.decidedAt == request.time;
+      allow create: if isValidId(rideId) && (
+        (isDriver() && isValidDriverRideCreate(request.resource.data)) ||
+        (canManageRides() && isValidOwnerRideCreate(request.resource.data))
+      );
+      allow update: if isValidId(rideId) && (
+        (
+          canManageRides() &&
+          onlyChanges(['status', 'decidedByUid', 'decidedByName', 'decidedAt']) &&
+          request.resource.data.status in ['approved', 'rejected'] &&
+          request.resource.data.decidedByUid == request.auth.uid &&
+          request.resource.data.decidedByName is string &&
+          request.resource.data.decidedByName.size() > 0 &&
+          request.resource.data.decidedByName.size() <= 120 &&
+          request.resource.data.decidedAt == request.time
+        ) ||
+        (
+          isDriver() &&
+          isValidDriverRideUpdate(request.resource.data, resource.data)
+        )
+      );
       allow delete: if canManageRides() && isValidId(rideId);
     }
 

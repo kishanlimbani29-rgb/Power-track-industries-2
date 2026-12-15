@@ -215,7 +215,7 @@ interface TradeContextType {
   batteryChecks: BatteryCheck[];
   customerAdvances: CustomerAdvance[];
   savedSuppliers: SavedSupplier[];
-  saveSupplier: (input: { docId?: string; details: PartyInfo; openingDue?: number }) => Promise<void>;
+  saveSupplier: (input: { docId?: string; details: PartyInfo; openingDue?: number }) => Promise<SavedSupplier | void>;
   savedCustomers: SavedCustomer[];
   createCustomer: (details: PartyInfo, openingDue?: number) => Promise<SavedCustomer>;
   purchases: Purchase[];
@@ -3334,23 +3334,22 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         await batch.commit();
       } else {
         const ref = doc(collection(db, 'suppliers'));
+        const created: SavedSupplier = removeUndefinedFields({
+          id: ref.id,
+          name,
+          nameKey: customerNameKey(name),
+          phone: details.phone?.trim() || undefined,
+          address: details.address?.trim() || undefined,
+          gstin: details.gstin?.trim().toUpperCase() || undefined,
+          openingDue: open,
+          createdAt: new Date().toISOString(),
+          createdBy: realUserUid || undefined,
+          createdByName: realUserName || undefined,
+        });
         const batch = writeBatch(db);
-        batch.set(
-          ref,
-          removeUndefinedFields({
-            id: ref.id,
-            name,
-            nameKey: customerNameKey(name),
-            phone: details.phone?.trim() || undefined,
-            address: details.address?.trim() || undefined,
-            gstin: details.gstin?.trim().toUpperCase() || undefined,
-            openingDue: open,
-            createdAt: new Date().toISOString(),
-            createdBy: realUserUid || undefined,
-            createdByName: realUserName || undefined,
-          })
-        );
+        batch.set(ref, created);
         await batch.commit();
+        return created;
       }
     } catch (err) {
       throw friendly(err, 'Could not save supplier.');

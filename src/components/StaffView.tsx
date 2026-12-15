@@ -32,9 +32,12 @@ import { useAuth } from '../context/AuthContext';
 import { mirrorPaymentsToCashBank, syncCashEntryFromPayment, useCashBank } from '../hooks/useCashBank';
 import { useInventory, removeUndefinedFields } from '../context/InventoryContext';
 import { useUnifiedParties } from '../hooks/useUnifiedParties';
+import { useTrade } from '../context/TradeContext';
+import { getCustomerKey } from './trade/customerKhata';
 import { formatINR, todayISODate } from '../utils/tradeMath';
 import { canChangeEntry, formatLockReason } from '../utils/changeWindow';
 import {
+  canCreatePartyRole,
   findCrossRoleNameConflict,
   findUnifiedPartyForAccount,
   getLinkableTargetRoles,
@@ -44,7 +47,7 @@ import {
   PartyRole,
   personNameKey,
 } from './trade/partyDirectory';
-import { DuplicateNameDot, LinkAccountSheet, NameConflictBox } from './trade/LinkAccountSheet';
+import { DuplicateNameDot, LinkAccountSheet, LinkCreateAction, NameConflictBox } from './trade/LinkAccountSheet';
 import { MergedPartyPage } from './trade/MergedPartyPage';
 import { ShareStatementSheet } from './trade/ShareStatementSheet';
 import { combinedStatementPdf, StatementDateRange } from '../utils/tradeDocuments';
@@ -519,6 +522,8 @@ const WorkerPage: React.FC<{
   onLinkAccount,
   onSaveRate,
 }) => {
+  const { role, permissions } = useAuth();
+  const { createCustomer, saveSupplier } = useTrade();
   const [workPage, setWorkPage] = useState<{ edit?: StaffEntry } | null>(null);
   const [salarySheet, setSalarySheet] = useState<{ edit?: StaffEntry } | null>(null);
   const [moneySheet, setMoneySheet] = useState<{ kind: 'advance' | 'payment'; edit?: StaffEntry } | null>(null);
@@ -718,21 +723,64 @@ const WorkerPage: React.FC<{
             </button>
           </div>
         )}
-        {linkOpen && (
-          <LinkAccountSheet
-            title="Link to another account"
-            source={{ role: 'staff', accountId: member.id, name: member.name }}
-            allowedRoles={linkableRoles}
-            allAccounts={allAccounts}
-            links={partyLinks}
-            tone="indigo"
-            onClose={() => setLinkOpen(false)}
-            onLink={async (target) => {
-              await onLinkAccount({ role: 'staff', accountId: member.id, name: member.name }, target);
-              toast('Accounts linked', `${member.name} · ${target.name}`, 'success');
-            }}
-          />
-        )}
+        {linkOpen && (() => {
+          const staffCreateActions: LinkCreateAction[] = [];
+          if (linkableRoles.includes('customer') && canCreatePartyRole('customer', role, permissions)) {
+            staffCreateActions.push({
+              role: 'customer',
+              label: `Add ${member.name} as a customer`,
+              onCreateAndLink: async () => {
+                const cust = await createCustomer({ name: member.name, phone: member.phone });
+                await onLinkAccount(
+                  { role: 'staff', accountId: member.id, name: member.name },
+                  {
+                    role: 'customer',
+                    accountId: cust.id,
+                    altKey: getCustomerKey(cust),
+                    name: cust.name,
+                  }
+                );
+                toast('Customer added', member.name, 'success');
+              },
+            });
+          }
+          if (linkableRoles.includes('supplier') && canCreatePartyRole('supplier', role, permissions)) {
+            staffCreateActions.push({
+              role: 'supplier',
+              label: `Add ${member.name} as a supplier`,
+              onCreateAndLink: async () => {
+                const sup = await saveSupplier({ details: { name: member.name, phone: member.phone } });
+                if (!sup) throw new Error('Could not create supplier.');
+                await onLinkAccount(
+                  { role: 'staff', accountId: member.id, name: member.name },
+                  {
+                    role: 'supplier',
+                    accountId: sup.id,
+                    altKey: `saved:${sup.id}`,
+                    name: sup.name,
+                  }
+                );
+                toast('Supplier added', member.name, 'success');
+              },
+            });
+          }
+          return (
+            <LinkAccountSheet
+              title="Link to another account"
+              source={{ role: 'staff', accountId: member.id, name: member.name }}
+              allowedRoles={linkableRoles}
+              allAccounts={allAccounts}
+              links={partyLinks}
+              tone="indigo"
+              createActions={staffCreateActions}
+              onClose={() => setLinkOpen(false)}
+              onLink={async (target) => {
+                await onLinkAccount({ role: 'staff', accountId: member.id, name: member.name }, target);
+                toast('Accounts linked', `${member.name} · ${target.name}`, 'success');
+              }}
+            />
+          );
+        })()}
 
         {perms.canSeeSalary && (
           <div className="grid grid-cols-3 gap-2 pt-1">

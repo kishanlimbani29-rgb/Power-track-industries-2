@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronRight, Link2, Loader2, Search } from 'lucide-react';
+import { ChevronRight, Link2, Loader2, Plus, Search } from 'lucide-react';
 import {
   NameConflict,
   PARTY_ROLE_LABELS,
@@ -19,6 +19,13 @@ const ROLE_TAG_CLS: Record<PartyRole, string> = {
   supplier: 'bg-sky-50 text-sky-700 border-sky-200',
   driver: 'bg-teal-50 text-teal-700 border-teal-200',
   staff: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+};
+
+const CREATE_BTN_CLS: Record<PartyRole, string> = {
+  customer: 'bg-purple-600 hover:bg-purple-700 text-white',
+  supplier: 'bg-sky-600 hover:bg-sky-700 text-white',
+  driver: 'bg-teal-600 hover:bg-teal-700 text-white',
+  staff: 'bg-indigo-600 hover:bg-indigo-700 text-white',
 };
 
 export const DuplicateNameDot: React.FC<{ className?: string }> = ({ className = '' }) => (
@@ -62,6 +69,12 @@ export const NameConflictBox: React.FC<{
   );
 };
 
+export interface LinkCreateAction {
+  role: PartyRole;
+  label: string;
+  onCreateAndLink: () => Promise<void>;
+}
+
 export interface LinkAccountSheetProps {
   title: string;
   source: PartyLinkMember;
@@ -69,6 +82,7 @@ export interface LinkAccountSheetProps {
   allAccounts: PartyDirectoryAccount[];
   links: PartyLink[];
   tone?: 'indigo' | 'sky';
+  createActions?: LinkCreateAction[];
   onLink: (target: PartyLinkMember) => Promise<void>;
   onClose: () => void;
 }
@@ -80,6 +94,7 @@ export const LinkAccountSheet: React.FC<LinkAccountSheetProps> = ({
   allAccounts,
   links,
   tone = 'indigo',
+  createActions = [],
   onLink,
   onClose,
 }) => {
@@ -98,11 +113,10 @@ export const LinkAccountSheet: React.FC<LinkAccountSheetProps> = ({
     return set;
   }, [source.role, sourceLink]);
 
-  const candidates = useMemo(() => {
-    const allowedSet = new Set<PartyRole>(allowedRoles);
-    const qNorm = personNameKey(query);
-    const qLower = query.trim().toLowerCase();
+  const sourceNameKey = useMemo(() => personNameKey(source.name), [source.name]);
 
+  const allCandidates = useMemo(() => {
+    const allowedSet = new Set<PartyRole>(allowedRoles);
     return allAccounts
       .filter((acc) => {
         if (!allowedSet.has(acc.role)) return false;
@@ -115,19 +129,41 @@ export const LinkAccountSheet: React.FC<LinkAccountSheetProps> = ({
             return false;
           }
         }
-        if (qLower) {
-          return (
-            acc.nameKey.includes(qNorm) ||
-            acc.phone.toLowerCase().includes(qLower) ||
-            PARTY_ROLE_LABELS[acc.role].toLowerCase().includes(qLower)
-          );
-        }
         return true;
       })
-      .sort((a, b) => a.name.localeCompare(b.name));
-  }, [allAccounts, allowedRoles, sourceGroupRoles, sourceLink, links, query]);
+      .sort((a, b) => {
+        const aExact = a.nameKey === sourceNameKey ? 0 : 1;
+        const bExact = b.nameKey === sourceNameKey ? 0 : 1;
+        if (aExact !== bExact) return aExact - bExact;
+        return a.name.localeCompare(b.name);
+      });
+  }, [allAccounts, allowedRoles, sourceGroupRoles, sourceLink, links, sourceNameKey]);
+
+  const candidates = useMemo(() => {
+    const qNorm = personNameKey(query);
+    const qLower = query.trim().toLowerCase();
+    if (!qLower) return allCandidates;
+    return allCandidates.filter(
+      (acc) =>
+        acc.nameKey.includes(qNorm) ||
+        acc.phone.toLowerCase().includes(qLower) ||
+        PARTY_ROLE_LABELS[acc.role].toLowerCase().includes(qLower)
+    );
+  }, [allCandidates, query]);
+
+  // Only offer creating a brand-new role account if no account with that role + exact name already exists
+  const visibleCreateActions = useMemo(
+    () =>
+      createActions.filter(
+        (act) =>
+          !sourceGroupRoles.has(act.role) &&
+          !allAccounts.some((acc) => acc.role === act.role && acc.nameKey === sourceNameKey)
+      ),
+    [createActions, sourceGroupRoles, allAccounts, sourceNameKey]
+  );
 
   const showRoleTags = allowedRoles.length > 1;
+  const showExistingSection = allCandidates.length > 0 || visibleCreateActions.length === 0;
 
   const handleSelect = async (acc: PartyDirectoryAccount) => {
     if (busyKey) return;
@@ -143,64 +179,107 @@ export const LinkAccountSheet: React.FC<LinkAccountSheetProps> = ({
     }
   };
 
+  const handleCreate = async (act: LinkCreateAction) => {
+    if (busyKey) return;
+    const key = `create:${act.role}`;
+    setBusyKey(key);
+    setError(null);
+    try {
+      await act.onCreateAndLink();
+      onClose();
+    } catch (e: any) {
+      setError(e?.message || 'Could not create and link account.');
+      setBusyKey(null);
+    }
+  };
+
   return (
-    <Sheet open onClose={onClose} tone={tone} icon={Link2} title={title}>
-      <div className="relative">
-        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-        <input
-          type="text"
-          className={`${inputCls} pl-9`}
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search…"
-          autoFocus
-        />
-      </div>
-
-      <ErrorBox message={error} />
-
-      <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl max-h-[50vh] overflow-y-auto bg-white">
-        {candidates.length === 0 ? (
-          <div className="p-5 text-center text-xs text-slate-400">No matching accounts.</div>
-        ) : (
-          candidates.map((acc) => {
-            const key = `${acc.role}:${acc.accountId}`;
+    <Sheet open onClose={busyKey ? () => {} : onClose} tone={tone} icon={Link2} title={title}>
+      {visibleCreateActions.length > 0 && (
+        <div className="space-y-2">
+          {visibleCreateActions.map((act) => {
+            const key = `create:${act.role}`;
             const isBusy = busyKey === key;
             return (
               <button
                 key={key}
                 type="button"
                 disabled={Boolean(busyKey)}
-                onClick={() => handleSelect(acc)}
-                className="w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-2.5 hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer disabled:opacity-60"
+                onClick={() => handleCreate(act)}
+                className={`w-full min-h-[46px] px-4 py-3 rounded-xl text-sm font-bold flex items-center justify-center gap-2 transition cursor-pointer active:scale-[0.99] disabled:opacity-60 ${CREATE_BTN_CLS[act.role]}`}
               >
-                <div className="min-w-0 flex-1">
-                  <div className="text-sm font-bold text-slate-900 break-words leading-snug">
-                    {acc.name}
-                  </div>
-                  <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
-                    {showRoleTags && (
-                      <span
-                        className={`inline-flex items-center text-[10px] font-bold px-1.5 py-0.5 rounded-md border leading-none ${ROLE_TAG_CLS[acc.role]}`}
-                      >
-                        {PARTY_ROLE_LABELS[acc.role]}
-                      </span>
-                    )}
-                    {acc.phone && (
-                      <span className="text-[11px] text-slate-500">{acc.phone}</span>
-                    )}
-                  </div>
-                </div>
                 {isBusy ? (
-                  <Loader2 className="w-4 h-4 animate-spin text-indigo-600 shrink-0" />
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
                 ) : (
-                  <Link2 className="w-4 h-4 text-slate-400 shrink-0" />
+                  <Plus className="w-4 h-4 shrink-0" />
                 )}
+                <span className="truncate">{act.label}</span>
               </button>
             );
-          })
-        )}
-      </div>
+          })}
+        </div>
+      )}
+
+      <ErrorBox message={error} />
+
+      {showExistingSection && (
+        <>
+          <div className="relative">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              className={`${inputCls} pl-9`}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search…"
+              autoFocus={visibleCreateActions.length === 0}
+            />
+          </div>
+
+          <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl max-h-[45vh] overflow-y-auto bg-white">
+            {candidates.length === 0 ? (
+              <div className="p-5 text-center text-xs text-slate-400">No matching accounts.</div>
+            ) : (
+              candidates.map((acc) => {
+                const key = `${acc.role}:${acc.accountId}`;
+                const isBusy = busyKey === key;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    disabled={Boolean(busyKey)}
+                    onClick={() => handleSelect(acc)}
+                    className="w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-2.5 hover:bg-slate-50 active:bg-slate-100 transition cursor-pointer disabled:opacity-60"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-sm font-bold text-slate-900 break-words leading-snug">
+                        {acc.name}
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                        {showRoleTags && (
+                          <span
+                            className={`inline-flex items-center text-[10px] font-bold px-1.5 py-0.5 rounded-md border leading-none ${ROLE_TAG_CLS[acc.role]}`}
+                          >
+                            {PARTY_ROLE_LABELS[acc.role]}
+                          </span>
+                        )}
+                        {acc.phone && (
+                          <span className="text-[11px] text-slate-500">{acc.phone}</span>
+                        )}
+                      </div>
+                    </div>
+                    {isBusy ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-indigo-600 shrink-0" />
+                    ) : (
+                      <Link2 className="w-4 h-4 text-slate-400 shrink-0" />
+                    )}
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </>
+      )}
     </Sheet>
   );
 };

@@ -5,8 +5,8 @@ import { buildSupplierSummaries } from '../src/components/trade/supplierKhata';
 import {
   buildDirectoryAccounts,
   buildUnifiedParties,
+  canCreatePartyRole,
   canLinkRolePair,
-  canUnlinkPartyRoles,
   computeLegacyMatchedLinks,
   findCrossRoleNameConflict,
   getDuplicateAccountKeys,
@@ -528,7 +528,7 @@ test('planPartyLinkMutation handles create, append, merge, and same-role rejecti
   assert.equal(m3.kind, 'error');
 });
 
-test('Role link/unlink permission helpers enforce owner or both-roles access', () => {
+test('Role link and add-role permission helpers enforce owner or both-roles access', () => {
   const salesOnly = {
     canEditSales: true,
     canCreateSales: true,
@@ -537,20 +537,32 @@ test('Role link/unlink permission helpers enforce owner or both-roles access', (
     canEditSales: true,
     canEditPurchase: true,
   } as RolePermissions;
+  const paymentOnlyBoth = {
+    canRecordPayments: true,
+    canRecordPurchasePayments: true,
+  } as RolePermissions;
 
-  // Owner can always link & unlink
+  // Owner can always link and add any second role
   assert.equal(canLinkRolePair('customer', 'supplier', 'admin', {} as RolePermissions), true);
-  assert.equal(canUnlinkPartyRoles(['customer', 'driver'], 'admin', {} as RolePermissions), true);
+  assert.equal(canCreatePartyRole('customer', 'admin', {} as RolePermissions), true);
+  assert.equal(canCreatePartyRole('supplier', 'admin', {} as RolePermissions), true);
 
-  // Sales-only user cannot link Customer + Supplier
+  // Sales-only user cannot link Customer + Supplier or create Supplier
   assert.equal(canLinkRolePair('customer', 'supplier', 'staff', salesOnly), false);
   assert.deepEqual(getLinkableTargetRoles('customer', 'staff', salesOnly), []);
+  assert.equal(canCreatePartyRole('supplier', 'staff', salesOnly), false);
 
-  // User with both Sales & Purchase permissions can link & unlink Customer + Supplier, but not Driver
+  // User with edit Sales & edit Purchase permissions can link Customer + Supplier and create Supplier,
+  // but cannot create a brand-new Customer without canCreateSales and cannot link Driver
   assert.equal(canLinkRolePair('customer', 'supplier', 'manager', salesAndPurchase), true);
   assert.equal(canLinkRolePair('customer', 'driver', 'manager', salesAndPurchase), false);
   assert.deepEqual(getLinkableTargetRoles('customer', 'manager', salesAndPurchase), ['supplier']);
-  assert.equal(canUnlinkPartyRoles(['customer', 'supplier'], 'manager', salesAndPurchase), true);
-  assert.equal(canUnlinkPartyRoles(['customer', 'supplier', 'driver'], 'manager', salesAndPurchase), false);
+  assert.equal(canCreatePartyRole('supplier', 'manager', salesAndPurchase), true);
+  assert.equal(canCreatePartyRole('customer', 'manager', salesAndPurchase), false);
+
+  // Payment-only user cannot link or create Customer/Supplier roles
+  assert.equal(canLinkRolePair('customer', 'supplier', 'manager', paymentOnlyBoth), false);
+  assert.equal(canCreatePartyRole('customer', 'manager', paymentOnlyBoth), false);
+  assert.equal(canCreatePartyRole('supplier', 'manager', paymentOnlyBoth), false);
 });
 

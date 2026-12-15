@@ -24,6 +24,7 @@ import { findLinkedPayment } from '../cashbank/paymentLinkMatch';
 import { CustomerAccount, KhataEntry, getCustomerKey, customerNameKey, customerPhoneKey } from './customerKhata';
 import { CustomerAppCard } from './CustomerAppCard';
 import {
+  canCreatePartyRole,
   canLinkRolePair,
   findCrossRoleNameConflict,
   getCustomerAccountId,
@@ -215,6 +216,7 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
     deleteCustomerAdvance,
     editCustomerPaymentGroup,
     updateCustomerDetails,
+    saveSupplier,
     loadAllTrade,
     tradeFullyLoaded,
   } = useTrade();
@@ -928,6 +930,42 @@ export const CustomerAccountPage: React.FC<CustomerAccountPageProps> = ({
           allAccounts={allAccounts}
           links={partyLinks}
           tone="indigo"
+          createActions={
+            canLinkSupplier && canCreatePartyRole('supplier', role, permissions)
+              ? [
+                  {
+                    role: 'supplier',
+                    label: `Add ${account.name} as a supplier`,
+                    onCreateAndLink: async () => {
+                      const sup = await saveSupplier({
+                        details: {
+                          name: account.name,
+                          phone: account.phone,
+                          address: account.address,
+                          gstin: account.gstin,
+                        },
+                      });
+                      if (!sup) throw new Error('Could not create supplier.');
+                      await linkAccounts(
+                        {
+                          role: 'customer',
+                          accountId: getCustomerAccountId(account),
+                          altKey: account.key,
+                          name: account.name,
+                        },
+                        {
+                          role: 'supplier',
+                          accountId: sup.id,
+                          altKey: `saved:${sup.id}`,
+                          name: sup.name,
+                        }
+                      );
+                      showActionToast('Supplier added', account.name, 'success');
+                    },
+                  },
+                ]
+              : []
+          }
           onClose={() => setLinkSupplierOpen(false)}
           onLink={async (target) => {
             await linkAccounts(

@@ -1,59 +1,78 @@
 // Owner / manager Rides view (visible only when permissions.canManageRides is true):
 // - 2 top KPI cards: TO PAY ON <last day of this month> + <MONTH> approved rides
+// - "Add ride" button for adding approved rides for any driver on any past/today date
+// - Gear button ("Ride settings") to configure how many days back drivers can add/edit rides
 // - "Waiting for your OK" amber card with Approve (emerald) & Reject (rose)
 // - Segmented Today / This week / This month approved rides list with total
 // - "Drivers" list with per-driver due / Settled + Pay sheet -> WhatsApp statement offer
-// Note: No owner "Add ride" button by design (scheduled for a future phase).
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeft,
+  Calendar,
   Check,
   CheckCircle2,
   ChevronRight,
   Clock,
-  Download,
   FileText,
   Link2,
   Loader2,
-  MessageCircle,
+  Lock,
+  Plus,
+  Settings,
   Truck,
-  Wallet,
+  User,
   X,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useInventory } from '../../context/InventoryContext';
-import { DriverPayment, DriverPaymentMode, Ride } from '../../types/inventory';
-import { decideRideStatus, recordDriverPayment, useOwnerRides } from '../../hooks/useRides';
-import { mirrorPaymentToCashBank, useCashBank } from '../../hooks/useCashBank';
+import { Ride, RideDaysBack } from '../../types/inventory';
 import {
-  buildDriverStatement,
-  buildDriverWhatsAppUrl,
+  createOwnerRide,
+  decideRideStatus,
+  saveRideSettings,
+  useOwnerRides,
+} from '../../hooks/useRides';
+import {
   computeDriverDue,
-  driverStatementPdf,
+  driverWindowStartISO,
   fmtDayMon,
-  fmtDayMonYear,
   fmtMonthLong,
-  fmtMonthLongYear,
   fmtMonthShort,
   fmtRupees,
+  fmtWeekdayDayMon,
+  fmtWeekdayFullDate,
   getDriverInitials,
   istCurrentMonth,
   istTodayISO,
   istWeekStartISO,
   lastDayOfMonthISO,
+  RIDE_DAYS_BACK_OPTIONS,
 } from '../../utils/ridesUtils';
 import { useUnifiedParties } from '../../hooks/useUnifiedParties';
+import { useTrade } from '../../context/TradeContext';
+import { getCustomerKey } from '../trade/customerKhata';
 import {
+  canCreatePartyRole,
   findUnifiedPartyForAccount,
   getLinkableTargetRoles,
 } from '../trade/partyDirectory';
-import { DuplicateNameDot, LinkAccountSheet } from '../trade/LinkAccountSheet';
+import { DuplicateNameDot, LinkAccountSheet, LinkCreateAction } from '../trade/LinkAccountSheet';
 import { MergedPartyPage } from '../trade/MergedPartyPage';
 import { ShareStatementSheet } from '../trade/ShareStatementSheet';
 import { combinedStatementPdf, StatementDateRange } from '../../utils/tradeDocuments';
 import { shareOrDownloadPdf } from '../../utils/tradePdf';
-import { ErrorBox } from '../trade/TradeUI';
-import { DriverStatementView, RideDetailSheet } from './DriverRidesApp';
+import { ErrorBox, useBackClose } from '../trade/TradeUI';
+import {
+  DriverStatementView,
+  makeStopKey,
+  RideChargeCard,
+  RideDetailSheet,
+  RideStopsCard,
+  StopRowDraft,
+  StopRowError,
+  validateRideStopRows,
+} from './DriverRidesApp';
 import { DriverRowSummary, PayDriverSheet } from './PayDriverSheet';
 import { usePartyNavigation } from '../../context/PartyNavigationContext';
 
@@ -62,10 +81,12 @@ type RangeTab = 'today' | 'week' | 'month';
 export const OwnerRidesView: React.FC = () => {
   const { role, permissions, teamMembers, realUserUid, realUserName } = useAuth();
   const { showActionToast } = useInventory();
+  const { createCustomer, saveSupplier } = useTrade();
   const canManage = Boolean(permissions.canManageRides);
 
-  const { rides, payments, loaded, error } = useOwnerRides(canManage);
+  const { rides, transports, payments, driverDaysBack, loaded, error } = useOwnerRides(canManage);
 
+  const [subView, setSubView] = useState<'home' | 'settings' | 'addRide'>('home');
   const [range, setRange] = useState<RangeTab>('today');
   const [decidingId, setDecidingId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -337,39 +358,123 @@ export const OwnerRidesView: React.FC = () => {
           busy={sharingPdf}
           onShare={handleShareDriverStatement}
         />
-        {linkDriverOpen && (
-          <LinkAccountSheet
-            title="Link to another account"
-            source={{ role: 'driver', accountId: selectedDriver.uid, name: selectedDriver.name }}
-            allowedRoles={linkableTargetRoles}
-            allAccounts={allAccounts}
-            links={partyLinks}
-            tone="indigo"
-            onClose={() => setLinkDriverOpen(false)}
-            onLink={async (target) => {
-              await linkAccounts(
-                { role: 'driver', accountId: selectedDriver.uid, name: selectedDriver.name },
-                target
-              );
-              showActionToast('Accounts linked', `${selectedDriver.name} · ${target.name}`, 'success');
-            }}
-          />
-        )}
+        {linkDriverOpen && (() => {
+          const driverCreateActions: LinkCreateAction[] = [];
+          if (linkableTargetRoles.includes('customer') && canCreatePartyRole('customer', role, permissions)) {
+            driverCreateActions.push({
+              role: 'customer',
+              label: `Add ${selectedDriver.name} as a customer`,
+              onCreateAndLink: async () => {
+                const cust = await createCustomer({ name: selectedDriver.name });
+                await linkAccounts(
+                  { role: 'driver', accountId: selectedDriver.uid, name: selectedDriver.name },
+                  {
+                    role: 'customer',
+                    accountId: cust.id,
+                    altKey: getCustomerKey(cust),
+                    name: cust.name,
+                  }
+                );
+                showActionToast('Customer added', selectedDriver.name, 'success');
+              },
+            });
+          }
+          if (linkableTargetRoles.includes('supplier') && canCreatePartyRole('supplier', role, permissions)) {
+            driverCreateActions.push({
+              role: 'supplier',
+              label: `Add ${selectedDriver.name} as a supplier`,
+              onCreateAndLink: async () => {
+                const sup = await saveSupplier({ details: { name: selectedDriver.name } });
+                if (!sup) throw new Error('Could not create supplier.');
+                await linkAccounts(
+                  { role: 'driver', accountId: selectedDriver.uid, name: selectedDriver.name },
+                  {
+                    role: 'supplier',
+                    accountId: sup.id,
+                    altKey: `saved:${sup.id}`,
+                    name: sup.name,
+                  }
+                );
+                showActionToast('Supplier added', selectedDriver.name, 'success');
+              },
+            });
+          }
+          return (
+            <LinkAccountSheet
+              title="Link to another account"
+              source={{ role: 'driver', accountId: selectedDriver.uid, name: selectedDriver.name }}
+              allowedRoles={linkableTargetRoles}
+              allAccounts={allAccounts}
+              links={partyLinks}
+              tone="indigo"
+              createActions={driverCreateActions}
+              onClose={() => setLinkDriverOpen(false)}
+              onLink={async (target) => {
+                await linkAccounts(
+                  { role: 'driver', accountId: selectedDriver.uid, name: selectedDriver.name },
+                  target
+                );
+                showActionToast('Accounts linked', `${selectedDriver.name} · ${target.name}`, 'success');
+              }}
+            />
+          );
+        })()}
         {paySheet}
       </>
+    );
+  }
+
+  if (subView === 'settings') {
+    return (
+      <RideSettingsScreen
+        currentDaysBack={driverDaysBack}
+        actor={{ uid: realUserUid, name: realUserName || 'Owner' }}
+        onBack={() => setSubView('home')}
+      />
+    );
+  }
+
+  if (subView === 'addRide') {
+    return (
+      <OwnerAddRideScreen
+        drivers={drivers}
+        transports={transports}
+        actor={{ uid: realUserUid, name: realUserName || 'Owner' }}
+        onBack={() => setSubView('home')}
+        onSaved={(driverName) => {
+          setSubView('home');
+          showActionToast(
+            `Ride added for ${driverName} and approved.`,
+            undefined,
+            'success'
+          );
+        }}
+      />
     );
   }
 
   return (
     <div className="max-w-3xl mx-auto space-y-5 pb-16">
       {/* Page Header */}
-      <div>
-        <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight">
-          Rides
-        </h1>
-        <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
-          Auto trips &amp; driver payments
-        </p>
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight">
+            Rides
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
+            Auto trips &amp; driver payments
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setSubView('settings')}
+          aria-label="Ride settings"
+          title="Ride settings"
+          className="min-h-[44px] min-w-[44px] rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 flex items-center justify-center transition cursor-pointer shrink-0 active:scale-95 shadow-2xs"
+        >
+          <Settings className="w-5 h-5" />
+        </button>
       </div>
 
       {error && <ErrorBox message={error} />}
@@ -406,6 +511,16 @@ export const OwnerRidesView: React.FC = () => {
         </div>
       </div>
 
+      {/* Add Ride (Owner / Manager, no approval needed) */}
+      <button
+        type="button"
+        onClick={() => setSubView('addRide')}
+        className="w-full min-h-[48px] py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm transition cursor-pointer active:scale-[0.99]"
+      >
+        <Plus className="w-4 h-4" />
+        <span>Add ride</span>
+      </button>
+
       {/* Waiting for your OK (Amber Card) */}
       {pendingRides.length > 0 && (
         <section className="bg-amber-50/70 rounded-2xl border border-amber-200 p-4 space-y-3 shadow-2xs">
@@ -436,6 +551,11 @@ export const OwnerRidesView: React.FC = () => {
                         <span className="text-xs text-slate-500">
                           · {fmtDayMon(ride.rideDate)}
                         </span>
+                        {ride.editedAt && (
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                            Edited
+                          </span>
+                        )}
                       </div>
                       <div className="mt-1.5 space-y-0.5 text-xs text-slate-700">
                         {ride.stops.map((s, idx) => (
@@ -657,6 +777,357 @@ export const OwnerRidesView: React.FC = () => {
 
       {/* Pay Driver Sheet */}
       {paySheet}
+    </div>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// Ride Settings Page (Owner / Manager)
+// ---------------------------------------------------------------------------
+
+const DAYS_BACK_LABELS: Record<RideDaysBack, string> = {
+  1: 'Today only',
+  2: 'Today and yesterday',
+  3: 'Last 3 days',
+  7: 'Last 7 days',
+};
+
+const RideSettingsScreen: React.FC<{
+  currentDaysBack: RideDaysBack;
+  actor: { uid: string; name: string };
+  onBack: () => void;
+}> = ({ currentDaysBack, actor, onBack }) => {
+  useBackClose(true, onBack);
+  const [selectedDays, setSelectedDays] = useState<RideDaysBack>(currentDaysBack);
+  const [saving, setSaving] = useState(false);
+  const [savedMessage, setSavedMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedDays(currentDaysBack);
+  }, [currentDaysBack]);
+
+  const handleSave = async () => {
+    if (saving) return;
+    setSaving(true);
+    setError(null);
+    setSavedMessage(null);
+    try {
+      await saveRideSettings(selectedDays, actor);
+      const startISO = driverWindowStartISO(selectedDays);
+      setSavedMessage(`Saved. Drivers can add rides dated from ${fmtDayMon(startISO)}.`);
+    } catch (err: any) {
+      setError(err?.message || 'Could not save ride settings.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="max-w-2xl mx-auto space-y-4 pb-16">
+      {/* Header */}
+      <header className="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-2xs flex items-center gap-2.5">
+        <button
+          type="button"
+          onClick={onBack}
+          aria-label="Back to Rides"
+          className="min-h-[44px] min-w-[44px] -ml-1 rounded-xl text-slate-600 hover:bg-slate-100 flex items-center justify-center transition cursor-pointer shrink-0 active:scale-95"
+        >
+          <ArrowLeft className="w-5 h-5" />
+        </button>
+        <h1 className="text-base sm:text-lg font-bold text-slate-900">Ride settings</h1>
+      </header>
+
+      {/* Card: Drivers can add a ride dated */}
+      <section className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs space-y-3">
+        <h2 className="text-sm font-bold text-slate-900">Drivers can add a ride dated</h2>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {RIDE_DAYS_BACK_OPTIONS.map((days) => {
+            const active = selectedDays === days;
+            const startISO = driverWindowStartISO(days);
+            return (
+              <button
+                key={days}
+                type="button"
+                onClick={() => {
+                  setSelectedDays(days);
+                  setSavedMessage(null);
+                  setError(null);
+                }}
+                className={`min-h-[60px] px-3.5 py-2.5 rounded-xl border text-left flex items-center justify-between gap-2 transition cursor-pointer active:scale-[0.99] ${
+                  active
+                    ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="text-xs sm:text-sm font-bold">{DAYS_BACK_LABELS[days]}</div>
+                  <div className={`text-xs mt-0.5 ${active ? 'text-slate-300' : 'text-slate-500'}`}>
+                    From {fmtWeekdayDayMon(startISO)}
+                  </div>
+                </div>
+                {active && <Check className="w-4 h-4 shrink-0 text-white" />}
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      <div className="flex items-start gap-2 text-xs text-slate-500 px-1">
+        <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
+        <span>Older rides: only you and staff can add them</span>
+      </div>
+
+      <ErrorBox message={error} />
+
+      {savedMessage && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-bold text-emerald-800 flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          <span>{savedMessage}</span>
+        </div>
+      )}
+
+      <button
+        type="button"
+        onClick={handleSave}
+        disabled={saving}
+        className="w-full min-h-[48px] py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm transition cursor-pointer active:scale-[0.99] disabled:opacity-50"
+      >
+        {saving && <Loader2 className="w-4 h-4 animate-spin" />}
+        <span>Save settings</span>
+      </button>
+    </div>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// Owner Adds a Ride for a Driver (approved immediately)
+// ---------------------------------------------------------------------------
+
+const OwnerAddRideScreen: React.FC<{
+  drivers: DriverRowSummary[];
+  transports: ReturnType<typeof useOwnerRides>['transports'];
+  actor: { uid: string; name: string };
+  onBack: () => void;
+  onSaved: (driverName: string) => void;
+}> = ({ drivers, transports, actor, onBack, onSaved }) => {
+  useBackClose(true, onBack);
+  const todayISO = istTodayISO();
+
+  const sortedDrivers = useMemo(
+    () => [...drivers].sort((a, b) => a.name.localeCompare(b.name)),
+    [drivers]
+  );
+
+  const [driverUid, setDriverUid] = useState<string>(() =>
+    sortedDrivers.length === 1 ? sortedDrivers[0].uid : ''
+  );
+  const [rideDate, setRideDate] = useState<string>(todayISO);
+  const [rows, setRows] = useState<StopRowDraft[]>([
+    { key: makeStopKey(), transportId: '', parcels: '' },
+  ]);
+  const [charge, setCharge] = useState<string>('');
+  const [saving, setSaving] = useState(false);
+
+  const [driverError, setDriverError] = useState<string | null>(null);
+  const [dateError, setDateError] = useState<string | null>(null);
+  const [rowErrors, setRowErrors] = useState<Record<string, StopRowError>>({});
+  const [chargeError, setChargeError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!driverUid && sortedDrivers.length === 1) {
+      setDriverUid(sortedDrivers[0].uid);
+    }
+  }, [driverUid, sortedDrivers]);
+
+  const handleSave = async () => {
+    let hasError = false;
+    const chosenDriver = sortedDrivers.find((d) => d.uid === driverUid) || null;
+    let nextDriverError: string | null = null;
+    if (!chosenDriver) {
+      nextDriverError = 'Choose a driver.';
+      hasError = true;
+    }
+
+    let nextDateError: string | null = null;
+    if (!rideDate || !/^\d{4}-\d{2}-\d{2}$/.test(rideDate)) {
+      nextDateError = 'Choose a ride date.';
+      hasError = true;
+    } else if (rideDate > todayISO) {
+      nextDateError = 'Choose today or an earlier date.';
+      hasError = true;
+    }
+
+    const { stops, rowErrors: nextRowErrors, hasError: stopErr } = validateRideStopRows(
+      rows,
+      transports
+    );
+    if (stopErr) hasError = true;
+
+    const parsedCharge = parseInt(charge, 10);
+    let nextChargeError: string | null = null;
+    if (!charge || !Number.isFinite(parsedCharge) || parsedCharge <= 0) {
+      nextChargeError = 'Enter ride charge more than ₹0.';
+      hasError = true;
+    }
+
+    setDriverError(nextDriverError);
+    setDateError(nextDateError);
+    setRowErrors(nextRowErrors);
+    setChargeError(nextChargeError);
+    setSubmitError(null);
+
+    if (hasError || !chosenDriver) return;
+
+    setSaving(true);
+    try {
+      await createOwnerRide({
+        driverUid: chosenDriver.uid,
+        driverName: chosenDriver.name,
+        rideDate,
+        stops,
+        charge: parsedCharge,
+        addedByUid: actor.uid,
+        addedByName: actor.name,
+      });
+      onSaved(chosenDriver.name);
+    } catch (err: any) {
+      setSubmitError(err?.message || 'Could not save ride.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="max-w-2xl mx-auto space-y-4 pb-16">
+      {/* Header */}
+      <header className="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-2xs flex items-center gap-2.5">
+        <button
+          type="button"
+          onClick={onBack}
+          aria-label="Back to Rides"
+          className="min-h-[44px] min-w-[44px] -ml-1 rounded-xl text-slate-600 hover:bg-slate-100 flex items-center justify-center transition cursor-pointer shrink-0 active:scale-95"
+        >
+          <ArrowLeft className="w-5 h-5" />
+        </button>
+        <div className="min-w-0">
+          <h1 className="text-base sm:text-lg font-bold text-slate-900 leading-tight">
+            Add ride for driver
+          </h1>
+          <p className="text-xs text-slate-500 mt-0.5">Owner · any date</p>
+        </div>
+      </header>
+
+      {/* Card 1: Driver */}
+      <section className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs space-y-3">
+        <div className="flex items-center gap-2">
+          <User className="w-4 h-4 text-slate-500" />
+          <h2 className="text-sm font-bold text-slate-900">Driver</h2>
+        </div>
+
+        {sortedDrivers.length === 0 ? (
+          <div className="text-xs text-slate-500 py-2">No active drivers found.</div>
+        ) : (
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            {sortedDrivers.map((d) => {
+              const active = driverUid === d.uid;
+              return (
+                <button
+                  key={d.uid}
+                  type="button"
+                  onClick={() => {
+                    setDriverUid(d.uid);
+                    setDriverError(null);
+                    setSubmitError(null);
+                  }}
+                  className={`min-h-[48px] px-3 py-2 rounded-xl border text-left flex items-center justify-between gap-2 transition cursor-pointer active:scale-[0.98] ${
+                    active
+                      ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <span className="text-xs sm:text-sm font-bold truncate">{d.name}</span>
+                  {active && <Check className="w-4 h-4 shrink-0 text-white" />}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {driverError && <p className="text-[11px] font-semibold text-rose-600">{driverError}</p>}
+      </section>
+
+      {/* Card 2: Ride date */}
+      <section className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs space-y-2.5">
+        <div className="flex items-center gap-2">
+          <Calendar className="w-4 h-4 text-slate-500" />
+          <h2 className="text-sm font-bold text-slate-900">Ride date</h2>
+        </div>
+
+        <input
+          type="date"
+          max={todayISO}
+          value={rideDate}
+          onChange={(e) => {
+            setRideDate(e.target.value);
+            setDateError(null);
+            setSubmitError(null);
+          }}
+          aria-label="Ride date"
+          className={`w-full min-h-[46px] px-3 py-2 bg-white border rounded-xl text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900 ${
+            dateError ? 'border-rose-400 ring-1 ring-rose-300' : 'border-slate-200'
+          }`}
+        />
+
+        {rideDate && /^\d{4}-\d{2}-\d{2}$/.test(rideDate) && (
+          <div className="text-xs font-medium text-slate-500">{fmtWeekdayFullDate(rideDate)}</div>
+        )}
+
+        {dateError && <p className="text-[11px] font-semibold text-rose-600">{dateError}</p>}
+      </section>
+
+      {/* Card 3: Transport details */}
+      <RideStopsCard
+        rows={rows}
+        onChangeRows={(updater) => {
+          setRows(updater);
+          setSubmitError(null);
+        }}
+        rowErrors={rowErrors}
+        onClearRowError={(key, field) => {
+          setRowErrors((prev) => {
+            if (!prev[key]) return prev;
+            return { ...prev, [key]: { ...prev[key], [field]: undefined } };
+          });
+        }}
+        transports={transports}
+        actor={actor}
+      />
+
+      {/* Card 4: Charge for this ride */}
+      <RideChargeCard
+        charge={charge}
+        onChange={(val) => {
+          setCharge(val);
+          setChargeError(null);
+          setSubmitError(null);
+        }}
+        error={chargeError}
+      />
+
+      <ErrorBox message={submitError} />
+
+      <button
+        type="button"
+        onClick={handleSave}
+        disabled={saving}
+        className="w-full min-h-[48px] py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm transition cursor-pointer active:scale-[0.99] disabled:opacity-50"
+      >
+        {saving && <Loader2 className="w-4 h-4 animate-spin" />}
+        <span>Save ride</span>
+      </button>
     </div>
   );
 };

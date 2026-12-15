@@ -218,6 +218,7 @@
         "addedByUid": { "type": "string", "description": "UID of user who added the ride" },
         "addedByName": { "type": "string", "maxLength": 120, "description": "Name of user who added the ride" },
         "addedAt": { "type": "string", "format": "date-time", "description": "Server timestamp when ride was added" },
+        "editedAt": { "type": "string", "format": "date-time", "description": "Server timestamp when pending ride was last edited by driver" },
         "decidedByUid": { "type": "string", "description": "UID of owner/manager who approved or rejected" },
         "decidedByName": { "type": "string", "maxLength": 120, "description": "Name of approver/rejecter" },
         "decidedAt": { "type": "string", "format": "date-time", "description": "Server timestamp when approved or rejected" }
@@ -255,6 +256,18 @@
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp of creation" }
       },
       "required": ["driverUid", "driverName", "type", "amount", "mode", "date", "month", "note", "createdByUid", "createdByName", "createdAt"]
+    },
+    "RideSettings": {
+      "title": "RideSettings",
+      "description": "Owner-configured window of days drivers can backdate when adding or editing rides",
+      "type": "object",
+      "properties": {
+        "driverDaysBack": { "type": "integer", "enum": [1, 2, 3, 7], "description": "Number of days (1, 2, 3, or 7) drivers can backdate rides" },
+        "updatedByUid": { "type": "string", "description": "UID of owner/manager who updated settings" },
+        "updatedByName": { "type": "string", "maxLength": 120, "description": "Name of updater" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of update" }
+      },
+      "required": ["driverDaysBack", "updatedByUid", "updatedByName", "updatedAt"]
     }
   },
   "firestore": {
@@ -313,6 +326,10 @@
     "/driver_payments/{paymentId}": {
       "schema": { "$ref": "#/entities/DriverPayment" },
       "description": "Month-end payments and advances given to auto rickshaw drivers"
+    },
+    "/ride_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/RideSettings" },
+      "description": "Configuration for how many days back drivers can add or edit rides"
     }
   }
 }

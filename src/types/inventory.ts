@@ -869,6 +869,7 @@ export interface Ride {
   addedByUid: string;
   addedByName: string;
   addedAt: any; // Firestore serverTimestamp
+  editedAt?: any; // Firestore serverTimestamp when driver edits a pending ride
   decidedByUid?: string;
   decidedByName?: string;
   decidedAt?: any; // Firestore serverTimestamp
@@ -901,3 +902,11 @@ export interface DriverPayment {
   createdAt: any; // Firestore serverTimestamp
 }
 
+export type RideDaysBack = 1 | 2 | 3 | 7;
+
+export interface RideSettings {
+  driverDaysBack: RideDaysBack;
+  updatedByUid?: string;
+  updatedByName?: string;
+  updatedAt?: any; // Firestore serverTimestamp
+}

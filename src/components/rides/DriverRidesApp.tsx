@@ -1,6 +1,6 @@
 // Two-screen mobile-first interface for active Driver users ONLY:
 // Screen 1: "My rides" (statement like customer statement, Waiting for OK card, Share & PDF)
-// Screen 2: "Add ride" (Today / Yesterday only, multi-stop transports with inline add, charge)
+// Screen 2: "Add ride" / "Edit ride" (configured date window from ride_settings/config, multi-stop transports with inline add, charge)
 // Drivers have no side menu, no dashboard, and no access to any other page.
 
 import React, { useEffect, useMemo, useState } from 'react';
@@ -15,23 +15,29 @@ import {
   Lock,
   LogOut,
   MessageCircle,
+  Pencil,
   Plus,
   Truck,
   Wallet,
   X,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
-import { DriverPayment, Ride, RideStop, RideTransport } from '../../types/inventory';
+import { DriverPayment, Ride, RideDaysBack, RideStop, RideTransport } from '../../types/inventory';
 import {
   createDriverRide,
   createOrReuseRideTransport,
+  RidesActor,
+  updateDriverPendingRide,
   useDriverRides,
 } from '../../hooks/useRides';
 import {
   buildDriverStatement,
   buildDriverWhatsAppUrl,
   computeDriverDue,
+  DEFAULT_DRIVER_DAYS_BACK,
+  driverAllowedDateOptions,
   driverStatementPdf,
+  driverWindowCutoffISO,
   fmtDayMon,
   fmtDayMonYear,
   fmtDDMMYY,
@@ -41,10 +47,9 @@ import {
   fmtTableRupees,
   fmtTimestampIST,
   getDriverInitials,
+  isDateInDriverWindow,
   istCurrentMonth,
-  istDayBeforeYesterdayISO,
   istTodayISO,
-  istYesterdayISO,
   paymentModeLabel,
 } from '../../utils/ridesUtils';
 import { shareOrDownloadPdf } from '../../utils/tradePdf';
@@ -52,13 +57,65 @@ import { ErrorBox, Sheet, useBackClose, useToast } from '../trade/TradeUI';
 
 const ADD_NEW_TRANSPORT_VALUE = '__add_new_transport__';
 
-interface StopRowDraft {
+export interface StopRowDraft {
   key: string;
   transportId: string;
   parcels: string;
 }
 
-const makeStopKey = () => `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+export interface StopRowError {
+  transport?: string;
+  parcels?: string;
+}
+
+export const makeStopKey = () => `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+
+export function validateRideStopRows(
+  rows: StopRowDraft[],
+  transports: RideTransport[]
+): {
+  stops: RideStop[];
+  rowErrors: Record<string, StopRowError>;
+  hasError: boolean;
+} {
+  const rowErrors: Record<string, StopRowError> = {};
+  let hasError = false;
+  const seen = new Set<string>();
+  const stops: RideStop[] = [];
+
+  for (const row of rows) {
+    const err: StopRowError = {};
+    if (!row.transportId) {
+      err.transport = 'Choose a transport.';
+      hasError = true;
+    } else if (seen.has(row.transportId)) {
+      err.transport = 'Already chosen above.';
+      hasError = true;
+    } else {
+      seen.add(row.transportId);
+    }
+
+    const p = parseInt(row.parcels, 10);
+    if (!row.parcels || !Number.isFinite(p) || p < 1) {
+      err.parcels = 'Enter 1 or more.';
+      hasError = true;
+    }
+
+    if (err.transport || err.parcels) {
+      rowErrors[row.key] = err;
+    } else {
+      const t = transports.find((x) => x.id === row.transportId);
+      if (!t) {
+        rowErrors[row.key] = { transport: 'Choose a transport.' };
+        hasError = true;
+      } else {
+        stops.push({ transportId: t.id, transportName: t.name, parcels: p });
+      }
+    }
+  }
+
+  return { stops, rowErrors, hasError };
+}
 
 export interface DriverStatementViewProps {
   mode: 'driver' | 'owner';
@@ -69,8 +126,10 @@ export interface DriverStatementViewProps {
   error?: string | null;
   // Driver-mode props
   isTestingRole?: boolean;
+  driverDaysBack?: RideDaysBack;
   onSignOut?: () => void;
   onAddRide?: () => void;
+  onEditRide?: (ride: Ride) => void;
   resetMonthKey?: number;
   // Owner-mode props
   onBack?: () => void;
@@ -89,8 +148,10 @@ export const DriverStatementView: React.FC<DriverStatementViewProps> = ({
   loaded,
   error,
   isTestingRole = false,
+  driverDaysBack = DEFAULT_DRIVER_DAYS_BACK,
   onSignOut,
   onAddRide,
+  onEditRide,
   resetMonthKey = 0,
   onBack,
   onDecideRide,
@@ -543,7 +604,22 @@ export const DriverStatementView: React.FC<DriverStatementViewProps> = ({
   const sheets = (
     <>
       {detailRide && (
-        <RideDetailSheet ride={detailRide} onClose={() => setDetailRide(null)} />
+        <RideDetailSheet
+          ride={detailRide}
+          onClose={() => setDetailRide(null)}
+          onEdit={
+            !isOwnerMode &&
+            onEditRide &&
+            detailRide.status === 'pending' &&
+            isDateInDriverWindow(detailRide.rideDate, driverDaysBack)
+              ? () => {
+                  const target = detailRide;
+                  setDetailRide(null);
+                  onEditRide(target);
+                }
+              : undefined
+          }
+        />
       )}
       {detailPayment && (
         <PaymentDetailSheet payment={detailPayment} onClose={() => setDetailPayment(null)} />
@@ -579,24 +655,35 @@ export const DriverRidesApp: React.FC = () => {
   const driverUid = realUserUid || currentUser?.uid || '';
   const driverName = realUserName || currentUser?.displayName || 'Driver';
 
-  const { rides, transports, payments, loaded, error } = useDriverRides(driverUid, Boolean(driverUid));
+  const { rides, transports, payments, driverDaysBack, loaded, error } = useDriverRides(
+    driverUid,
+    Boolean(driverUid)
+  );
   const toast = useToast();
 
   const [screen, setScreen] = useState<'home' | 'add'>('home');
+  const [editingRide, setEditingRide] = useState<Ride | null>(null);
   const [resetMonthKey, setResetMonthKey] = useState(0);
 
-  if (screen === 'add') {
+  if (screen === 'add' || editingRide) {
     return (
       <>
         <DriverAddRideScreen
           driverUid={driverUid}
           driverName={driverName}
           transports={transports}
-          onBack={() => setScreen('home')}
+          driverDaysBack={driverDaysBack}
+          editRide={editingRide}
+          onBack={() => {
+            setEditingRide(null);
+            setScreen('home');
+          }}
           onSaved={() => {
+            const wasEdit = Boolean(editingRide);
+            setEditingRide(null);
             setResetMonthKey((k) => k + 1);
             setScreen('home');
-            toast.show('Ride sent for OK');
+            toast.show(wasEdit ? 'Ride updated' : 'Ride sent for OK');
           }}
         />
         {toast.view}
@@ -614,8 +701,16 @@ export const DriverRidesApp: React.FC = () => {
         loaded={loaded}
         error={error}
         isTestingRole={isTestingRole}
+        driverDaysBack={driverDaysBack}
         onSignOut={signOut}
-        onAddRide={() => setScreen('add')}
+        onAddRide={() => {
+          setEditingRide(null);
+          setScreen('add');
+        }}
+        onEditRide={(ride) => {
+          setEditingRide(ride);
+          setScreen('home');
+        }}
         resetMonthKey={resetMonthKey}
       />
       {toast.view}
@@ -624,40 +719,21 @@ export const DriverRidesApp: React.FC = () => {
 };
 
 // ---------------------------------------------------------------------------
-// Screen 2: Add Ride (Driver Only)
+// Shared Form Cards (Transport details + Charge) reused by Driver & Owner
 // ---------------------------------------------------------------------------
 
-const DriverAddRideScreen: React.FC<{
-  driverUid: string;
-  driverName: string;
+export const RideStopsCard: React.FC<{
+  rows: StopRowDraft[];
+  onChangeRows: React.Dispatch<React.SetStateAction<StopRowDraft[]>>;
+  rowErrors: Record<string, StopRowError>;
+  onClearRowError: (key: string, field: 'transport' | 'parcels') => void;
   transports: RideTransport[];
-  onBack: () => void;
-  onSaved: () => void;
-}> = ({ driverUid, driverName, transports, onBack, onSaved }) => {
-  const { isTestingRole } = useAuth();
-  useBackClose(true, onBack);
-
-  const todayISO = istTodayISO();
-  const yesterdayISO = istYesterdayISO();
-  const cutoffISO = istDayBeforeYesterdayISO();
-
-  const [rideDate, setRideDate] = useState<string>(todayISO);
-  const [rows, setRows] = useState<StopRowDraft[]>([
-    { key: makeStopKey(), transportId: '', parcels: '' },
-  ]);
-  const [charge, setCharge] = useState<string>('');
-  const [saving, setSaving] = useState(false);
-
-  // Inline "+ Add new transport" editor tied to a specific row key
+  actor: RidesActor;
+}> = ({ rows, onChangeRows, rowErrors, onClearRowError, transports, actor }) => {
   const [addingForKey, setAddingForKey] = useState<string | null>(null);
   const [newTransportName, setNewTransportName] = useState('');
   const [addingTransportBusy, setAddingTransportBusy] = useState(false);
   const [newTransportError, setNewTransportError] = useState<string | null>(null);
-
-  // Validation errors keyed by field
-  const [rowErrors, setRowErrors] = useState<Record<string, { transport?: string; parcels?: string }>>({});
-  const [chargeError, setChargeError] = useState<string | null>(null);
-  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const selectedIds = useMemo(
     () => new Set(rows.map((r) => r.transportId).filter(Boolean)),
@@ -668,27 +744,18 @@ const DriverAddRideScreen: React.FC<{
   const totalParcels = rows.reduce((sum, r) => sum + (parseInt(r.parcels, 10) || 0), 0);
 
   const updateRow = (key: string, patch: Partial<StopRowDraft>) => {
-    setRows((prev) => prev.map((r) => (r.key === key ? { ...r, ...patch } : r)));
-    setRowErrors((prev) => {
-      if (!prev[key]) return prev;
-      const next = { ...prev };
-      next[key] = {
-        ...next[key],
-        ...(patch.transportId !== undefined ? { transport: undefined } : {}),
-        ...(patch.parcels !== undefined ? { parcels: undefined } : {}),
-      };
-      return next;
-    });
-    setSubmitError(null);
+    onChangeRows((prev) => prev.map((r) => (r.key === key ? { ...r, ...patch } : r)));
+    if (patch.transportId !== undefined) onClearRowError(key, 'transport');
+    if (patch.parcels !== undefined) onClearRowError(key, 'parcels');
   };
 
   const addStopRow = () => {
-    setRows((prev) => [...prev, { key: makeStopKey(), transportId: '', parcels: '' }]);
+    onChangeRows((prev) => [...prev, { key: makeStopKey(), transportId: '', parcels: '' }]);
   };
 
   const removeStopRow = (key: string) => {
     if (rows.length <= 1) return;
-    setRows((prev) => prev.filter((r) => r.key !== key));
+    onChangeRows((prev) => prev.filter((r) => r.key !== key));
     if (addingForKey === key) {
       setAddingForKey(null);
       setNewTransportName('');
@@ -706,12 +773,7 @@ const DriverAddRideScreen: React.FC<{
     setAddingTransportBusy(true);
     setNewTransportError(null);
     try {
-      const { transport } = await createOrReuseRideTransport(
-        trimmed,
-        { uid: driverUid, name: driverName },
-        transports
-      );
-      // Check if this transport is already selected in another row
+      const { transport } = await createOrReuseRideTransport(trimmed, actor, transports);
       const usedElsewhere = rows.some(
         (r) => r.key !== addingForKey && r.transportId === transport.id
       );
@@ -729,41 +791,257 @@ const DriverAddRideScreen: React.FC<{
     }
   };
 
+  return (
+    <section className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs space-y-3">
+      <div className="flex items-center gap-2">
+        <Truck className="w-4 h-4 text-slate-500" />
+        <h2 className="text-sm font-bold text-slate-900">Transport details</h2>
+      </div>
+
+      <div className="space-y-3">
+        {rows.map((row, idx) => {
+          const err = rowErrors[row.key];
+          const isAddingHere = addingForKey === row.key;
+
+          return (
+            <div key={row.key} className="space-y-2">
+              <div className="flex items-start gap-2">
+                <div className="flex-1 min-w-0">
+                  {idx === 0 && (
+                    <div className="text-[11px] font-bold text-slate-500 mb-1">Transport</div>
+                  )}
+                  <select
+                    value={row.transportId}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === ADD_NEW_TRANSPORT_VALUE) {
+                        setAddingForKey(row.key);
+                        setNewTransportName('');
+                        setNewTransportError(null);
+                        return;
+                      }
+                      updateRow(row.key, { transportId: val });
+                    }}
+                    aria-label={`Transport ${idx + 1}`}
+                    className={`w-full min-h-[44px] px-3 py-2 bg-white border rounded-xl text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900 ${
+                      err?.transport ? 'border-rose-400 ring-1 ring-rose-300' : 'border-slate-200'
+                    }`}
+                  >
+                    <option value="">Select transport…</option>
+                    {transports.map((t) => {
+                      const takenByOther = selectedIds.has(t.id) && row.transportId !== t.id;
+                      return (
+                        <option key={t.id} value={t.id} disabled={takenByOther}>
+                          {t.name}
+                          {takenByOther ? ' (added)' : ''}
+                        </option>
+                      );
+                    })}
+                    <option value={ADD_NEW_TRANSPORT_VALUE}>+ Add new transport</option>
+                  </select>
+                  {err?.transport && (
+                    <p className="text-[11px] font-semibold text-rose-600 mt-1">{err.transport}</p>
+                  )}
+                </div>
+
+                <div className="w-24 shrink-0">
+                  {idx === 0 && (
+                    <div className="text-[11px] font-bold text-slate-500 mb-1">Parcels</div>
+                  )}
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    value={row.parcels}
+                    onChange={(e) => {
+                      const digits = e.target.value.replace(/\D/g, '').slice(0, 4);
+                      updateRow(row.key, { parcels: digits });
+                    }}
+                    placeholder="0"
+                    aria-label={`Parcels for transport ${idx + 1}`}
+                    className={`w-full min-h-[44px] px-3 py-2 bg-white border rounded-xl text-sm font-mono tabular-nums text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900 ${
+                      err?.parcels ? 'border-rose-400 ring-1 ring-rose-300' : 'border-slate-200'
+                    }`}
+                  />
+                  {err?.parcels && (
+                    <p className="text-[11px] font-semibold text-rose-600 mt-1">{err.parcels}</p>
+                  )}
+                </div>
+
+                {rows.length > 1 && (
+                  <div className={idx === 0 ? 'pt-5' : ''}>
+                    <button
+                      type="button"
+                      onClick={() => removeStopRow(row.key)}
+                      aria-label="Remove transport line"
+                      className="min-h-[44px] min-w-[40px] rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 flex items-center justify-center transition cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {isAddingHere && (
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                  <div className="text-[11px] font-bold text-slate-600">New transport name</div>
+                  <input
+                    type="text"
+                    value={newTransportName}
+                    onChange={(e) => {
+                      setNewTransportName(e.target.value);
+                      setNewTransportError(null);
+                    }}
+                    placeholder="e.g. Patel Roadlines"
+                    autoFocus
+                    className="w-full min-h-[42px] px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                  />
+                  {newTransportError && (
+                    <p className="text-[11px] font-semibold text-rose-600">{newTransportError}</p>
+                  )}
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleSaveNewTransport}
+                      disabled={addingTransportBusy}
+                      className="flex-1 min-h-[40px] px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      {addingTransportBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>Add</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAddingForKey(null);
+                        setNewTransportName('');
+                        setNewTransportError(null);
+                      }}
+                      disabled={addingTransportBusy}
+                      className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-slate-600 text-xs font-semibold hover:bg-slate-100 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      <button
+        type="button"
+        onClick={addStopRow}
+        className="w-full min-h-[44px] py-2.5 px-3 rounded-xl border border-dashed border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400 text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer"
+      >
+        <Plus className="w-3.5 h-3.5" />
+        <span>Add another transport</span>
+      </button>
+
+      <div className="text-xs font-semibold text-slate-500 text-center">
+        {totalTransports} {totalTransports === 1 ? 'transport' : 'transports'} · {totalParcels}{' '}
+        {totalParcels === 1 ? 'parcel' : 'parcels'}
+      </div>
+    </section>
+  );
+};
+
+export const RideChargeCard: React.FC<{
+  charge: string;
+  onChange: (val: string) => void;
+  error?: string | null;
+}> = ({ charge, onChange, error }) => (
+  <section className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs space-y-2">
+    <label className="block">
+      <span className="block text-sm font-bold text-slate-900 mb-2">Charge for this ride</span>
+      <div className="relative">
+        <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-base font-bold text-slate-400 font-mono">
+          ₹
+        </span>
+        <input
+          type="text"
+          inputMode="numeric"
+          pattern="[0-9]*"
+          value={charge}
+          onChange={(e) => {
+            const digits = e.target.value.replace(/\D/g, '').slice(0, 6);
+            onChange(digits);
+          }}
+          placeholder="0"
+          className={`w-full min-h-[48px] pl-9 pr-4 py-2.5 bg-white border rounded-xl text-lg font-bold font-mono tabular-nums text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900 ${
+            error ? 'border-rose-400 ring-1 ring-rose-300' : 'border-slate-200'
+          }`}
+        />
+      </div>
+      {error && <p className="text-[11px] font-semibold text-rose-600 mt-1.5">{error}</p>}
+    </label>
+  </section>
+);
+
+// ---------------------------------------------------------------------------
+// Screen 2: Add / Edit Ride (Driver Only)
+// ---------------------------------------------------------------------------
+
+const DriverAddRideScreen: React.FC<{
+  driverUid: string;
+  driverName: string;
+  transports: RideTransport[];
+  driverDaysBack: RideDaysBack;
+  editRide?: Ride | null;
+  onBack: () => void;
+  onSaved: () => void;
+}> = ({ driverUid, driverName, transports, driverDaysBack, editRide, onBack, onSaved }) => {
+  const { isTestingRole } = useAuth();
+  useBackClose(true, onBack);
+
+  const todayISO = istTodayISO();
+  const dateOptions = useMemo(
+    () => driverAllowedDateOptions(driverDaysBack),
+    [driverDaysBack]
+  );
+  const cutoffISO = useMemo(
+    () => driverWindowCutoffISO(driverDaysBack),
+    [driverDaysBack]
+  );
+
+  const [rideDate, setRideDate] = useState<string>(() => editRide?.rideDate || todayISO);
+  const [rows, setRows] = useState<StopRowDraft[]>(() =>
+    editRide && editRide.stops.length > 0
+      ? editRide.stops.map((s) => ({
+          key: makeStopKey(),
+          transportId: s.transportId,
+          parcels: String(s.parcels),
+        }))
+      : [{ key: makeStopKey(), transportId: '', parcels: '' }]
+  );
+  const [charge, setCharge] = useState<string>(() =>
+    editRide ? String(Math.round(editRide.charge || 0)) : ''
+  );
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!isDateInDriverWindow(rideDate, driverDaysBack)) {
+      setRideDate(todayISO);
+    }
+  }, [driverDaysBack, rideDate, todayISO]);
+
+  // Validation errors keyed by field
+  const [rowErrors, setRowErrors] = useState<Record<string, StopRowError>>({});
+  const [dateError, setDateError] = useState<string | null>(null);
+  const [chargeError, setChargeError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
   const handleSaveRide = async () => {
-    const nextRowErrors: Record<string, { transport?: string; parcels?: string }> = {};
-    let hasError = false;
-    const seen = new Set<string>();
-    const stops: RideStop[] = [];
+    const { stops, rowErrors: nextRowErrors, hasError: stopErr } = validateRideStopRows(
+      rows,
+      transports
+    );
+    let hasError = stopErr;
 
-    for (const row of rows) {
-      const err: { transport?: string; parcels?: string } = {};
-      if (!row.transportId) {
-        err.transport = 'Choose a transport.';
-        hasError = true;
-      } else if (seen.has(row.transportId)) {
-        err.transport = 'Already chosen above.';
-        hasError = true;
-      } else {
-        seen.add(row.transportId);
-      }
-
-      const p = parseInt(row.parcels, 10);
-      if (!row.parcels || !Number.isFinite(p) || p < 1) {
-        err.parcels = 'Enter 1 or more.';
-        hasError = true;
-      }
-
-      if (err.transport || err.parcels) {
-        nextRowErrors[row.key] = err;
-      } else {
-        const t = transports.find((x) => x.id === row.transportId);
-        if (!t) {
-          nextRowErrors[row.key] = { transport: 'Choose a transport.' };
-          hasError = true;
-        } else {
-          stops.push({ transportId: t.id, transportName: t.name, parcels: p });
-        }
-      }
+    let nextDateError: string | null = null;
+    if (!isDateInDriverWindow(rideDate, driverDaysBack)) {
+      nextDateError = `Choose a date from ${fmtDayMon(dateOptions[dateOptions.length - 1]?.iso)} to today.`;
+      hasError = true;
     }
 
     const parsedCharge = parseInt(charge, 10);
@@ -774,6 +1052,7 @@ const DriverAddRideScreen: React.FC<{
     }
 
     setRowErrors(nextRowErrors);
+    setDateError(nextDateError);
     setChargeError(nextChargeError);
     setSubmitError(null);
 
@@ -781,15 +1060,26 @@ const DriverAddRideScreen: React.FC<{
 
     setSaving(true);
     try {
-      await createDriverRide({
-        driverUid,
-        driverName,
-        rideDate,
-        stops,
-        charge: parsedCharge,
-        addedByUid: driverUid,
-        addedByName: driverName,
-      });
+      if (editRide) {
+        await updateDriverPendingRide(
+          editRide.id,
+          { rideDate, stops, charge: parsedCharge },
+          driverDaysBack
+        );
+      } else {
+        await createDriverRide(
+          {
+            driverUid,
+            driverName,
+            rideDate,
+            stops,
+            charge: parsedCharge,
+            addedByUid: driverUid,
+            addedByName: driverName,
+          },
+          driverDaysBack
+        );
+      }
       onSaved();
     } catch (err: any) {
       setSubmitError(err?.message || 'Could not save ride.');
@@ -797,6 +1087,15 @@ const DriverAddRideScreen: React.FC<{
       setSaving(false);
     }
   };
+
+  const dateGridCls =
+    dateOptions.length === 1
+      ? 'grid grid-cols-1 gap-2.5'
+      : dateOptions.length === 2
+      ? 'grid grid-cols-2 gap-2.5'
+      : dateOptions.length === 3
+      ? 'grid grid-cols-2 sm:grid-cols-3 gap-2.5'
+      : 'grid grid-cols-2 sm:grid-cols-4 gap-2.5';
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 font-sans antialiased">
@@ -816,7 +1115,9 @@ const DriverAddRideScreen: React.FC<{
               <ArrowLeft className="w-5 h-5" />
             </button>
             <div className="min-w-0">
-              <h1 className="text-base font-bold text-slate-900 leading-tight">Add ride</h1>
+              <h1 className="text-base font-bold text-slate-900 leading-tight">
+                {editRide ? 'Edit ride' : 'Add ride'}
+              </h1>
               <p className="text-xs text-slate-500 mt-0.5">{fmtDayMonYear(todayISO)}</p>
             </div>
           </div>
@@ -832,45 +1133,34 @@ const DriverAddRideScreen: React.FC<{
             <h2 className="text-sm font-bold text-slate-900">Ride date</h2>
           </div>
 
-          <div className="grid grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              onClick={() => setRideDate(todayISO)}
-              className={`min-h-[56px] px-3 py-2.5 rounded-xl border text-left transition cursor-pointer active:scale-[0.98] ${
-                rideDate === todayISO
-                  ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
-                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-              }`}
-            >
-              <div className="text-xs font-bold">Today</div>
-              <div
-                className={`text-xs mt-0.5 ${
-                  rideDate === todayISO ? 'text-slate-300' : 'text-slate-500'
-                }`}
-              >
-                {fmtDayMon(todayISO)}
-              </div>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setRideDate(yesterdayISO)}
-              className={`min-h-[56px] px-3 py-2.5 rounded-xl border text-left transition cursor-pointer active:scale-[0.98] ${
-                rideDate === yesterdayISO
-                  ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
-                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-              }`}
-            >
-              <div className="text-xs font-bold">Yesterday</div>
-              <div
-                className={`text-xs mt-0.5 ${
-                  rideDate === yesterdayISO ? 'text-slate-300' : 'text-slate-500'
-                }`}
-              >
-                {fmtDayMon(yesterdayISO)}
-              </div>
-            </button>
+          <div className={dateGridCls}>
+            {dateOptions.map((opt) => {
+              const active = rideDate === opt.iso;
+              return (
+                <button
+                  key={opt.iso}
+                  type="button"
+                  onClick={() => {
+                    setRideDate(opt.iso);
+                    setDateError(null);
+                    setSubmitError(null);
+                  }}
+                  className={`min-h-[56px] px-3 py-2.5 rounded-xl border text-left transition cursor-pointer active:scale-[0.98] ${
+                    active
+                      ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <div className="text-xs font-bold">{opt.label}</div>
+                  <div className={`text-xs mt-0.5 ${active ? 'text-slate-300' : 'text-slate-500'}`}>
+                    {opt.subLabel}
+                  </div>
+                </button>
+              );
+            })}
           </div>
+
+          {dateError && <p className="text-[11px] font-semibold text-rose-600">{dateError}</p>}
 
           <div className="flex items-start gap-2 text-[11px] text-slate-500 leading-relaxed pt-0.5">
             <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
@@ -881,198 +1171,33 @@ const DriverAddRideScreen: React.FC<{
         </section>
 
         {/* Card 2: Transport details */}
-        <section className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs space-y-3">
-          <div className="flex items-center gap-2">
-            <Truck className="w-4 h-4 text-slate-500" />
-            <h2 className="text-sm font-bold text-slate-900">Transport details</h2>
-          </div>
-
-          <div className="space-y-3">
-            {rows.map((row, idx) => {
-              const err = rowErrors[row.key];
-              const isAddingHere = addingForKey === row.key;
-
-              return (
-                <div key={row.key} className="space-y-2">
-                  <div className="flex items-start gap-2">
-                    <div className="flex-1 min-w-0">
-                      {idx === 0 && (
-                        <div className="text-[11px] font-bold text-slate-500 mb-1">Transport</div>
-                      )}
-                      <select
-                        value={row.transportId}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (val === ADD_NEW_TRANSPORT_VALUE) {
-                            setAddingForKey(row.key);
-                            setNewTransportName('');
-                            setNewTransportError(null);
-                            return;
-                          }
-                          updateRow(row.key, { transportId: val });
-                        }}
-                        aria-label={`Transport ${idx + 1}`}
-                        className={`w-full min-h-[44px] px-3 py-2 bg-white border rounded-xl text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900 ${
-                          err?.transport ? 'border-rose-400 ring-1 ring-rose-300' : 'border-slate-200'
-                        }`}
-                      >
-                        <option value="">Select transport…</option>
-                        {transports.map((t) => {
-                          const takenByOther =
-                            selectedIds.has(t.id) && row.transportId !== t.id;
-                          return (
-                            <option key={t.id} value={t.id} disabled={takenByOther}>
-                              {t.name}
-                              {takenByOther ? ' (added)' : ''}
-                            </option>
-                          );
-                        })}
-                        <option value={ADD_NEW_TRANSPORT_VALUE}>+ Add new transport</option>
-                      </select>
-                      {err?.transport && (
-                        <p className="text-[11px] font-semibold text-rose-600 mt-1">
-                          {err.transport}
-                        </p>
-                      )}
-                    </div>
-
-                    <div className="w-24 shrink-0">
-                      {idx === 0 && (
-                        <div className="text-[11px] font-bold text-slate-500 mb-1">Parcels</div>
-                      )}
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        pattern="[0-9]*"
-                        value={row.parcels}
-                        onChange={(e) => {
-                          const digits = e.target.value.replace(/\D/g, '').slice(0, 4);
-                          updateRow(row.key, { parcels: digits });
-                        }}
-                        placeholder="0"
-                        aria-label={`Parcels for transport ${idx + 1}`}
-                        className={`w-full min-h-[44px] px-3 py-2 bg-white border rounded-xl text-sm font-mono tabular-nums text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900 ${
-                          err?.parcels ? 'border-rose-400 ring-1 ring-rose-300' : 'border-slate-200'
-                        }`}
-                      />
-                      {err?.parcels && (
-                        <p className="text-[11px] font-semibold text-rose-600 mt-1">
-                          {err.parcels}
-                        </p>
-                      )}
-                    </div>
-
-                    {rows.length > 1 && (
-                      <div className={idx === 0 ? 'pt-5' : ''}>
-                        <button
-                          type="button"
-                          onClick={() => removeStopRow(row.key)}
-                          aria-label="Remove transport line"
-                          className="min-h-[44px] min-w-[40px] rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 flex items-center justify-center transition cursor-pointer"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Inline "+ Add new transport" input */}
-                  {isAddingHere && (
-                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
-                      <div className="text-[11px] font-bold text-slate-600">New transport name</div>
-                      <input
-                        type="text"
-                        value={newTransportName}
-                        onChange={(e) => {
-                          setNewTransportName(e.target.value);
-                          setNewTransportError(null);
-                        }}
-                        placeholder="e.g. Patel Roadlines"
-                        autoFocus
-                        className="w-full min-h-[42px] px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900"
-                      />
-                      {newTransportError && (
-                        <p className="text-[11px] font-semibold text-rose-600">
-                          {newTransportError}
-                        </p>
-                      )}
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={handleSaveNewTransport}
-                          disabled={addingTransportBusy}
-                          className="flex-1 min-h-[40px] px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                        >
-                          {addingTransportBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                          <span>Add</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAddingForKey(null);
-                            setNewTransportName('');
-                            setNewTransportError(null);
-                          }}
-                          disabled={addingTransportBusy}
-                          className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-slate-600 text-xs font-semibold hover:bg-slate-100 cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-
-          <button
-            type="button"
-            onClick={addStopRow}
-            className="w-full min-h-[44px] py-2.5 px-3 rounded-xl border border-dashed border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400 text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Add another transport</span>
-          </button>
-
-          <div className="text-xs font-semibold text-slate-500 text-center">
-            {totalTransports} {totalTransports === 1 ? 'transport' : 'transports'} · {totalParcels}{' '}
-            {totalParcels === 1 ? 'parcel' : 'parcels'}
-          </div>
-        </section>
+        <RideStopsCard
+          rows={rows}
+          onChangeRows={(updater) => {
+            setRows(updater);
+            setSubmitError(null);
+          }}
+          rowErrors={rowErrors}
+          onClearRowError={(key, field) => {
+            setRowErrors((prev) => {
+              if (!prev[key]) return prev;
+              return { ...prev, [key]: { ...prev[key], [field]: undefined } };
+            });
+          }}
+          transports={transports}
+          actor={{ uid: driverUid, name: driverName }}
+        />
 
         {/* Card 3: Charge for this ride */}
-        <section className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs space-y-2">
-          <label className="block">
-            <span className="block text-sm font-bold text-slate-900 mb-2">
-              Charge for this ride
-            </span>
-            <div className="relative">
-              <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-base font-bold text-slate-400 font-mono">
-                ₹
-              </span>
-              <input
-                type="text"
-                inputMode="numeric"
-                pattern="[0-9]*"
-                value={charge}
-                onChange={(e) => {
-                  const digits = e.target.value.replace(/\D/g, '').slice(0, 6);
-                  setCharge(digits);
-                  setChargeError(null);
-                  setSubmitError(null);
-                }}
-                placeholder="0"
-                className={`w-full min-h-[48px] pl-9 pr-4 py-2.5 bg-white border rounded-xl text-lg font-bold font-mono tabular-nums text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900 ${
-                  chargeError ? 'border-rose-400 ring-1 ring-rose-300' : 'border-slate-200'
-                }`}
-              />
-            </div>
-            {chargeError && (
-              <p className="text-[11px] font-semibold text-rose-600 mt-1.5">{chargeError}</p>
-            )}
-          </label>
-        </section>
+        <RideChargeCard
+          charge={charge}
+          onChange={(val) => {
+            setCharge(val);
+            setChargeError(null);
+            setSubmitError(null);
+          }}
+          error={chargeError}
+        />
 
         <ErrorBox message={submitError} />
 
@@ -1100,9 +1225,14 @@ const DriverAddRideScreen: React.FC<{
 // Shared Detail Sheets (Ride & Payment)
 // ---------------------------------------------------------------------------
 
-export const RideDetailSheet: React.FC<{ ride: Ride; onClose: () => void }> = ({
+export const RideDetailSheet: React.FC<{
+  ride: Ride;
+  onClose: () => void;
+  onEdit?: () => void;
+}> = ({
   ride,
   onClose,
+  onEdit,
 }) => {
   const stopCount = ride.stops.length;
   return (
@@ -1168,6 +1298,11 @@ export const RideDetailSheet: React.FC<{ ride: Ride; onClose: () => void }> = ({
           Added by <b className="text-slate-900">{ride.addedByName || ride.driverName}</b> ·{' '}
           {fmtTimestampIST(ride.addedAt)}
         </div>
+        {ride.editedAt && (
+          <div>
+            Edited · {fmtTimestampIST(ride.editedAt)}
+          </div>
+        )}
         {ride.status === 'approved' && (
           <div>
             Approved by <b className="text-slate-900">{ride.decidedByName || 'Owner'}</b> ·{' '}
@@ -1180,6 +1315,17 @@ export const RideDetailSheet: React.FC<{ ride: Ride; onClose: () => void }> = ({
           </div>
         )}
       </div>
+
+      {onEdit && (
+        <button
+          type="button"
+          onClick={onEdit}
+          className="w-full min-h-[46px] py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold inline-flex items-center justify-center gap-2 transition cursor-pointer active:scale-[0.99]"
+        >
+          <Pencil className="w-4 h-4" />
+          <span>Edit ride</span>
+        </button>
+      )}
     </Sheet>
   );
 };
