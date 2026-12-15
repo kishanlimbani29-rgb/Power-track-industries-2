@@ -268,16 +268,17 @@ service cloud.firestore {
       allow delete: if canDeleteItems() && isValidId(itemId);
       // Same permissions as before; field check first and no repeated checks, to keep the rule short.
       allow update: if isValidId(itemId) && (
-        canEditItems() || (
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['quantity', 'unitCost', 'location', 'updatedAt', 'lastUpdatedBy', 'lastMovementReason', 'lastMovementType', 'photoThumb', 'photoUpdatedAt']) &&
-          canAuditRequests()
+        (
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['quantity', 'unitCost', 'updatedAt', 'lastUpdatedBy', 'lastMovementReason', 'lastMovementType']) &&
+          canReceivePurchase()
         ) || (
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['quantity', 'updatedAt', 'lastUpdatedBy', 'lastMovementReason', 'lastMovementType']) &&
           canMoveStockAnyReason()
         ) || (
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['quantity', 'unitCost', 'updatedAt', 'lastUpdatedBy', 'lastMovementReason', 'lastMovementType']) &&
-          canReceivePurchase()
-        )
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['quantity', 'unitCost', 'location', 'updatedAt', 'lastUpdatedBy', 'lastMovementReason', 'lastMovementType', 'photoThumb', 'photoUpdatedAt']) &&
+          canAuditRequests()
+        ) ||
+        canEditItems()
       );
     }
 
@@ -500,41 +501,49 @@ service cloud.firestore {
         request.resource.data.createdBy == request.auth.uid &&
         request.resource.data.status == 'ordered' &&
         request.resource.data.amountPaid == 0;
+      // Same permissions as before. Each branch checks the document first and the (costly) role switch last,
+      // so a request only pays for the one branch that matches; keeps non-owner roles under Firestore's 1,000-step limit.
       allow update: if isValidId(purchaseId) && (
-        // Edit purchase order by authorized user
-        (
-          canEditPurchase() && resource.data.status == 'ordered' &&
-          resource.data.receipts.size() == 0 &&
-          onlyChanges(['supplier', 'lines', 'subtotal', 'gstTotal', 'grandTotal', 'expectedDate', 'notes', 'updatedAt'])
-        ) ||
-        // Edit a saved purchase whose goods are in stock (stock is adjusted in the same transaction)
-        (
-          canEditPurchase() && resource.data.status == 'received' &&
-          onlyChanges(['supplier', 'lines', 'subtotal', 'gstTotal', 'grandTotal', 'notes', 'receivedQty', 'receipts', 'returnStatus', 'paymentStatus', 'updatedAt'])
-        ) ||
-        // Cancel: only while nothing has been received
-        (
-          canCreatePurchase() && resource.data.status == 'ordered' &&
-          request.resource.data.status == 'cancelled' &&
-          resource.data.receipts.size() == 0 && resource.data.amountPaid == 0 &&
-          onlyChanges(['status', 'cancelledAt', 'cancelledBy', 'cancelReason', 'paymentStatus', 'updatedAt'])
-        ) ||
         // Receive goods
         (
-          canReceivePurchase() && resource.data.status in ['ordered', 'partly_received'] &&
+          resource.data.status in ['ordered', 'partly_received'] &&
           request.resource.data.status in ['partly_received', 'received'] &&
           request.resource.data.receipts.size() == resource.data.receipts.size() + 1 &&
-          onlyChanges(['receivedQty', 'receipts', 'status', 'paymentStatus', 'updatedAt'])
+          onlyChanges(['receivedQty', 'receipts', 'status', 'paymentStatus', 'updatedAt']) &&
+          canReceivePurchase()
         ) ||
         // Payments and refunds
         (
-          canRecordPurchasePayments() && resource.data.status != 'cancelled' &&
-          onlyChanges(['payments', 'amountPaid', 'refunds', 'refundedTotal', 'paymentStatus', 'updatedAt'])
+          resource.data.status != 'cancelled' &&
+          onlyChanges(['payments', 'amountPaid', 'refunds', 'refundedTotal', 'paymentStatus', 'updatedAt']) &&
+          canRecordPurchasePayments()
+        ) ||
+        // Edit purchase order by authorized user
+        (
+          resource.data.status == 'ordered' &&
+          resource.data.receipts.size() == 0 &&
+          onlyChanges(['supplier', 'lines', 'subtotal', 'gstTotal', 'grandTotal', 'expectedDate', 'notes', 'updatedAt']) &&
+          canEditPurchase()
+        ) ||
+        // Edit a saved purchase whose goods are in stock (stock is adjusted in the same transaction)
+        (
+          resource.data.status == 'received' &&
+          onlyChanges(['supplier', 'lines', 'subtotal', 'gstTotal', 'grandTotal', 'notes', 'receivedQty', 'receipts', 'returnStatus', 'paymentStatus', 'updatedAt']) &&
+          canEditPurchase()
+        ) ||
+        // Cancel: only while nothing has been received
+        (
+          resource.data.status == 'ordered' &&
+          request.resource.data.status == 'cancelled' &&
+          resource.data.receipts.size() == 0 && resource.data.amountPaid == 0 &&
+          onlyChanges(['status', 'cancelledAt', 'cancelledBy', 'cancelReason', 'paymentStatus', 'updatedAt']) &&
+          canCreatePurchase()
         ) ||
         // Returns (debit notes)
         (
-          (canCreatePurchaseReturn() || canEditPurchaseReturn() || canDeletePurchaseReturn()) && resource.data.status in ['partly_received', 'received'] &&
-          onlyChanges(['returnedQty', 'returnsTotal', 'returnStatus', 'paymentStatus', 'updatedAt'])
+          resource.data.status in ['partly_received', 'received'] &&
+          onlyChanges(['returnedQty', 'returnsTotal', 'returnStatus', 'paymentStatus', 'updatedAt']) &&
+          (canCreatePurchaseReturn() || canEditPurchaseReturn() || canDeletePurchaseReturn())
         )
       );
       allow delete: if isValidId(purchaseId) && canDeletePurchase();
