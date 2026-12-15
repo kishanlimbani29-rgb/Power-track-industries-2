@@ -391,6 +391,76 @@ service cloud.firestore {
       allow delete: if isValidId(saleId) && canDeleteSales();
     }
 
+    // 10b. Sales Bill Numbers & Financial-Year Series
+    function isValidBillNoDocId(id) {
+      return id is string && id.size() > 0 && id.size() <= 256 && !id.matches('^__.*__$');
+    }
+
+    function isValidBillNumberCreate(data) {
+      return data.keys().hasAll(['fy', 'billNo', 'saleId', 'customerName', 'billDate', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['fy', 'billNo', 'saleId', 'customerName', 'billDate', 'createdBy', 'createdAt']) &&
+        data.fy is string && data.fy.matches('^\\d{4}-\\d{2}$') &&
+        data.billNo is string && data.billNo.size() > 0 && data.billNo.size() <= 100 &&
+        data.saleId is string && data.saleId.size() > 0 && data.saleId.size() <= 128 &&
+        data.customerName is string && data.customerName.size() <= 200 &&
+        data.billDate is string && data.billDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.createdBy == request.auth.uid &&
+        data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64;
+    }
+
+    match /bill_numbers/{billId} {
+      allow get: if canViewSales() && isValidBillNoDocId(billId);
+      allow list: if canViewSales();
+      allow create: if (canCreateSales() || canEditSales()) &&
+        isValidBillNoDocId(billId) &&
+        isValidBillNumberCreate(request.resource.data);
+      allow update: if false;
+      allow delete: if (canCreateSales() || canEditSales() || canDeleteSales()) && isValidBillNoDocId(billId);
+    }
+
+    function isValidBillSeriesCreate(seriesId, data) {
+      return (
+        seriesId == '_backfill' &&
+        data.keys().hasAll(['done', 'doneAt']) &&
+        data.keys().hasOnly(['done', 'doneAt']) &&
+        data.done == true &&
+        data.doneAt is string && data.doneAt.size() > 0 && data.doneAt.size() <= 64
+      ) || (
+        seriesId.matches('^\\d{4}-\\d{2}$') &&
+        data.keys().hasAll(['highest', 'updatedAt']) &&
+        data.keys().hasOnly(['highest', 'updatedAt']) &&
+        data.highest is number && data.highest >= 0 &&
+        data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64
+      );
+    }
+
+    function isValidBillSeriesUpdate(seriesId, newData, oldData) {
+      return (
+        seriesId == '_backfill' &&
+        onlyChanges(['done', 'doneAt']) &&
+        newData.done == true &&
+        newData.doneAt is string && newData.doneAt.size() > 0 && newData.doneAt.size() <= 64
+      ) || (
+        seriesId.matches('^\\d{4}-\\d{2}$') &&
+        onlyChanges(['highest', 'updatedAt']) &&
+        newData.highest is number &&
+        newData.highest >= oldData.get('highest', 0) &&
+        newData.updatedAt is string && newData.updatedAt.size() > 0 && newData.updatedAt.size() <= 64
+      );
+    }
+
+    match /bill_series/{seriesId} {
+      allow get: if canViewSales() && isValidId(seriesId);
+      allow list: if canViewSales();
+      allow create: if (canCreateSales() || canEditSales()) &&
+        isValidId(seriesId) &&
+        isValidBillSeriesCreate(seriesId, request.resource.data);
+      allow update: if (canCreateSales() || canEditSales()) &&
+        isValidId(seriesId) &&
+        isValidBillSeriesUpdate(seriesId, request.resource.data, resource.data);
+      allow delete: if false;
+    }
+
     // 11. Sales returns (credit notes)
     match /sales_returns/{returnId} {
       allow get: if canViewSales() && isValidId(returnId);

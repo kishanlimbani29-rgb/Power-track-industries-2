@@ -25,7 +25,7 @@ export const SALE_PAY_STATUS: Record<string, { label: string; tone: Tone }> = {
   refund_due: { label: 'Refund due', tone: 'amber' },
 };
 
-export type SaleMenuItem = { label: string; tone: 'indigo' | 'amber' | 'rose'; onClick: () => void };
+export type SaleMenuItem = { label: string; tone: 'emerald' | 'indigo' | 'amber' | 'rose'; onClick: () => void };
 
 export const saleToLocalDayKey = (iso?: string): string => {
   if (!iso) return todayISODate();
@@ -176,10 +176,14 @@ export const SaleDetailPage: React.FC<{
     ...(sale.refunds || []).map((p) => ({ ...p, refund: true })),
   ];
   const toneCls: Record<SaleMenuItem['tone'], string> = {
+    emerald: 'text-emerald-700',
     indigo: 'text-indigo-700',
     amber: 'text-amber-700',
     rose: 'text-rose-600',
   };
+  const allMenuItems: SaleMenuItem[] = onReceive
+    ? [{ label: '₹ Receive payment', tone: 'emerald', onClick: onReceive }, ...menuItems]
+    : menuItems;
   const STRIP: Record<string, { box: string; dot: string; text: string }> = {
     rose: { box: 'bg-rose-50 border-rose-200', dot: 'bg-rose-600', text: 'text-rose-800' },
     amber: { box: 'bg-amber-50 border-amber-200', dot: 'bg-amber-500', text: 'text-amber-800' },
@@ -219,7 +223,7 @@ export const SaleDetailPage: React.FC<{
           {billNo ? `Bill ${billNo}` : 'Bill'}
         </div>
         {pdf}
-        {(menuItems.length > 0 || menuNote) && (
+        {(allMenuItems.length > 0 || menuNote) && (
           <div className="relative shrink-0">
             <button
               type="button"
@@ -233,7 +237,7 @@ export const SaleDetailPage: React.FC<{
               <>
                 <div className="fixed inset-0 z-10" onClick={() => setMenuOpen(false)} />
                 <div className="absolute right-0 top-11 z-20 w-52 bg-white rounded-xl shadow-xl border border-slate-200 overflow-hidden">
-                  {menuItems.map((it) => (
+                  {allMenuItems.map((it) => (
                     <button
                       key={it.label}
                       type="button"
@@ -415,21 +419,6 @@ export const SaleDetailPage: React.FC<{
           </div>
         </div>
       </div>
-
-      {/* Bottom: receive payment */}
-      {onReceive && (
-        <div className="bg-white border-t border-slate-200 px-3 pt-2.5 pb-3 shrink-0">
-          <div className="max-w-xl mx-auto">
-            <button
-              type="button"
-              onClick={onReceive}
-              className="w-full h-12 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-base font-extrabold"
-            >
-              ₹ Receive payment
-            </button>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

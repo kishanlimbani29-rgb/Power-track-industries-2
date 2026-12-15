@@ -52,6 +52,14 @@ import {
   todayISODate,
   weightedAverageCost,
 } from '../utils/tradeMath';
+import {
+  billFinancialYear,
+  billNumberDocId,
+  formatBillDateForError,
+  parseBillNumber,
+  parseSaleNotesMeta,
+  replaceMemoInNotes,
+} from '../utils/billSeries';
 
 // ---------------------------------------------------------------------------
 // Input shapes
@@ -69,6 +77,9 @@ export interface NewSaleInput {
   vehicleNumber?: string;
   trackingNumber?: string;
   notes?: string;
+  billNumber?: string;
+  billDate?: string;
+  autoBillNumber?: boolean;
 }
 export interface PurchaseLineInput {
   itemId: string;
@@ -1229,6 +1240,60 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const itemMap = await readItems(tx, input.lines.map((l) => l.itemId));
         const invoiceNumber = docNumber('INV', counter.next);
 
+        const notesMeta = parseSaleNotesMeta(input.notes, now);
+        const rawBillNo = (input.billNumber !== undefined ? input.billNumber : notesMeta.memoNumber).trim();
+        const billDateStr =
+          input.billDate && /^\d{4}-\d{2}-\d{2}$/.test(input.billDate)
+            ? input.billDate
+            : notesMeta.billDate;
+        const parsedBill = parseBillNumber(rawBillNo);
+        const fy = billFinancialYear(billDateStr, now);
+
+        let finalBillNo = parsedBill ? parsedBill.billNo : '';
+        let finalBillParsed = parsedBill;
+        let finalBillRef: DocumentReference | null = null;
+        let seriesRef: DocumentReference | null = null;
+        let seriesExists = false;
+        let currentHighest = 0;
+
+        if (parsedBill) {
+          seriesRef = doc(db, 'bill_series', fy);
+          const seriesSnap = await tx.get(seriesRef);
+          seriesExists = seriesSnap.exists();
+          currentHighest = seriesExists ? Number(seriesSnap.data()?.highest) || 0 : 0;
+
+          const initialRef = doc(db, 'bill_numbers', `${fy}_${parsedBill.normalisedNo}`);
+          const initialSnap = await tx.get(initialRef);
+
+          if (!initialSnap.exists()) {
+            finalBillRef = initialRef;
+          } else if (input.autoBillNumber && parsedBill.isNumeric && parsedBill.numericValue !== null) {
+            let found = false;
+            for (let step = 1; step <= 50; step += 1) {
+              const candidateNum = parsedBill.numericValue + step;
+              const candidateRef = doc(db, 'bill_numbers', `${fy}_${candidateNum}`);
+              const candidateSnap = await tx.get(candidateRef);
+              if (!candidateSnap.exists()) {
+                finalBillNo = String(candidateNum);
+                finalBillParsed = parseBillNumber(finalBillNo);
+                finalBillRef = candidateRef;
+                found = true;
+                break;
+              }
+            }
+            if (!found) {
+              throw new Error('Could not find a free bill number. Please enter one manually.');
+            }
+          } else {
+            const existing = initialSnap.data() as any;
+            const existingCust = existing?.customerName || 'another customer';
+            const existingDate = existing?.billDate
+              ? formatBillDateForError(existing.billDate)
+              : 'unknown date';
+            throw new Error(`Bill ${parsedBill.billNo} is already used for ${existingCust} (${existingDate}).`);
+          }
+        }
+
         const lines: SaleLine[] = input.lines.map((l) => {
           const entry = itemMap.get(l.itemId)!;
           if (!entry.item) throw new Error(`${itemName(l.itemId)} was not found in inventory.`);
@@ -1278,6 +1343,10 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             movRefs.get(line.itemId)
           );
         }
+        const finalNotes =
+          parsedBill && finalBillNo !== parsedBill.billNo
+            ? replaceMemoInNotes(input.notes, finalBillNo)
+            : input.notes?.trim() || undefined;
         const sale: Sale = removeUndefinedFields({
           id: saleRef.id,
           invoiceNumber,
@@ -1292,7 +1361,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           ...totals,
           vehicleNumber: input.vehicleNumber?.trim() || undefined,
           trackingNumber: input.trackingNumber?.trim() || undefined,
-          notes: input.notes?.trim() || undefined,
+          notes: finalNotes,
           payments: [],
           amountPaid: 0,
           refunds: [],
@@ -1308,6 +1377,26 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           deliveredAt: now,
         });
         tx.set(saleRef, sale);
+        if (finalBillRef && finalBillParsed) {
+          tx.set(finalBillRef, {
+            fy,
+            billNo: finalBillNo,
+            saleId: saleRef.id,
+            customerName,
+            billDate: billDateStr,
+            createdBy: realUserUid,
+            createdAt: now,
+          });
+          if (finalBillParsed.isNumeric && finalBillParsed.numericValue !== null && seriesRef) {
+            if (finalBillParsed.numericValue > currentHighest) {
+              if (seriesExists) {
+                tx.update(seriesRef, { highest: finalBillParsed.numericValue, updatedAt: now });
+              } else {
+                tx.set(seriesRef, { highest: finalBillParsed.numericValue, updatedAt: now });
+              }
+            }
+          }
+        }
         return sale;
       });
       let savedSale: Sale;
@@ -1663,6 +1752,64 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         ]));
         const itemMap = await readItems(tx, allItemIds);
 
+        // Bill number tracking reads (before any writes)
+        const oldMeta = parseSaleNotesMeta(oldSale.notes, oldSale.createdAt);
+        const oldParsed = parseBillNumber(oldMeta.memoNumber);
+        const oldFy = billFinancialYear(oldMeta.billDate, oldSale.createdAt);
+        const oldDocId = oldParsed ? `${oldFy}_${oldParsed.normalisedNo}` : null;
+
+        const newMeta = parseSaleNotesMeta(input.notes, oldSale.createdAt);
+        const newRawBillNo = (input.billNumber !== undefined ? input.billNumber : newMeta.memoNumber).trim();
+        const newBillDate =
+          input.billDate && /^\d{4}-\d{2}-\d{2}$/.test(input.billDate)
+            ? input.billDate
+            : newMeta.billDate;
+        const newParsed = parseBillNumber(newRawBillNo);
+        const newFy = billFinancialYear(newBillDate, oldSale.createdAt);
+        const newDocId = newParsed ? `${newFy}_${newParsed.normalisedNo}` : null;
+
+        const billChanged = oldDocId !== newDocId;
+        let oldBillRefToDelete: DocumentReference | null = null;
+        let newBillRefToCreate: DocumentReference | null = null;
+        let seriesRefToRaise: DocumentReference | null = null;
+        let seriesExistsOnEdit = false;
+        let seriesCurrentHighestOnEdit = 0;
+
+        if (billChanged) {
+          if (oldDocId) {
+            const oldRef = doc(db, 'bill_numbers', oldDocId);
+            const oldSnap = await tx.get(oldRef);
+            if (oldSnap.exists() && oldSnap.data()?.saleId === saleId) {
+              oldBillRefToDelete = oldRef;
+            }
+          }
+          if (newDocId && newParsed) {
+            const newRef = doc(db, 'bill_numbers', newDocId);
+            const newSnap = await tx.get(newRef);
+            if (newSnap.exists() && newSnap.data()?.saleId !== saleId) {
+              const existing = newSnap.data() as any;
+              const existingCust = existing?.customerName || 'another customer';
+              const existingDate = existing?.billDate
+                ? formatBillDateForError(existing.billDate)
+                : 'unknown date';
+              throw new Error(`Bill ${newParsed.billNo} is already used for ${existingCust} (${existingDate}).`);
+            }
+            if (!newSnap.exists()) {
+              newBillRefToCreate = newRef;
+            }
+            if (newParsed.isNumeric && newParsed.numericValue !== null) {
+              const sRef = doc(db, 'bill_series', newFy);
+              const sSnap = await tx.get(sRef);
+              const curH = sSnap.exists() ? Number(sSnap.data()?.highest) || 0 : 0;
+              if (newParsed.numericValue > curH) {
+                seriesRefToRaise = sRef;
+                seriesExistsOnEdit = sSnap.exists();
+                seriesCurrentHighestOnEdit = curH;
+              }
+            }
+          }
+        }
+
         const oldQtyMap = new Map<string, number>();
         for (const l of oldSale.lines) {
           oldQtyMap.set(l.itemId, (oldQtyMap.get(l.itemId) || 0) + l.quantity);
@@ -1785,6 +1932,33 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           updatedAt: now,
         });
 
+        if (oldBillRefToDelete) {
+          tx.delete(oldBillRefToDelete);
+        }
+        if (newBillRefToCreate && newParsed) {
+          tx.set(newBillRefToCreate, {
+            fy: newFy,
+            billNo: newParsed.billNo,
+            saleId,
+            customerName,
+            billDate: newBillDate,
+            createdBy: realUserUid,
+            createdAt: now,
+          });
+        }
+        if (
+          seriesRefToRaise &&
+          newParsed?.isNumeric &&
+          newParsed.numericValue !== null &&
+          newParsed.numericValue > seriesCurrentHighestOnEdit
+        ) {
+          if (seriesExistsOnEdit) {
+            tx.update(seriesRefToRaise, { highest: newParsed.numericValue, updatedAt: now });
+          } else {
+            tx.set(seriesRefToRaise, { highest: newParsed.numericValue, updatedAt: now });
+          }
+        }
+
         return updatedSale;
       });
       if (opId) {
@@ -1885,6 +2059,18 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           throw new Error('This sale has payments or returns, so it cannot be deleted. Cancel it instead so the record stays.');
         }
 
+        const saleMeta = parseSaleNotesMeta(sale.notes, sale.createdAt);
+        const saleFy = billFinancialYear(saleMeta.billDate, sale.createdAt);
+        const saleBillDocId = billNumberDocId(saleFy, saleMeta.memoNumber);
+        let billRefToDelete: DocumentReference | null = null;
+        if (saleBillDocId) {
+          const bRef = doc(db, 'bill_numbers', saleBillDocId);
+          const bSnap = await tx.get(bRef);
+          if (bSnap.exists() && bSnap.data()?.saleId === sale.id) {
+            billRefToDelete = bRef;
+          }
+        }
+
         if (sale.status !== 'cancelled') {
           const itemMap = await readItems(tx, sale.lines.map((l) => l.itemId));
           for (const line of sale.lines) {
@@ -1919,6 +2105,9 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
 
         tx.delete(ref);
+        if (billRefToDelete) {
+          tx.delete(billRefToDelete);
+        }
       });
       if (opId) {
         confirmTradeOp(opId);

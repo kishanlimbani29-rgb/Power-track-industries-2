@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   Camera,
   Check,
-  ChevronDown,
   ChevronRight,
   Image as ImageIcon,
   Loader2,
@@ -21,6 +20,8 @@ import { useTrade, SaleLineInput, ReceivePaymentMode } from '../../context/Trade
 import { InventoryItem, PartyInfo, PaymentMode, Sale } from '../../types/inventory';
 import { getItemQuantity } from '../../utils/itemResolver';
 import { calcLine, formatINR, newId, round2, sumLines, todayISODate } from '../../utils/tradeMath';
+import { parseSaleNotesMeta } from '../../utils/billSeries';
+import { useBillSeriesNext } from '../../hooks/useBillSeries';
 import { canChangeEntry } from '../../utils/changeWindow';
 import { CustomerAccount, getCustomerKey } from './customerKhata';
 import { useUnifiedParties } from '../../hooks/useUnifiedParties';
@@ -58,13 +59,6 @@ interface SaleItemRow {
   gstPct?: number;
   fromPhoto: boolean;
 }
-
-const PAYMENT_OPTIONS: { id: PaymentMode; label: string }[] = [
-  { id: 'cash', label: 'Cash' },
-  { id: 'upi', label: 'UPI' },
-  { id: 'bank', label: 'Bank' },
-  { id: 'cheque', label: 'Cheque' },
-];
 
 // Loose product-code match: ignores case, spaces, dots and bracket notes like (3x3).
 const normCode = (s: string) =>
@@ -177,36 +171,6 @@ const fmtMoney = (n: number): string => {
 
 const makeRowId = () => `row-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-function parseSaleNotesMeta(rawNotes?: string, createdAt?: string) {
-  const parts = (rawNotes || '')
-    .split(' • ')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  let memoNumber = '';
-  let billDate = createdAt ? createdAt.slice(0, 10) : todayISODate();
-  let hasBillDateMeta = false;
-  const other: string[] = [];
-  for (const p of parts) {
-    if (p.startsWith('Memo / Bill No:')) {
-      memoNumber = p.slice('Memo / Bill No:'.length).trim();
-    } else if (p.startsWith('Bill Date:')) {
-      const d = p.slice('Bill Date:'.length).trim();
-      if (/^\d{4}-\d{2}-\d{2}$/.test(d)) {
-        billDate = d;
-        hasBillDateMeta = true;
-      }
-    } else {
-      other.push(p);
-    }
-  }
-  return {
-    memoNumber,
-    billDate,
-    hasBillDateMeta,
-    notes: other.join(' • '),
-  };
-}
-
 export const NewSalePage: React.FC<NewSalePageProps> = ({
   editingSale = null,
   initialCustomer,
@@ -251,6 +215,9 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
   const [customerAddress, setCustomerAddress] = useState(
     editingSale ? editingSale.customer.address || '' : initialCustomer?.address || ''
   );
+  const [contactOwnerNameKey, setContactOwnerNameKey] = useState(() =>
+    personNameKey(editingSale ? editingSale.customer.name : initialCustomer?.name)
+  );
   const [customerDropdownOpen, setCustomerDropdownOpen] = useState(false);
   const [pickedParty, setPickedParty] = useState<UnifiedParty | null>(null);
   const customerBoxRef = useRef<HTMLDivElement>(null);
@@ -280,18 +247,30 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
         }))
   );
 
-  // More details (collapsed by default unless opened or filled by photo)
-  const [moreOpen, setMoreOpen] = useState(false);
+  // Bill details & series auto-fill
   const [memoNumber, setMemoNumber] = useState(() => initialMeta?.memoNumber || '');
+  const [billNoUserEdited, setBillNoUserEdited] = useState(false);
   const [billDate, setBillDate] = useState(() => initialMeta?.billDate || todayISODate());
   const [billDateTouched, setBillDateTouched] = useState(() => Boolean(initialMeta?.hasBillDateMeta));
   const [vehicleNumber, setVehicleNumber] = useState(() => editingSale?.vehicleNumber || '');
   const [trackingNumber, setTrackingNumber] = useState(() => editingSale?.trackingNumber || '');
   const [notes, setNotes] = useState(() => initialMeta?.notes || '');
 
+  const { nextNumber: seriesNextNumber, ready: seriesReady } = useBillSeriesNext(
+    billDate,
+    !isEditMode,
+    permissions.canCreateSales,
+    realUserUid
+  );
+
+  useEffect(() => {
+    if (isEditMode || billNoUserEdited || !seriesReady || !seriesNextNumber) return;
+    setMemoNumber(seriesNextNumber);
+  }, [isEditMode, billNoUserEdited, seriesReady, seriesNextNumber]);
+
   // Bottom bar payment state
-  const [receivedNow, setReceivedNow] = useState('');
-  const [payMode, setPayMode] = useState<PaymentMode>('cash');
+  const receivedNow = '';
+  const payMode = 'cash' as PaymentMode;
   const [useAdvance, setUseAdvance] = useState(true);
 
   // Highlight fields auto-filled by photo until manually edited
@@ -400,28 +379,37 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
       const ocr = resData.data || {};
       const nextFlags: Record<string, boolean> = {};
 
-      if (typeof ocr.customerName === 'string' && ocr.customerName.trim()) {
-        setCustomerName(ocr.customerName.trim());
+      const ocrCustName = typeof ocr.customerName === 'string' ? ocr.customerName.trim() : '';
+      const ocrPhone = typeof ocr.customerPhone === 'string' ? ocr.customerPhone.trim() : '';
+      const ocrAddr = typeof ocr.customerAddress === 'string' ? ocr.customerAddress.trim() : '';
+      if (ocrCustName) {
+        setCustomerName(ocrCustName);
+        setPickedParty(null);
+        setContactOwnerNameKey(personNameKey(ocrCustName));
+        setCustomerPhone(ocrPhone);
+        setCustomerAddress(ocrAddr);
         nextFlags.customerName = true;
-      }
-      if (typeof ocr.customerPhone === 'string' && ocr.customerPhone.trim()) {
-        setCustomerPhone(ocr.customerPhone.trim());
-        nextFlags.customerPhone = true;
-      }
-      if (typeof ocr.customerAddress === 'string' && ocr.customerAddress.trim()) {
-        setCustomerAddress(ocr.customerAddress.trim());
-        nextFlags.customerAddress = true;
+        if (ocrPhone) nextFlags.customerPhone = true;
+        if (ocrAddr) nextFlags.customerAddress = true;
+      } else {
+        if (ocrPhone) {
+          setCustomerPhone(ocrPhone);
+          nextFlags.customerPhone = true;
+        }
+        if (ocrAddr) {
+          setCustomerAddress(ocrAddr);
+          nextFlags.customerAddress = true;
+        }
       }
       if (typeof ocr.memoNumber === 'string' && ocr.memoNumber.trim()) {
         setMemoNumber(ocr.memoNumber.trim());
+        setBillNoUserEdited(true);
         nextFlags.memoNumber = true;
-        setMoreOpen(true);
       }
       if (typeof ocr.billDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(ocr.billDate.trim())) {
         setBillDate(ocr.billDate.trim());
         setBillDateTouched(true);
         nextFlags.billDate = true;
-        setMoreOpen(true);
       }
 
       if (Array.isArray(ocr.items) && ocr.items.length > 0) {
@@ -669,9 +657,6 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     return Number.isFinite(n) && n > 0 ? round2(n) : 0;
   }, [receivedNow]);
 
-  const maxReceivableNow = Math.max(0, round2(totals.grandTotal - advanceToApply));
-  const receivedOverTotal = !isEditMode && receivedNum > maxReceivableNow + 0.009 && totals.grandTotal > 0;
-
   const customerNameConflict = useMemo(() => {
     const nm = customerName.trim();
     const nk = personNameKey(nm);
@@ -751,15 +736,6 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
         label: `New total is less than amount already received (${fmtMoney(netReceivedOnEdit)})`,
       };
     }
-    if (!isEditMode && receivedOverTotal) {
-      return {
-        valid: false,
-        label: advanceToApply > 0 ? 'Received + advance exceeds total' : 'Received amount exceeds total',
-      };
-    }
-    if (!isEditMode && receivedNum > 0 && totals.grandTotal <= 0) {
-      return { valid: false, label: 'Received amount exceeds total' };
-    }
     return { valid: true, label: isEditMode ? 'Save Changes' : 'Save Sale & Take Stock Off' };
   }, [
     isReading,
@@ -770,9 +746,6 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     isEditMode,
     totals.grandTotal,
     netReceivedOnEdit,
-    receivedOverTotal,
-    receivedNum,
-    advanceToApply,
   ]);
 
   // Dirty detection for "Discard this sale?"
@@ -801,11 +774,10 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
       customerName !== initialName ||
       customerPhone !== initialPhone ||
       customerAddress !== initialAddr ||
-      memoNumber.trim() !== '' ||
+      (billNoUserEdited && memoNumber.trim() !== '') ||
       vehicleNumber.trim() !== '' ||
       trackingNumber.trim() !== '' ||
-      notes.trim() !== '' ||
-      receivedNow.trim() !== ''
+      notes.trim() !== ''
     );
   }, [
     editingSale,
@@ -816,12 +788,12 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     customerPhone,
     customerAddress,
     initialCustomer,
+    billNoUserEdited,
     memoNumber,
     billDate,
     vehicleNumber,
     trackingNumber,
     notes,
-    receivedNow,
   ]);
 
   const handleRequestCancel = useCallback(() => {
@@ -1000,168 +972,177 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
       return;
     }
 
+    const memoTrimmed = memoNumber.trim();
+    const isAutoBillNo = !isEditMode && !billNoUserEdited && Boolean(memoTrimmed);
+
     if (editingSale) {
       showActionToast('Saving…', `Updating ${editingSale.invoiceNumber}`, 'saving');
-      const editPromise = editSale(editingSale.id, {
-        customer: {
-          name: custTrimmed,
-          phone: customerPhone.trim() || undefined,
-          address: customerAddress.trim() || undefined,
-        },
-        lines,
-        vehicleNumber: vehicleNumber.trim() || undefined,
-        trackingNumber: trackingNumber.trim() || undefined,
-        notes: combinedNotes || undefined,
-      });
-
-      setBusy(false);
-      onSaved(editingSale);
-
-      editPromise
-        .then(async (updated) => {
-          let advApplied = 0;
-          if (shouldApplyAdv && partyKeyForAdv) {
-            try {
-              advApplied = await applyCustomerAdvanceToSale(updated.id, partyKeyForAdv, payDate);
-            } catch (advErr: any) {
-              showActionToast(
-                `Sale ${updated.invoiceNumber} updated, advance failed`,
-                advErr?.message || 'Please apply advance manually.',
-                'error'
-              );
-              return;
-            }
-          }
-          showActionToast(
-            `Sale ${updated.invoiceNumber} updated`,
-            advApplied > 0
-              ? `Stock corrected · Advance ${fmtMoney(advApplied)} applied.`
-              : 'Stock and balance corrected.',
-            'success'
-          );
-        })
-        .catch((err: any) => {
-          clearActionToast();
-          showActionToast('Could not update sale', err?.message || 'The sale could not be updated.', 'error');
+      try {
+        const updated = await editSale(editingSale.id, {
+          customer: {
+            name: custTrimmed,
+            phone: customerPhone.trim() || undefined,
+            address: customerAddress.trim() || undefined,
+          },
+          lines,
+          vehicleNumber: vehicleNumber.trim() || undefined,
+          trackingNumber: trackingNumber.trim() || undefined,
+          notes: combinedNotes || undefined,
+          billNumber: memoTrimmed,
+          billDate,
         });
-      return;
-    }
 
-    const memoTrimmed = memoNumber.trim();
-    const payAmt = receivedNum;
-    const mode = payMode;
-
-    let capturedDraft: Sale | null = null;
-    const salePromise = createSale(
-      {
-        customer: {
-          name: custTrimmed,
-          phone: customerPhone.trim() || undefined,
-          address: customerAddress.trim() || undefined,
-        },
-        lines,
-        vehicleNumber: vehicleNumber.trim() || undefined,
-        trackingNumber: trackingNumber.trim() || undefined,
-        notes: combinedNotes || undefined,
-      },
-      (draft) => {
-        capturedDraft = draft;
-      }
-    );
-
-    const draftSale = capturedDraft as Sale | null;
-    if (!draftSale) {
-      try {
-        await salePromise;
-      } catch (err: any) {
-        setSubmitError(err?.message || 'The sale could not be saved.');
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
-
-    if (memoTrimmed) {
-      try {
-        localStorage.setItem(`stodo_memo_${memoTrimmed}_uploaded`, 'true');
-      } catch {
-        // ignore storage quota failures
-      }
-    }
-
-    showActionToast('Saving…', `${draftSale.invoiceNumber} · ${custTrimmed}`, 'saving');
-    setBusy(false);
-    onSaved(draftSale, {
-      paidAmount: round2(payAmt + advanceToApply),
-      memoNumber: memoTrimmed || undefined,
-    });
-
-    salePromise
-      .then(async (savedSale) => {
         let advApplied = 0;
         if (shouldApplyAdv && partyKeyForAdv) {
           try {
-            advApplied = await applyCustomerAdvanceToSale(savedSale.id, partyKeyForAdv, payDate);
+            advApplied = await applyCustomerAdvanceToSale(updated.id, partyKeyForAdv, payDate);
           } catch (advErr: any) {
-            console.error('Sale created, advance apply failed:', advErr);
+            setBusy(false);
+            onSaved(updated);
             showActionToast(
-              `Sale ${savedSale.invoiceNumber} saved, advance failed`,
+              `Sale ${updated.invoiceNumber} updated, advance failed`,
               advErr?.message || 'Please apply advance manually.',
               'error'
             );
             return;
           }
         }
-        if (payAmt > 0 && permissions.canRecordPayments) {
-          try {
-            const payPartyKey =
-              selectedAccount?.key ||
-              getCustomerKey({ name: custTrimmed, phone: customerPhone.trim() || undefined });
-            const olderUnpaidIds = selectedAccount
-              ? selectedAccount.unpaidBills.map((b) => b.id).filter((id) => id !== savedSale.id)
-              : [];
-            const batchMode: ReceivePaymentMode =
-              mode === 'upi' || mode === 'bank' || mode === 'cheque' ? mode : 'cash';
-            await recordBatchCustomerPayments({
-              date: payDate,
-              groups: [
-                {
-                  savedCustomerId: selectedAccount?.savedCustomerId,
-                  partyKey: payPartyKey,
-                  partyName: selectedAccount?.name || custTrimmed,
-                  partyPhone: selectedAccount?.phone || customerPhone.trim() || undefined,
-                  unpaidSaleIds: [...olderUnpaidIds, savedSale.id],
-                  balanceDueBefore: round2(
-                    (selectedAccount?.balanceDue || 0) + (savedSale.grandTotal || 0) - advApplied
-                  ),
-                  lines: [{ id: newId(), mode: batchMode, amount: payAmt }],
-                },
-              ],
-            });
-          } catch (payErr: any) {
-            console.error('Sale created, payment recording failed:', payErr);
-            showActionToast(
-              `Sale ${savedSale.invoiceNumber} saved, payment failed`,
-              payErr?.message || 'Please record payment from invoice details.',
-              'error'
-            );
-            return;
-          }
+        setBusy(false);
+        showActionToast(
+          `Sale ${updated.invoiceNumber} updated`,
+          advApplied > 0
+            ? `Stock corrected · Advance ${fmtMoney(advApplied)} applied.`
+            : 'Stock and balance corrected.',
+          'success'
+        );
+        onSaved(updated);
+      } catch (err: any) {
+        clearActionToast();
+        setSubmitError(err?.message || 'The sale could not be updated.');
+        setBusy(false);
+      }
+      return;
+    }
+
+    const payAmt = receivedNum;
+    const mode = payMode;
+    showActionToast('Saving…', `${custTrimmed}`, 'saving');
+
+    try {
+      const savedSale = await createSale({
+        customer: {
+          name: custTrimmed,
+          phone: customerPhone.trim() || undefined,
+          address: customerAddress.trim() || undefined,
+        },
+        lines,
+        vehicleNumber: vehicleNumber.trim() || undefined,
+        trackingNumber: trackingNumber.trim() || undefined,
+        notes: combinedNotes || undefined,
+        billNumber: memoTrimmed,
+        billDate,
+        autoBillNumber: isAutoBillNo,
+      });
+
+      const finalMemo = parseSaleNotesMeta(savedSale.notes, savedSale.createdAt).memoNumber;
+      if (finalMemo) {
+        try {
+          localStorage.setItem(`stodo_memo_${finalMemo}_uploaded`, 'true');
+        } catch {
+          // ignore storage quota failures
         }
-        const paidParts: string[] = [];
-        if (advApplied > 0) paidParts.push(`Advance ${fmtMoney(advApplied)}`);
-        if (payAmt > 0) paidParts.push(`Received ${fmtMoney(payAmt)}`);
-        const paidMsg = paidParts.length > 0 ? ` · ${paidParts.join(' + ')}` : '';
+      }
+
+      let advApplied = 0;
+      if (shouldApplyAdv && partyKeyForAdv) {
+        try {
+          advApplied = await applyCustomerAdvanceToSale(savedSale.id, partyKeyForAdv, payDate);
+        } catch (advErr: any) {
+          console.error('Sale created, advance apply failed:', advErr);
+          setBusy(false);
+          onSaved(savedSale, {
+            paidAmount: round2(payAmt + advanceToApply),
+            memoNumber: finalMemo || undefined,
+          });
+          showActionToast(
+            `Sale ${savedSale.invoiceNumber} saved, advance failed`,
+            advErr?.message || 'Please apply advance manually.',
+            'error'
+          );
+          return;
+        }
+      }
+
+      if (payAmt > 0 && permissions.canRecordPayments) {
+        try {
+          const payPartyKey =
+            selectedAccount?.key ||
+            getCustomerKey({ name: custTrimmed, phone: customerPhone.trim() || undefined });
+          const olderUnpaidIds = selectedAccount
+            ? selectedAccount.unpaidBills.map((b) => b.id).filter((id) => id !== savedSale.id)
+            : [];
+          const batchMode: ReceivePaymentMode =
+            mode === 'upi' || mode === 'bank' || mode === 'cheque' ? mode : 'cash';
+          await recordBatchCustomerPayments({
+            date: payDate,
+            groups: [
+              {
+                savedCustomerId: selectedAccount?.savedCustomerId,
+                partyKey: payPartyKey,
+                partyName: selectedAccount?.name || custTrimmed,
+                partyPhone: selectedAccount?.phone || customerPhone.trim() || undefined,
+                unpaidSaleIds: [...olderUnpaidIds, savedSale.id],
+                balanceDueBefore: round2(
+                  (selectedAccount?.balanceDue || 0) + (savedSale.grandTotal || 0) - advApplied
+                ),
+                lines: [{ id: newId(), mode: batchMode, amount: payAmt }],
+              },
+            ],
+          });
+        } catch (payErr: any) {
+          console.error('Sale created, payment recording failed:', payErr);
+          setBusy(false);
+          onSaved(savedSale, {
+            paidAmount: round2(payAmt + advanceToApply),
+            memoNumber: finalMemo || undefined,
+          });
+          showActionToast(
+            `Sale ${savedSale.invoiceNumber} saved, payment failed`,
+            payErr?.message || 'Please record payment from invoice details.',
+            'error'
+          );
+          return;
+        }
+      }
+
+      const paidParts: string[] = [];
+      if (advApplied > 0) paidParts.push(`Advance ${fmtMoney(advApplied)}`);
+      if (payAmt > 0) paidParts.push(`Received ${fmtMoney(payAmt)}`);
+      const paidMsg = paidParts.length > 0 ? ` · ${paidParts.join(' + ')}` : '';
+      if (isAutoBillNo && finalMemo && finalMemo !== memoTrimmed) {
+        showActionToast(
+          `Saved as bill ${finalMemo}`,
+          `${savedSale.invoiceNumber}${paidMsg}`,
+          'success'
+        );
+      } else {
         showActionToast(
           `Sale ${savedSale.invoiceNumber} saved`,
           `Stock taken off for ${savedSale.lines.length} item(s)${paidMsg}.`,
           'success'
         );
-      })
-      .catch((err: any) => {
-        clearActionToast();
-        showActionToast('Could not save sale', err?.message || 'The sale could not be saved.', 'error');
+      }
+
+      setBusy(false);
+      onSaved(savedSale, {
+        paidAmount: round2(payAmt + advanceToApply),
+        memoNumber: finalMemo || undefined,
       });
+    } catch (err: any) {
+      clearActionToast();
+      setSubmitError(err?.message || 'The sale could not be saved.');
+      setBusy(false);
+    }
   };
 
   // Build photo banner caption
@@ -1173,7 +1154,7 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
   }, [memoNumber, billDate]);
 
   return (
-    <div className="max-w-3xl mx-auto pb-48">
+    <div className="max-w-3xl mx-auto pb-32">
       {/* Sticky Top Header */}
       <div
         style={{ top: 'calc(4rem + env(safe-area-inset-top))' }}
@@ -1201,145 +1182,150 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
           </div>
         )}
 
-        {/* 1. PHOTO BAR (top, create mode only) */}
-        {!isEditMode && (
-        <div>
-          {photoStatus === 'reading' ? (
-            <div className="rounded-2xl border-2 border-purple-300 bg-purple-50/80 p-3.5 flex items-center gap-3">
-              {imageUrl ? (
-                <button
-                  type="button"
-                  onClick={() => setZoomOpen(true)}
-                  className="relative w-12 h-12 rounded-xl overflow-hidden border border-purple-200 shrink-0 cursor-pointer group"
-                >
-                  <img src={imageUrl} alt="Bill preview" className="w-full h-full object-cover" />
-                  <span className="absolute inset-0 bg-black/25 flex items-center justify-center opacity-0 group-hover:opacity-100 transition">
-                    <ZoomIn className="w-4 h-4 text-white" />
-                  </span>
-                </button>
-              ) : (
-                <div className="w-12 h-12 rounded-xl bg-purple-100 flex items-center justify-center shrink-0">
-                  <Camera className="w-5 h-5 text-purple-600" />
-                </div>
-              )}
-              <div className="flex items-center gap-2 min-w-0 flex-1">
-                <Loader2 className="w-4 h-4 text-purple-600 animate-spin shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-xs sm:text-sm font-bold text-purple-900">Reading bill…</div>
-                  <div className="text-[11px] text-purple-700">
-                    You can start typing customer or items below while we read it.
+        {/* 1. PHOTO STRIPS (only while reading, after reading, or on error) */}
+        {!isEditMode && photoStatus !== 'none' && (
+          <div>
+            {photoStatus === 'reading' ? (
+              <div className="rounded-2xl border-2 border-purple-300 bg-purple-50/80 p-3.5 flex items-center gap-3">
+                {imageUrl ? (
+                  <button
+                    type="button"
+                    onClick={() => setZoomOpen(true)}
+                    className="relative w-12 h-12 rounded-xl overflow-hidden border border-purple-200 shrink-0 cursor-pointer group"
+                  >
+                    <img src={imageUrl} alt="Bill preview" className="w-full h-full object-cover" />
+                    <span className="absolute inset-0 bg-black/25 flex items-center justify-center opacity-0 group-hover:opacity-100 transition">
+                      <ZoomIn className="w-4 h-4 text-white" />
+                    </span>
+                  </button>
+                ) : (
+                  <div className="w-12 h-12 rounded-xl bg-purple-100 flex items-center justify-center shrink-0">
+                    <Camera className="w-5 h-5 text-purple-600" />
+                  </div>
+                )}
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <Loader2 className="w-4 h-4 text-purple-600 animate-spin shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs sm:text-sm font-bold text-purple-900">Reading bill…</div>
+                    <div className="text-[11px] text-purple-700">
+                      You can start typing customer or items below while we read it.
+                    </div>
                   </div>
                 </div>
               </div>
-            </div>
-          ) : photoStatus === 'success' && imageUrl ? (
-            <div className="rounded-2xl border border-emerald-300 bg-emerald-50/80 p-3 flex items-center gap-3">
-              <button
-                type="button"
-                onClick={() => setZoomOpen(true)}
-                title="Tap to zoom bill photo"
-                className="relative w-12 h-12 rounded-xl overflow-hidden border border-emerald-300 bg-white shrink-0 cursor-pointer group"
-              >
-                <img src={imageUrl} alt="Uploaded bill photo" className="w-full h-full object-cover" />
-                <span className="absolute bottom-0.5 right-0.5 bg-slate-900/75 text-white rounded p-0.5">
-                  <ZoomIn className="w-2.5 h-2.5" />
-                </span>
-              </button>
-              <div className="min-w-0 flex-1">
-                <div className="text-xs sm:text-sm font-bold text-emerald-900 break-words">
-                  {photoReadCaption}
-                </div>
-                <div className="text-[11px] text-emerald-700 mt-0.5">
-                  Tap thumbnail to zoom · Green fields were read from photo
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setPhotoChooserOpen(true)}
-                className="px-3 py-1.5 rounded-xl bg-white border border-emerald-300 hover:bg-emerald-100 text-xs font-bold text-emerald-800 shrink-0 cursor-pointer transition"
-              >
-                Retake
-              </button>
-            </div>
-          ) : photoStatus === 'error' ? (
-            <div className="rounded-2xl border border-amber-300 bg-amber-50 p-3 flex items-center gap-3">
-              {imageUrl && (
+            ) : photoStatus === 'success' && imageUrl ? (
+              <div className="rounded-2xl border border-emerald-300 bg-emerald-50/80 p-3 flex items-center gap-3">
                 <button
                   type="button"
                   onClick={() => setZoomOpen(true)}
                   title="Tap to zoom bill photo"
-                  className="relative w-12 h-12 rounded-xl overflow-hidden border border-amber-300 bg-white shrink-0 cursor-pointer"
+                  className="relative w-12 h-12 rounded-xl overflow-hidden border border-emerald-300 bg-white shrink-0 cursor-pointer group"
                 >
                   <img src={imageUrl} alt="Uploaded bill photo" className="w-full h-full object-cover" />
                   <span className="absolute bottom-0.5 right-0.5 bg-slate-900/75 text-white rounded p-0.5">
                     <ZoomIn className="w-2.5 h-2.5" />
                   </span>
                 </button>
-              )}
-              <div className="min-w-0 flex-1">
-                <div className="text-xs sm:text-sm font-bold text-amber-900 flex items-center gap-1.5">
-                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                  <span>Couldn&apos;t read the photo — please type the details</span>
-                </div>
-                {imageUrl && (
-                  <div className="text-[11px] text-amber-700 mt-0.5">
-                    Your photo is saved above — tap thumbnail to zoom and read from it.
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs sm:text-sm font-bold text-emerald-900 break-words">
+                    {photoReadCaption}
                   </div>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => setPhotoChooserOpen(true)}
-                className="px-3 py-1.5 rounded-xl bg-white border border-amber-300 hover:bg-amber-100 text-xs font-bold text-amber-900 shrink-0 cursor-pointer transition"
-              >
-                Retake
-              </button>
-            </div>
-          ) : (
-            <div className="rounded-2xl border-2 border-dashed border-purple-300 bg-purple-50/50 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="min-w-0">
-                <div className="text-xs sm:text-sm font-bold text-purple-950">
-                  📷 Fill from bill photo — Take or choose a photo, we read it for you
+                  <div className="text-[11px] text-emerald-700 mt-0.5">
+                    Tap thumbnail to zoom · Green fields were read from photo
+                  </div>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setPhotoChooserOpen(true)}
+                  className="px-3 py-1.5 rounded-xl bg-white border border-emerald-300 hover:bg-emerald-100 text-xs font-bold text-emerald-800 shrink-0 cursor-pointer transition"
+                >
+                  Retake
+                </button>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <label className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold cursor-pointer transition shadow-2xs active:scale-98">
-                  <Camera className="w-3.5 h-3.5 shrink-0" />
-                  <span>Camera</span>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    capture="environment"
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) processBillPhoto(f);
-                      e.target.value = '';
-                    }}
-                  />
-                </label>
-                <label className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 border border-purple-200 text-purple-800 text-xs font-bold cursor-pointer transition shadow-2xs active:scale-98">
-                  <ImageIcon className="w-3.5 h-3.5 shrink-0" />
-                  <span>Gallery</span>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) processBillPhoto(f);
-                      e.target.value = '';
-                    }}
-                  />
-                </label>
+            ) : (
+              <div className="rounded-2xl border border-amber-300 bg-amber-50 p-3 flex items-center gap-3">
+                {imageUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setZoomOpen(true)}
+                    title="Tap to zoom bill photo"
+                    className="relative w-12 h-12 rounded-xl overflow-hidden border border-amber-300 bg-white shrink-0 cursor-pointer"
+                  >
+                    <img src={imageUrl} alt="Uploaded bill photo" className="w-full h-full object-cover" />
+                    <span className="absolute bottom-0.5 right-0.5 bg-slate-900/75 text-white rounded p-0.5">
+                      <ZoomIn className="w-2.5 h-2.5" />
+                    </span>
+                  </button>
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs sm:text-sm font-bold text-amber-900 flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>Couldn&apos;t read the photo — please type the details</span>
+                  </div>
+                  {imageUrl && (
+                    <div className="text-[11px] text-amber-700 mt-0.5">
+                      Your photo is saved above — tap thumbnail to zoom and read from it.
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPhotoChooserOpen(true)}
+                  className="px-3 py-1.5 rounded-xl bg-white border border-amber-300 hover:bg-amber-100 text-xs font-bold text-amber-900 shrink-0 cursor-pointer transition"
+                >
+                  Retake
+                </button>
               </div>
-            </div>
-          )}
-        </div>
+            )}
+          </div>
         )}
 
-        {/* 2. CUSTOMER */}
+        {/* 2. ONE DETAILS CARD */}
         <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3 shadow-2xs">
+          {/* Row 1: Bill no. | Bill date */}
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="min-w-0">
+              <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                Bill no.
+              </label>
+              <input
+                type="text"
+                value={memoNumber}
+                onChange={(e) => {
+                  setMemoNumber(e.target.value);
+                  setBillNoUserEdited(true);
+                  clearPhotoFlag('memoNumber');
+                }}
+                placeholder="e.g. 1110"
+                className={`w-full px-3 py-2 text-xs sm:text-sm rounded-xl border focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900 ${
+                  photoFilled.memoNumber
+                    ? 'bg-emerald-50 border-emerald-300'
+                    : 'bg-white border-slate-300'
+                }`}
+              />
+            </div>
+            <div className="min-w-0">
+              <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                Bill date
+              </label>
+              <input
+                type="date"
+                value={billDate}
+                onChange={(e) => {
+                  setBillDate(e.target.value);
+                  setBillDateTouched(true);
+                  clearPhotoFlag('billDate');
+                }}
+                className={`w-full px-3 py-2 text-xs sm:text-sm rounded-xl border focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900 ${
+                  photoFilled.billDate
+                    ? 'bg-emerald-50 border-emerald-300'
+                    : 'bg-white border-slate-300'
+                }`}
+              />
+            </div>
+          </div>
+
+          {/* Row 2: Customer */}
           <div className="relative" ref={customerBoxRef}>
             <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
               Customer *
@@ -1352,9 +1338,17 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
                 onFocus={() => setCustomerDropdownOpen(true)}
                 onChange={(e) => {
                   const val = e.target.value;
+                  const nextKey = personNameKey(val);
                   setCustomerName(val);
-                  if (pickedParty && personNameKey(val) !== pickedParty.nameKey) {
+                  if (pickedParty && nextKey !== pickedParty.nameKey) {
                     setPickedParty(null);
+                  }
+                  if (contactOwnerNameKey && nextKey !== contactOwnerNameKey) {
+                    setCustomerPhone('');
+                    setCustomerAddress('');
+                    setContactOwnerNameKey('');
+                    clearPhotoFlag('customerPhone');
+                    clearPhotoFlag('customerAddress');
                   }
                   setCustomerDropdownOpen(true);
                   clearPhotoFlag('customerName');
@@ -1372,7 +1366,12 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
                   onClick={() => {
                     setCustomerName('');
                     setPickedParty(null);
+                    setCustomerPhone('');
+                    setCustomerAddress('');
+                    setContactOwnerNameKey('');
                     clearPhotoFlag('customerName');
+                    clearPhotoFlag('customerPhone');
+                    clearPhotoFlag('customerAddress');
                     setCustomerDropdownOpen(true);
                   }}
                   aria-label="Clear customer"
@@ -1385,7 +1384,7 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
 
             {/* Customer Search Dropdown */}
             {customerDropdownOpen && (
-              <div className="absolute left-0 right-0 mt-1.5 bg-white rounded-2xl shadow-xl border border-slate-200 z-30 max-h-64 overflow-y-auto divide-y divide-slate-100">
+              <div className="absolute left-0 right-0 mt-1.5 bg-white rounded-2xl shadow-xl border border-slate-200 z-40 max-h-64 overflow-y-auto divide-y divide-slate-100">
                 {matchingPartyChoices.map((p) => (
                   <UnifiedPartyOptionRow
                     key={p.id}
@@ -1405,6 +1404,7 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
                       setCustomerName(picked.name);
                       setCustomerPhone(picked.phone || '');
                       setCustomerAddress(picked.address || '');
+                      setContactOwnerNameKey(personNameKey(picked.name));
                       if (picked.phone) clearPhotoFlag('customerPhone');
                       if (picked.address) clearPhotoFlag('customerAddress');
                       clearPhotoFlag('customerName');
@@ -1416,6 +1416,11 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    if (contactOwnerNameKey && personNameKey(customerName) !== contactOwnerNameKey) {
+                      setCustomerPhone('');
+                      setCustomerAddress('');
+                      setContactOwnerNameKey('');
+                    }
                     clearPhotoFlag('customerName');
                     setCustomerDropdownOpen(false);
                   }}
@@ -1429,6 +1434,7 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
               </div>
             )}
           </div>
+
           {onOpenParty && activeUnifiedMatch && activeUnifiedMatch.roles.length >= 2 && (
             <div className="flex justify-end">
               <button
@@ -1443,47 +1449,6 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
           )}
 
           <NameConflictBox conflict={customerNameConflict} onBeforeOpen={onCancel} />
-
-          <div className="grid grid-cols-2 gap-2.5">
-            <div>
-              <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
-                Phone (optional)
-              </label>
-              <input
-                type="tel"
-                value={customerPhone}
-                onChange={(e) => {
-                  setCustomerPhone(e.target.value);
-                  clearPhotoFlag('customerPhone');
-                }}
-                placeholder="Mobile no."
-                className={`w-full px-3 py-2 text-xs sm:text-sm rounded-xl border focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900 transition ${
-                  photoFilled.customerPhone
-                    ? 'bg-emerald-50 border-emerald-300'
-                    : 'bg-white border-slate-300'
-                }`}
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
-                City / address (optional)
-              </label>
-              <input
-                type="text"
-                value={customerAddress}
-                onChange={(e) => {
-                  setCustomerAddress(e.target.value);
-                  clearPhotoFlag('customerAddress');
-                }}
-                placeholder="City / address"
-                className={`w-full px-3 py-2 text-xs sm:text-sm rounded-xl border focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900 transition ${
-                  photoFilled.customerAddress
-                    ? 'bg-emerald-50 border-emerald-300'
-                    : 'bg-white border-slate-300'
-                }`}
-              />
-            </div>
-          </div>
 
           {customerName.trim() && partyAdvanceRemaining > 0.009 && (
             <label className="flex items-center justify-between gap-2.5 p-3 rounded-xl bg-emerald-50 border border-emerald-300 cursor-pointer select-none">
@@ -1505,6 +1470,48 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
               )}
             </label>
           )}
+
+          {/* Row 3: Vehicle no. | Tracking no. */}
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="min-w-0">
+              <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                Vehicle no.
+              </label>
+              <input
+                type="text"
+                value={vehicleNumber}
+                onChange={(e) => setVehicleNumber(e.target.value.toUpperCase())}
+                placeholder="GJ-03-..."
+                className="w-full px-3 py-2 text-xs sm:text-sm rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900"
+              />
+            </div>
+            <div className="min-w-0">
+              <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                Tracking no.
+              </label>
+              <input
+                type="text"
+                value={trackingNumber}
+                onChange={(e) => setTrackingNumber(e.target.value)}
+                placeholder="LR / docket"
+                className="w-full px-3 py-2 text-xs sm:text-sm rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900"
+              />
+            </div>
+          </div>
+
+          {/* Row 4: Notes */}
+          <div>
+            <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+              Notes
+            </label>
+            <input
+              type="text"
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="Any special terms or remarks"
+              className="w-full px-3 py-2 text-xs sm:text-sm rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900"
+            />
+          </div>
         </div>
 
         {/* 3. ITEMS (compact table, fits phone width) */}
@@ -1718,111 +1725,7 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
           </button>
         </div>
 
-        {/* 4. MORE DETAILS (collapsed link) */}
-        <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
-          <button
-            type="button"
-            onClick={() => setMoreOpen((prev) => !prev)}
-            className="w-full px-4 py-3 text-left flex items-center justify-between text-xs sm:text-sm font-semibold text-slate-700 hover:bg-slate-50 transition cursor-pointer"
-          >
-            <span className="flex items-center gap-1.5">
-              {moreOpen ? (
-                <ChevronDown className="w-4 h-4 text-slate-500" />
-              ) : (
-                <ChevronRight className="w-4 h-4 text-slate-500" />
-              )}
-              <span>Memo no., date, vehicle, notes (optional)</span>
-            </span>
-            {(memoNumber || vehicleNumber || trackingNumber || notes) && (
-              <span className="text-[11px] font-bold text-purple-600">Filled</span>
-            )}
-          </button>
 
-          {moreOpen && (
-            <div className="px-4 pb-4 pt-1 border-t border-slate-100 space-y-3">
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
-                    Memo / bill no.
-                  </label>
-                  <input
-                    type="text"
-                    value={memoNumber}
-                    onChange={(e) => {
-                      setMemoNumber(e.target.value);
-                      clearPhotoFlag('memoNumber');
-                    }}
-                    placeholder="e.g. 1110"
-                    className={`w-full px-3 py-2 text-xs sm:text-sm rounded-xl border focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900 ${
-                      photoFilled.memoNumber
-                        ? 'bg-emerald-50 border-emerald-300'
-                        : 'bg-white border-slate-300'
-                    }`}
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
-                    Bill date
-                  </label>
-                  <input
-                    type="date"
-                    value={billDate}
-                    onChange={(e) => {
-                      setBillDate(e.target.value);
-                      setBillDateTouched(true);
-                      clearPhotoFlag('billDate');
-                    }}
-                    className={`w-full px-3 py-2 text-xs sm:text-sm rounded-xl border focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900 ${
-                      photoFilled.billDate
-                        ? 'bg-emerald-50 border-emerald-300'
-                        : 'bg-white border-slate-300'
-                    }`}
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
-                    Vehicle no.
-                  </label>
-                  <input
-                    type="text"
-                    value={vehicleNumber}
-                    onChange={(e) => setVehicleNumber(e.target.value.toUpperCase())}
-                    placeholder="GJ-03-..."
-                    className="w-full px-3 py-2 text-xs sm:text-sm rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
-                    Tracking no.
-                  </label>
-                  <input
-                    type="text"
-                    value={trackingNumber}
-                    onChange={(e) => setTrackingNumber(e.target.value)}
-                    placeholder="LR / docket"
-                    className="w-full px-3 py-2 text-xs sm:text-sm rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
-                  Notes
-                </label>
-                <input
-                  type="text"
-                  value={notes}
-                  onChange={(e) => setNotes(e.target.value)}
-                  placeholder="Any special terms or remarks"
-                  className="w-full px-3 py-2 text-xs sm:text-sm rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900"
-                />
-              </div>
-            </div>
-          )}
-        </div>
 
         {/* 5. CHANGES ON SAVE (edit mode only) */}
         {editingSale && (
@@ -1900,50 +1803,6 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
               )}
             </div>
           </div>
-
-          {!isEditMode && permissions.canRecordPayments && (
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="flex items-center gap-1.5 flex-1 min-w-[140px]">
-                <label className="text-[11px] font-bold text-slate-600 shrink-0">Received now</label>
-                <div className="relative flex-1">
-                  <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
-                    ₹
-                  </span>
-                  <input
-                    type="number"
-                    inputMode="decimal"
-                    min="0"
-                    step="any"
-                    value={receivedNow}
-                    onChange={(e) => setReceivedNow(e.target.value)}
-                    placeholder="0"
-                    className={`w-full pl-6 pr-2 py-1.5 text-xs sm:text-sm font-bold font-mono tabular-nums rounded-xl border focus:outline-none focus:ring-2 focus:ring-purple-500 ${
-                      receivedOverTotal
-                        ? 'border-rose-400 bg-rose-50 text-rose-700'
-                        : 'border-slate-300 bg-white text-slate-900'
-                    }`}
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-4 gap-1 shrink-0">
-                {PAYMENT_OPTIONS.map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => setPayMode(m.id)}
-                    className={`px-2 py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
-                      payMode === m.id
-                        ? 'bg-slate-900 text-white border-slate-900'
-                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
 
           <button
             type="submit"

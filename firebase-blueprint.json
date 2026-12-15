@@ -268,6 +268,32 @@
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of update" }
       },
       "required": ["driverDaysBack", "updatedByUid", "updatedByName", "updatedAt"]
+    },
+    "BillNumber": {
+      "title": "BillNumber",
+      "description": "Unique financial-year customer bill number reservation linked to a sale",
+      "type": "object",
+      "properties": {
+        "fy": { "type": "string", "description": "Financial year key e.g. 2026-27" },
+        "billNo": { "type": "string", "maxLength": 100, "description": "Trimmed bill number as displayed" },
+        "saleId": { "type": "string", "maxLength": 128, "description": "Linked sale document ID" },
+        "customerName": { "type": "string", "maxLength": 200, "description": "Customer name for duplicate warning messages" },
+        "billDate": { "type": "string", "description": "Bill date YYYY-MM-DD" },
+        "createdBy": { "type": "string", "description": "UID of creator" },
+        "createdAt": { "type": "string", "maxLength": 64, "description": "ISO timestamp of creation" }
+      },
+      "required": ["fy", "billNo", "saleId", "customerName", "billDate", "createdBy", "createdAt"]
+    },
+    "BillSeries": {
+      "title": "BillSeries",
+      "description": "Highest numeric bill number used in each financial year (plus _backfill sentinel)",
+      "type": "object",
+      "properties": {
+        "highest": { "type": "number", "description": "Highest numeric bill number recorded in this financial year" },
+        "updatedAt": { "type": "string", "maxLength": 64, "description": "ISO timestamp of last update" },
+        "done": { "type": "boolean", "description": "Backfill completion flag on _backfill document" },
+        "doneAt": { "type": "string", "maxLength": 64, "description": "ISO timestamp when backfill finished" }
+      }
     }
   },
   "firestore": {
@@ -330,6 +356,14 @@
     "/ride_settings/{settingId}": {
       "schema": { "$ref": "#/entities/RideSettings" },
       "description": "Configuration for how many days back drivers can add or edit rides"
+    },
+    "/bill_numbers/{billId}": {
+      "schema": { "$ref": "#/entities/BillNumber" },
+      "description": "Unique bill number registry per financial year"
+    },
+    "/bill_series/{seriesId}": {
+      "schema": { "$ref": "#/entities/BillSeries" },
+      "description": "Highest numeric bill number per financial year and backfill state"
     }
   }
 }
