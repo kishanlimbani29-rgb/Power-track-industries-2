@@ -61,7 +61,7 @@ import {
   RemovePaymentGroupSheet,
   targetFromRow,
 } from './CustomerAccountPage';
-import { getCustomerKey } from './customerKhata';
+import { customerPhoneKey, getCustomerKey } from './customerKhata';
 import { CustomerReceivePaymentPage } from './CustomerReceivePaymentPage';
 import { MakePaymentsPage } from './MakePaymentsPage';
 import {
@@ -92,7 +92,17 @@ import {
   saleBillNo,
 } from './SaleDetailModal';
 import { ShareStatementSheet } from './ShareStatementSheet';
-import { ConfirmDialog, ErrorBox, fmtDate, PdfButtons, Sheet } from './TradeUI';
+import {
+  ConfirmDialog,
+  ErrorBox,
+  Field,
+  fmtDate,
+  inputCls,
+  OpeningBalanceField,
+  PdfButtons,
+  PrimaryButton,
+  Sheet,
+} from './TradeUI';
 
 export interface MergedPartyPageProps {
   party: UnifiedParty;
@@ -118,6 +128,115 @@ function buildWhatsAppPhone(phone: string): string {
   if (digits.length === 10) return `91${digits}`;
   return digits;
 }
+
+/** One Edit sheet for a party that is both Customer and Supplier: name, mobile, city, opening balance. */
+const EditBothSheet: React.FC<{
+  customer: NonNullable<UnifiedParty['customerAccount']>;
+  supplier: NonNullable<UnifiedParty['supplierSummary']>;
+  otherCustomerPhones: { name: string; phone: string }[];
+  onClose: () => void;
+  onSaved: () => void;
+}> = ({ customer, supplier, otherCustomerPhones, onClose, onSaved }) => {
+  const { updateCustomerDetails, saveSupplier } = useTrade();
+  const custOpening = customer.openingDue || 0;
+  const supOpening = supplier.openingDue || 0;
+  const net = round2(custOpening + supOpening);
+  const [obType, setObType] = useState<'cr' | 'db'>(net > 0 ? 'db' : 'cr');
+  const [oldDue, setOldDue] = useState(Math.abs(net) > 0.009 ? String(Math.abs(net)) : '');
+  const [phone, setPhone] = useState(customer.phone || supplier.phone || '');
+  const [city, setCity] = useState(customer.address || supplier.address || '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const phoneOwner =
+    (customerPhoneKey(phone) &&
+      otherCustomerPhones.find((p) => customerPhoneKey(p.phone) === customerPhoneKey(phone))?.name) ||
+    '';
+
+  const submit = async () => {
+    if (phoneOwner) {
+      setError(`This mobile number belongs to "${phoneOwner}".`);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const amt = Math.max(0, Number(oldDue) || 0);
+      const newNet = obType === 'db' ? amt : -amt;
+      // The supplier keeps its own opening balance; the customer side takes the rest.
+      const customerOpening = round2(newNet - supOpening);
+      await updateCustomerDetails(
+        customer.sales.map((s) => s.id),
+        customer.advances.map((a) => a.id),
+        {
+          name: customer.name,
+          phone: phone.trim(),
+          address: city.trim(),
+          gstin: customer.gstin || '',
+        },
+        customer.savedCustomerId,
+        customerOpening
+      );
+      await saveSupplier({
+        docId: supplier.savedId,
+        details: {
+          name: supplier.name,
+          phone: phone.trim(),
+          address: city.trim(),
+          gstin: supplier.gstin || '',
+        },
+        openingDue: supOpening,
+      });
+      onSaved();
+      onClose();
+    } catch (e: any) {
+      setError(e?.message || 'Could not save.');
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Sheet
+      open
+      onClose={onClose}
+      tone="indigo"
+      icon={Pencil}
+      title="Edit"
+      subtitle={customer.name}
+      footer={
+        <PrimaryButton tone="indigo" busy={busy} disabled={Boolean(phoneOwner)} onClick={submit}>
+          Save
+        </PrimaryButton>
+      }
+    >
+      <Field label="Name">
+        <input className={`${inputCls} bg-slate-50 text-slate-500`} value={customer.name} readOnly />
+      </Field>
+      <Field label="Mobile number">
+        <input
+          className={inputCls}
+          inputMode="tel"
+          value={phone}
+          onChange={(e) => {
+            setPhone(e.target.value);
+            setError(null);
+          }}
+          placeholder="Optional"
+        />
+      </Field>
+      {phoneOwner && (
+        <div className="text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
+          This mobile number belongs to "{phoneOwner}".
+        </div>
+      )}
+      <Field label="City">
+        <input className={inputCls} value={city} onChange={(e) => setCity(e.target.value)} placeholder="Optional" />
+      </Field>
+      <OpeningBalanceField type={obType} amount={oldDue} onType={setObType} onAmount={setOldDue} />
+      <ErrorBox message={error} />
+    </Sheet>
+  );
+};
 
 export const MergedPartyPage: React.FC<MergedPartyPageProps> = ({
   party,
@@ -211,7 +330,7 @@ export const MergedPartyPage: React.FC<MergedPartyPageProps> = ({
   const [newPurchaseOpen, setNewPurchaseOpen] = useState(false);
   const [payDriverOpen, setPayDriverOpen] = useState(false);
 
-  const [editChooserOpen, setEditChooserOpen] = useState(false);
+  const [editBothOpen, setEditBothOpen] = useState(false);
   const [editCustomerOpen, setEditCustomerOpen] = useState(false);
   const [editSupplierOpen, setEditSupplierOpen] = useState(false);
 
@@ -510,7 +629,7 @@ export const MergedPartyPage: React.FC<MergedPartyPageProps> = ({
 
   const handleEditClick = () => {
     if (canEditCustomer && canEditSupplier) {
-      setEditChooserOpen(true);
+      setEditBothOpen(true);
     } else if (canEditCustomer) {
       setEditCustomerOpen(true);
     } else if (canEditSupplier) {
@@ -1076,43 +1195,17 @@ export const MergedPartyPage: React.FC<MergedPartyPageProps> = ({
         />
       )}
 
-      {/* Edit Role Chooser when both Customer and Supplier exist */}
-      {editChooserOpen && (
-        <Sheet
-          open
-          onClose={() => setEditChooserOpen(false)}
-          tone="indigo"
-          icon={Pencil}
-          title="Edit details"
-          subtitle={liveParty.name}
-        >
-          <div className="grid grid-cols-1 gap-2">
-            {canEditCustomer && (
-              <button
-                type="button"
-                onClick={() => {
-                  setEditChooserOpen(false);
-                  setEditCustomerOpen(true);
-                }}
-                className="w-full py-3 px-4 rounded-xl border border-purple-200 bg-purple-50 hover:bg-purple-100 text-purple-900 text-sm font-bold text-left cursor-pointer transition"
-              >
-                Edit customer details
-              </button>
-            )}
-            {canEditSupplier && (
-              <button
-                type="button"
-                onClick={() => {
-                  setEditChooserOpen(false);
-                  setEditSupplierOpen(true);
-                }}
-                className="w-full py-3 px-4 rounded-xl border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-900 text-sm font-bold text-left cursor-pointer transition"
-              >
-                Edit supplier details
-              </button>
-            )}
-          </div>
-        </Sheet>
+      {/* One edit sheet when the party is both Customer and Supplier */}
+      {editBothOpen && liveParty.customerAccount && liveParty.supplierSummary && (
+        <EditBothSheet
+          customer={liveParty.customerAccount}
+          supplier={liveParty.supplierSummary}
+          otherCustomerPhones={customerAccounts
+            .filter((c) => c.key !== liveParty.customerAccount!.key && c.phone)
+            .map((c) => ({ name: c.name, phone: c.phone }))}
+          onClose={() => setEditBothOpen(false)}
+          onSaved={() => showActionToast('Saved', liveParty.name, 'success')}
+        />
       )}
 
       {/* Edit Customer Sheet */}
