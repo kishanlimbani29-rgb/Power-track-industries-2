@@ -171,7 +171,7 @@ export const PurchaseReturnDetailSheet: React.FC<{
   </Sheet>
 );
 
-export type PoMenuItem = { label: string; tone: 'indigo' | 'amber' | 'rose'; onClick: () => void };
+export type PoMenuItem = { label: string; tone: 'indigo' | 'amber' | 'rose' | 'emerald'; onClick: () => void };
 
 const SUPPLIER_PAY_MODES: { id: PaymentMode; label: string }[] = [
   { id: 'cash', label: 'Cash' },
@@ -281,6 +281,12 @@ export const PurchaseDetailPage: React.FC<{
   onClose: () => void;
 }> = ({ po, returns, showPrices, supplierDue, pdf, menuItems, onReceive, onPay, onRefund, onClose }) => {
   const [menuOpen, setMenuOpen] = useState(false);
+  // Payment actions live in the ⋮ menu, above Edit / Return / Cancel / Delete
+  const allMenu: PoMenuItem[] = [
+    ...(onPay ? [{ label: '₹ Make payment', tone: 'emerald' as const, onClick: onPay }] : []),
+    ...(onRefund ? [{ label: 'Refund received', tone: 'amber' as const, onClick: onRefund }] : []),
+    ...menuItems,
+  ];
   const { permissions: authPerms } = useAuth();
   const { showActionToast: toastMsg } = useInventory();
   const { editPurchasePayment, deletePurchasePayment } = useTrade();
@@ -302,6 +308,7 @@ export const PurchaseDetailPage: React.FC<{
   ];
   const toneCls: Record<PoMenuItem['tone'], string> = {
     indigo: 'text-indigo-700',
+    emerald: 'text-emerald-700',
     amber: 'text-amber-700',
     rose: 'text-rose-600',
   };
@@ -366,7 +373,7 @@ export const PurchaseDetailPage: React.FC<{
           {billNo ? `Bill ${billNo}` : 'Bill'}
         </div>
         {pdf}
-        {menuItems.length > 0 && (
+        {allMenu.length > 0 && (
           <div className="relative shrink-0">
             <button
               type="button"
@@ -380,7 +387,7 @@ export const PurchaseDetailPage: React.FC<{
               <>
                 <div className="fixed inset-0 z-10" onClick={() => setMenuOpen(false)} />
                 <div className="absolute right-0 top-11 z-20 w-52 bg-white rounded-xl shadow-xl border border-slate-200 overflow-hidden">
-                  {menuItems.map((it) => (
+                  {allMenu.map((it) => (
                     <button
                       key={it.label}
                       type="button"
@@ -594,36 +601,16 @@ export const PurchaseDetailPage: React.FC<{
         </div>
       </div>
 
-      {(onReceive || onPay || onRefund) && (
-        <div className="bg-white border-t border-slate-200 px-3 pt-2.5 pb-3 shrink-0">
-          <div className="max-w-xl mx-auto flex gap-2">
-            {onReceive && (
-              <button
-                type="button"
-                onClick={onReceive}
-                className="flex-1 h-12 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-base font-extrabold"
-              >
-                Receive goods
-              </button>
-            )}
-            {onPay && (
-              <button
-                type="button"
-                onClick={onPay}
-                className="flex-1 h-12 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-base font-extrabold"
-              >
-                ₹ Make payment
-              </button>
-            )}
-            {onRefund && (
-              <button
-                type="button"
-                onClick={onRefund}
-                className="flex-1 h-12 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-base font-extrabold"
-              >
-                Refund received
-              </button>
-            )}
+      {onReceive && (
+        <div className="bg-white border-t border-slate-200 px-3 pt-2.5 shrink-0" style={{ paddingBottom: 'calc(0.75rem + env(safe-area-inset-bottom))' }}>
+          <div className="max-w-xl mx-auto">
+            <button
+              type="button"
+              onClick={onReceive}
+              className="w-full h-12 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-base font-extrabold"
+            >
+              Receive goods
+            </button>
           </div>
         </div>
       )}
