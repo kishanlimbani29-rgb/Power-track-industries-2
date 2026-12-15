@@ -294,6 +294,19 @@
         "done": { "type": "boolean", "description": "Backfill completion flag on _backfill document" },
         "doneAt": { "type": "string", "maxLength": 64, "description": "ISO timestamp when backfill finished" }
       }
+    },
+    "Vehicle": {
+      "title": "Vehicle",
+      "description": "Saved dispatch vehicle with friendly name and upper-case number",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 120, "description": "Friendly vehicle or driver label" },
+        "number": { "type": "string", "maxLength": 40, "description": "Trimmed upper-case vehicle number" },
+        "numberKey": { "type": "string", "maxLength": 40, "description": "Normalized number without spaces or dashes" },
+        "createdBy": { "type": "string", "description": "UID of creator" },
+        "createdAt": { "type": "string", "maxLength": 64, "description": "ISO timestamp of creation" }
+      },
+      "required": ["name", "number", "numberKey", "createdBy", "createdAt"]
     }
   },
   "firestore": {
@@ -364,6 +377,10 @@
     "/bill_series/{seriesId}": {
       "schema": { "$ref": "#/entities/BillSeries" },
       "description": "Highest numeric bill number per financial year and backfill state"
+    },
+    "/vehicles/{vehicleId}": {
+      "schema": { "$ref": "#/entities/Vehicle" },
+      "description": "Saved vehicles directory for New Sale autocomplete"
     }
   }
 }

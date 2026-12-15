@@ -461,6 +461,27 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // 10c. Saved Vehicles for Sales Dispatch
+    function isValidVehicleCreate(data) {
+      return data.keys().hasAll(['name', 'number', 'numberKey', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['name', 'number', 'numberKey', 'createdBy', 'createdAt']) &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 120 &&
+        data.number is string && data.number.size() > 0 && data.number.size() <= 40 &&
+        data.numberKey is string && data.numberKey.size() > 0 && data.numberKey.size() <= 40 &&
+        data.createdBy == request.auth.uid &&
+        data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64;
+    }
+
+    match /vehicles/{vehicleId} {
+      allow get: if canViewSales() && isValidId(vehicleId);
+      allow list: if canViewSales();
+      allow create: if canCreateSales() &&
+        isValidId(vehicleId) &&
+        isValidVehicleCreate(request.resource.data);
+      allow update: if false;
+      allow delete: if canCreateSales() && isValidId(vehicleId);
+    }
+
     // 11. Sales returns (credit notes)
     match /sales_returns/{returnId} {
       allow get: if canViewSales() && isValidId(returnId);

@@ -26,6 +26,16 @@ import { canChangeEntry } from '../../utils/changeWindow';
 import { CustomerAccount, getCustomerKey } from './customerKhata';
 import { useUnifiedParties } from '../../hooks/useUnifiedParties';
 import {
+  useVehicles,
+  SavedVehicle,
+  buildUsedBeforeVehicles,
+  filterSavedVehicles,
+  filterUsedVehicles,
+  matchSavedVehicleByName,
+  normalizeVehicleNumber,
+  vehicleNumberKey,
+} from '../../hooks/useVehicles';
+import {
   findCrossRoleNameConflict,
   findMatchingUnifiedParty,
   personNameKey,
@@ -185,6 +195,7 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
   const { permissions, role, realUserUid } = useAuth();
   const { items, showActionToast, clearActionToast } = useInventory();
   const {
+    sales,
     customerAdvances,
     savedCustomers,
     createSale,
@@ -256,6 +267,26 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
   const [trackingNumber, setTrackingNumber] = useState(() => editingSale?.trackingNumber || '');
   const [notes, setNotes] = useState(() => initialMeta?.notes || '');
 
+  const notesRef = useRef<HTMLTextAreaElement>(null);
+
+  // Vehicle dropdown state
+  const { vehicles: savedVehicles, addVehicle, deleteVehicle } = useVehicles(true);
+  const [vehicleDropdownOpen, setVehicleDropdownOpen] = useState(false);
+  const [vehicleInputFocused, setVehicleInputFocused] = useState(false);
+  const [vehicleFilterActive, setVehicleFilterActive] = useState(false);
+  const [vehicleDropdownMaxH, setVehicleDropdownMaxH] = useState(280);
+  const [confirmDeleteVehicleId, setConfirmDeleteVehicleId] = useState<string | null>(null);
+  const [deletingVehicleId, setDeletingVehicleId] = useState<string | null>(null);
+  const [addVehicleOpen, setAddVehicleOpen] = useState(false);
+  const [newVehicleName, setNewVehicleName] = useState('');
+  const [newVehicleNumber, setNewVehicleNumber] = useState('');
+  const [addVehicleError, setAddVehicleError] = useState('');
+  const [addingVehicle, setAddingVehicle] = useState(false);
+  const vehicleBoxRef = useRef<HTMLDivElement>(null);
+  const vehicleInputRef = useRef<HTMLInputElement>(null);
+  const pointerDownInsideVehicleRef = useRef(false);
+  const lastRawVehicleTypedRef = useRef('');
+
   const { nextNumber: seriesNextNumber, ready: seriesReady } = useBillSeriesNext(
     billDate,
     !isEditMode,
@@ -267,6 +298,14 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     if (isEditMode || billNoUserEdited || !seriesReady || !seriesNextNumber) return;
     setMemoNumber(seriesNextNumber);
   }, [isEditMode, billNoUserEdited, seriesReady, seriesNextNumber]);
+
+  // Auto-grow Notes textarea (starts 1 line tall)
+  useEffect(() => {
+    const el = notesRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight}px`;
+  }, [notes]);
 
   // Bottom bar payment state
   const receivedNow = '';
@@ -308,6 +347,149 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
   }, [customerDropdownOpen]);
+
+  const closeVehicleDropdown = useCallback(() => {
+    setVehicleDropdownOpen(false);
+    setConfirmDeleteVehicleId(null);
+    setAddVehicleOpen(false);
+    setAddVehicleError('');
+  }, []);
+
+  // Close vehicle dropdown on outside tap, focus leaving, or Escape
+  useEffect(() => {
+    if (!vehicleDropdownOpen) return;
+    const onDown = (e: MouseEvent | TouchEvent) => {
+      if (vehicleBoxRef.current && !vehicleBoxRef.current.contains(e.target as Node)) {
+        closeVehicleDropdown();
+      }
+    };
+    const onFocusIn = (e: FocusEvent) => {
+      if (vehicleBoxRef.current && !vehicleBoxRef.current.contains(e.target as Node)) {
+        const nameMatch = matchSavedVehicleByName(vehicleNumber, savedVehicles);
+        if (nameMatch) {
+          setVehicleNumber(nameMatch.number);
+        }
+        closeVehicleDropdown();
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        closeVehicleDropdown();
+        vehicleInputRef.current?.blur();
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('touchstart', onDown);
+    document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('touchstart', onDown);
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [vehicleDropdownOpen, closeVehicleDropdown, vehicleNumber, savedVehicles]);
+
+  // Keep vehicle dropdown max-height <= 60vh and above sticky bottom bar on phones
+  const updateVehicleDropdownHeight = useCallback(() => {
+    const el = vehicleBoxRef.current;
+    if (!el || typeof window === 'undefined') return;
+    const rect = el.getBoundingClientRect();
+    const vh = window.innerHeight || 640;
+    const stickyBarReserve = window.innerWidth < 640 ? 116 : 96;
+    const spaceBelow = Math.floor(vh - rect.bottom - stickyBarReserve);
+    const sixtyVh = Math.floor(vh * 0.6);
+    setVehicleDropdownMaxH(Math.max(140, Math.min(sixtyVh, spaceBelow)));
+  }, []);
+
+  useEffect(() => {
+    if (!vehicleDropdownOpen) return;
+    updateVehicleDropdownHeight();
+    window.addEventListener('resize', updateVehicleDropdownHeight);
+    window.addEventListener('scroll', updateVehicleDropdownHeight, true);
+    return () => {
+      window.removeEventListener('resize', updateVehicleDropdownHeight);
+      window.removeEventListener('scroll', updateVehicleDropdownHeight, true);
+    };
+  }, [vehicleDropdownOpen, updateVehicleDropdownHeight]);
+
+  const usedBeforeVehicles = useMemo(
+    () => buildUsedBeforeVehicles(sales, savedVehicles, 20),
+    [sales, savedVehicles]
+  );
+
+  const vehicleQuery = vehicleFilterActive ? vehicleNumber : '';
+  const filteredSavedVehicles = useMemo(
+    () => filterSavedVehicles(savedVehicles, vehicleQuery),
+    [savedVehicles, vehicleQuery]
+  );
+  const filteredUsedVehicles = useMemo(
+    () => filterUsedVehicles(usedBeforeVehicles, vehicleQuery),
+    [usedBeforeVehicles, vehicleQuery]
+  );
+
+  const matchedSavedVehicle = useMemo<SavedVehicle | null>(() => {
+    const key = vehicleNumberKey(vehicleNumber);
+    if (!key) return null;
+    return savedVehicles.find((v) => v.numberKey === key) || null;
+  }, [vehicleNumber, savedVehicles]);
+
+  const openInlineAddVehicle = () => {
+    const raw = (lastRawVehicleTypedRef.current || vehicleNumber).trim();
+    const hasDigit = /\d/.test(raw);
+    if (raw) {
+      if (hasDigit) {
+        setNewVehicleName('');
+        setNewVehicleNumber(normalizeVehicleNumber(raw));
+      } else {
+        setNewVehicleName(raw);
+        setNewVehicleNumber('');
+      }
+    } else {
+      setNewVehicleName('');
+      setNewVehicleNumber('');
+    }
+    setAddVehicleError('');
+    setConfirmDeleteVehicleId(null);
+    setAddVehicleOpen(true);
+  };
+
+  const handleSaveNewVehicle = async () => {
+    if (addingVehicle) return;
+    const cleanName = newVehicleName.trim().replace(/\s+/g, ' ');
+    const cleanNum = normalizeVehicleNumber(newVehicleNumber);
+    const key = vehicleNumberKey(cleanNum);
+    if (!cleanName) {
+      setAddVehicleError('Enter name');
+      return;
+    }
+    if (!cleanNum || !key) {
+      setAddVehicleError('Enter number');
+      return;
+    }
+    const dup = savedVehicles.find((v) => v.numberKey === key);
+    if (dup) {
+      setAddVehicleError(`Already saved as ${dup.name}`);
+      return;
+    }
+    setAddingVehicle(true);
+    setAddVehicleError('');
+    try {
+      const saved = await addVehicle({
+        name: cleanName,
+        number: cleanNum,
+        createdBy: realUserUid || '',
+      });
+      setVehicleNumber(saved.number);
+      lastRawVehicleTypedRef.current = saved.number;
+      setVehicleFilterActive(false);
+      closeVehicleDropdown();
+    } catch (err: any) {
+      setAddVehicleError(err?.message || 'Could not save');
+    } finally {
+      setAddingVehicle(false);
+    }
+  };
 
   const { parties: unifiedParties, allAccounts } = useUnifiedParties({ customerAccounts });
 
@@ -974,6 +1156,13 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
 
     const memoTrimmed = memoNumber.trim();
     const isAutoBillNo = !isEditMode && !billNoUserEdited && Boolean(memoTrimmed);
+    const nameMatchedVehicle = matchSavedVehicleByName(vehicleNumber, savedVehicles);
+    const finalVehicleNumber = nameMatchedVehicle
+      ? nameMatchedVehicle.number
+      : normalizeVehicleNumber(vehicleNumber);
+    if (nameMatchedVehicle) {
+      setVehicleNumber(nameMatchedVehicle.number);
+    }
 
     if (editingSale) {
       showActionToast('Saving…', `Updating ${editingSale.invoiceNumber}`, 'saving');
@@ -985,7 +1174,7 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
             address: customerAddress.trim() || undefined,
           },
           lines,
-          vehicleNumber: vehicleNumber.trim() || undefined,
+          vehicleNumber: finalVehicleNumber || undefined,
           trackingNumber: trackingNumber.trim() || undefined,
           notes: combinedNotes || undefined,
           billNumber: memoTrimmed,
@@ -1036,7 +1225,7 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
           address: customerAddress.trim() || undefined,
         },
         lines,
-        vehicleNumber: vehicleNumber.trim() || undefined,
+        vehicleNumber: finalVehicleNumber || undefined,
         trackingNumber: trackingNumber.trim() || undefined,
         notes: combinedNotes || undefined,
         billNumber: memoTrimmed,
@@ -1153,12 +1342,17 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     return parts.join(' · ');
   }, [memoNumber, billDate]);
 
+  const hasCustomerExtras =
+    Boolean(onOpenParty && activeUnifiedMatch && activeUnifiedMatch.roles.length >= 2) ||
+    Boolean(customerNameConflict) ||
+    Boolean(customerName.trim() && partyAdvanceRemaining > 0.009);
+
   return (
-    <div className="max-w-3xl mx-auto pb-32">
-      {/* Sticky Top Header */}
+    <div className="max-w-3xl mx-auto pb-32 -mt-6">
+      {/* Slim Sticky Top Header */}
       <div
         style={{ top: 'calc(4rem + env(safe-area-inset-top))' }}
-        className="sticky z-20 -mx-4 sm:-mx-6 px-4 sm:px-6 py-3 mb-4 bg-slate-50/95 backdrop-blur-sm border-b border-slate-200 flex items-center justify-between gap-3"
+        className="sticky z-20 -mx-4 sm:-mx-6 lg:-mx-8 px-4 sm:px-6 lg:px-8 py-1.5 mb-2 bg-slate-50/95 backdrop-blur-sm border-b border-slate-200 flex items-center justify-between gap-3"
       >
         <button
           type="button"
@@ -1169,13 +1363,13 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
           <ArrowLeft className="w-4 h-4" />
           <span>Cancel</span>
         </button>
-        <h1 className="text-base sm:text-lg font-extrabold text-slate-900 tracking-tight truncate">
+        <h1 className="text-base font-bold text-slate-900 tracking-tight truncate">
           {editingSale ? `Edit ${editingSale.invoiceNumber}` : 'New Sale'}
         </h1>
         <div className="w-16 shrink-0" aria-hidden />
       </div>
 
-      <form id="new-sale-form" onSubmit={handleSave} className="space-y-4">
+      <form id="new-sale-form" onSubmit={handleSave} className="space-y-3">
         {editingSale && (
           <div className="rounded-2xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-900">
             ✎ Editing a saved bill · stock and balance will be corrected on save
@@ -1280,106 +1474,118 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
           </div>
         )}
 
-        {/* 2. ONE DETAILS CARD */}
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3 shadow-2xs">
-          {/* Row 1: Bill no. | Bill date */}
-          <div className="grid grid-cols-2 gap-2.5">
-            <div className="min-w-0">
-              <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
-                Bill no.
-              </label>
-              <input
-                type="text"
-                value={memoNumber}
-                onChange={(e) => {
-                  setMemoNumber(e.target.value);
-                  setBillNoUserEdited(true);
-                  clearPhotoFlag('memoNumber');
-                }}
-                placeholder="e.g. 1110"
-                className={`w-full px-3 py-2 text-xs sm:text-sm rounded-xl border focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900 ${
-                  photoFilled.memoNumber
-                    ? 'bg-emerald-50 border-emerald-300'
-                    : 'bg-white border-slate-300'
-                }`}
-              />
-            </div>
-            <div className="min-w-0">
-              <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
-                Bill date
-              </label>
-              <input
-                type="date"
-                value={billDate}
-                onChange={(e) => {
-                  setBillDate(e.target.value);
-                  setBillDateTouched(true);
-                  clearPhotoFlag('billDate');
-                }}
-                className={`w-full px-3 py-2 text-xs sm:text-sm rounded-xl border focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900 ${
-                  photoFilled.billDate
-                    ? 'bg-emerald-50 border-emerald-300'
-                    : 'bg-white border-slate-300'
-                }`}
-              />
-            </div>
-          </div>
+        {/* 2. COMPACT DETAILS CARD */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-2 grid grid-cols-2 sm:grid-cols-[1fr_1.2fr_2.2fr] gap-1.5 shadow-2xs">
+          {/* Bill no. */}
+          <label
+            className={`col-span-1 min-w-0 block rounded-xl border px-2.5 py-1 focus-within:ring-2 focus-within:ring-purple-500 transition ${
+              photoFilled.memoNumber
+                ? 'bg-emerald-50 border-emerald-300'
+                : 'bg-white border-slate-300'
+            }`}
+          >
+            <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 leading-tight">
+              Bill no.
+            </span>
+            <input
+              type="text"
+              value={memoNumber}
+              onChange={(e) => {
+                setMemoNumber(e.target.value);
+                setBillNoUserEdited(true);
+                clearPhotoFlag('memoNumber');
+              }}
+              placeholder="e.g. 1110"
+              className="w-full border-0 p-0 bg-transparent text-sm text-slate-900 outline-none leading-5"
+            />
+          </label>
 
-          {/* Row 2: Customer */}
-          <div className="relative" ref={customerBoxRef}>
-            <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
-              Customer *
-            </label>
-            <div className="relative">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={customerName}
-                onFocus={() => setCustomerDropdownOpen(true)}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  const nextKey = personNameKey(val);
-                  setCustomerName(val);
-                  if (pickedParty && nextKey !== pickedParty.nameKey) {
-                    setPickedParty(null);
-                  }
-                  if (contactOwnerNameKey && nextKey !== contactOwnerNameKey) {
-                    setCustomerPhone('');
-                    setCustomerAddress('');
-                    setContactOwnerNameKey('');
-                    clearPhotoFlag('customerPhone');
-                    clearPhotoFlag('customerAddress');
-                  }
-                  setCustomerDropdownOpen(true);
-                  clearPhotoFlag('customerName');
-                }}
-                placeholder="Search customer or type new name…"
-                className={`w-full pl-9 pr-8 py-2.5 text-sm rounded-xl border focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900 font-medium transition ${
-                  photoFilled.customerName
-                    ? 'bg-emerald-50 border-emerald-300'
-                    : 'bg-white border-slate-300'
-                }`}
-              />
-              {customerName && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCustomerName('');
-                    setPickedParty(null);
-                    setCustomerPhone('');
-                    setCustomerAddress('');
-                    setContactOwnerNameKey('');
-                    clearPhotoFlag('customerName');
-                    clearPhotoFlag('customerPhone');
-                    clearPhotoFlag('customerAddress');
+          {/* Bill date */}
+          <label
+            className={`col-span-1 min-w-0 block rounded-xl border px-2.5 py-1 focus-within:ring-2 focus-within:ring-purple-500 transition ${
+              photoFilled.billDate
+                ? 'bg-emerald-50 border-emerald-300'
+                : 'bg-white border-slate-300'
+            }`}
+          >
+            <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 leading-tight">
+              Bill date
+            </span>
+            <input
+              type="date"
+              value={billDate}
+              onChange={(e) => {
+                setBillDate(e.target.value);
+                setBillDateTouched(true);
+                clearPhotoFlag('billDate');
+              }}
+              className="w-full border-0 p-0 bg-transparent text-sm text-slate-900 outline-none leading-5"
+            />
+          </label>
+
+          {/* Customer */}
+          <div className="relative col-span-2 sm:col-span-1 min-w-0" ref={customerBoxRef}>
+            <div
+              className={`rounded-xl border px-2.5 py-1 focus-within:ring-2 focus-within:ring-purple-500 transition ${
+                photoFilled.customerName
+                  ? 'bg-emerald-50 border-emerald-300'
+                  : 'bg-white border-slate-300'
+              }`}
+            >
+              <label
+                htmlFor="sale-customer-input"
+                className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 leading-tight"
+              >
+                Customer *
+              </label>
+              <div className="flex items-center gap-1.5">
+                <Search className="w-3.5 h-3.5 text-slate-400 shrink-0 pointer-events-none" />
+                <input
+                  id="sale-customer-input"
+                  type="text"
+                  value={customerName}
+                  onFocus={() => setCustomerDropdownOpen(true)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const nextKey = personNameKey(val);
+                    setCustomerName(val);
+                    if (pickedParty && nextKey !== pickedParty.nameKey) {
+                      setPickedParty(null);
+                    }
+                    if (contactOwnerNameKey && nextKey !== contactOwnerNameKey) {
+                      setCustomerPhone('');
+                      setCustomerAddress('');
+                      setContactOwnerNameKey('');
+                      clearPhotoFlag('customerPhone');
+                      clearPhotoFlag('customerAddress');
+                    }
                     setCustomerDropdownOpen(true);
+                    clearPhotoFlag('customerName');
                   }}
-                  aria-label="Clear customer"
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              )}
+                  placeholder="Search customer or type new name…"
+                  className="w-full border-0 p-0 bg-transparent text-sm font-medium text-slate-900 outline-none leading-5 min-w-0"
+                />
+                {customerName && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomerName('');
+                      setPickedParty(null);
+                      setCustomerPhone('');
+                      setCustomerAddress('');
+                      setContactOwnerNameKey('');
+                      clearPhotoFlag('customerName');
+                      clearPhotoFlag('customerPhone');
+                      clearPhotoFlag('customerAddress');
+                      setCustomerDropdownOpen(true);
+                    }}
+                    aria-label="Clear customer"
+                    className="text-slate-400 hover:text-slate-600 cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
             </div>
 
             {/* Customer Search Dropdown */}
@@ -1435,83 +1641,346 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
             )}
           </div>
 
-          {onOpenParty && activeUnifiedMatch && activeUnifiedMatch.roles.length >= 2 && (
-            <div className="flex justify-end">
-              <button
-                type="button"
-                onClick={() => onOpenParty(activeUnifiedMatch)}
-                className="text-xs font-bold text-purple-700 hover:text-purple-800 inline-flex items-center gap-1 cursor-pointer"
-              >
-                <span>Open party account</span>
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
+          {/* Customer extras: full width under Customer on phone, full width under Row 1 on tablet/desktop */}
+          {hasCustomerExtras && (
+            <div className="col-span-2 sm:col-span-3 space-y-1.5">
+              {onOpenParty && activeUnifiedMatch && activeUnifiedMatch.roles.length >= 2 && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => onOpenParty(activeUnifiedMatch)}
+                    className="text-xs font-bold text-purple-700 hover:text-purple-800 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <span>Open party account</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              <NameConflictBox conflict={customerNameConflict} onBeforeOpen={onCancel} />
+
+              {customerName.trim() && partyAdvanceRemaining > 0.009 && (
+                <label className="flex items-center justify-between gap-2.5 p-2.5 rounded-xl bg-emerald-50 border border-emerald-300 cursor-pointer select-none">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={useAdvance}
+                      onChange={(e) => setUseAdvance(e.target.checked)}
+                      className="w-4 h-4 rounded border-emerald-400 text-emerald-600 focus:ring-emerald-500 shrink-0"
+                    />
+                    <span className="text-xs sm:text-sm font-bold text-emerald-900 leading-snug">
+                      Advance available {fmtMoney(partyAdvanceRemaining)} — use on this bill
+                    </span>
+                  </div>
+                  {advanceToApply > 0.009 && (
+                    <span className="text-xs font-mono font-bold text-emerald-700 shrink-0">
+                      −{fmtMoney(advanceToApply)}
+                    </span>
+                  )}
+                </label>
+              )}
             </div>
           )}
 
-          <NameConflictBox conflict={customerNameConflict} onBeforeOpen={onCancel} />
-
-          {customerName.trim() && partyAdvanceRemaining > 0.009 && (
-            <label className="flex items-center justify-between gap-2.5 p-3 rounded-xl bg-emerald-50 border border-emerald-300 cursor-pointer select-none">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <input
-                  type="checkbox"
-                  checked={useAdvance}
-                  onChange={(e) => setUseAdvance(e.target.checked)}
-                  className="w-4 h-4 rounded border-emerald-400 text-emerald-600 focus:ring-emerald-500 shrink-0"
-                />
-                <span className="text-xs sm:text-sm font-bold text-emerald-900 leading-snug">
-                  Advance available {fmtMoney(partyAdvanceRemaining)} — use on this bill
-                </span>
-              </div>
-              {advanceToApply > 0.009 && (
-                <span className="text-xs font-mono font-bold text-emerald-700 shrink-0">
-                  −{fmtMoney(advanceToApply)}
-                </span>
-              )}
-            </label>
-          )}
-
-          {/* Row 3: Vehicle no. | Tracking no. */}
-          <div className="grid grid-cols-2 gap-2.5">
-            <div className="min-w-0">
-              <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+          {/* Vehicle no. */}
+          <div
+            ref={vehicleBoxRef}
+            onMouseDownCapture={() => {
+              pointerDownInsideVehicleRef.current = true;
+              requestAnimationFrame(() => {
+                pointerDownInsideVehicleRef.current = false;
+              });
+            }}
+            onTouchStartCapture={() => {
+              pointerDownInsideVehicleRef.current = true;
+              requestAnimationFrame(() => {
+                pointerDownInsideVehicleRef.current = false;
+              });
+            }}
+            className="relative col-span-1 min-w-0"
+          >
+            <div className="rounded-xl border border-slate-300 bg-white px-2.5 py-1 focus-within:ring-2 focus-within:ring-purple-500 transition">
+              <label
+                htmlFor="sale-vehicle-input"
+                className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 leading-tight"
+              >
                 Vehicle no.
               </label>
-              <input
-                type="text"
-                value={vehicleNumber}
-                onChange={(e) => setVehicleNumber(e.target.value.toUpperCase())}
-                placeholder="GJ-03-..."
-                className="w-full px-3 py-2 text-xs sm:text-sm rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900"
-              />
+              <div className="relative min-h-[20px] flex items-center">
+                {!vehicleInputFocused && matchedSavedVehicle && (
+                  <div className="text-sm leading-5 truncate w-full pointer-events-none select-none">
+                    <span className="font-medium text-slate-900">{matchedSavedVehicle.name}</span>{' '}
+                    <span className="text-slate-400">{matchedSavedVehicle.number}</span>
+                  </div>
+                )}
+                <input
+                  id="sale-vehicle-input"
+                  ref={vehicleInputRef}
+                  type="text"
+                  value={vehicleNumber}
+                  onFocus={() => {
+                    setVehicleInputFocused(true);
+                    setVehicleFilterActive(false);
+                    setVehicleDropdownOpen(true);
+                  }}
+                  onBlur={(e) => {
+                    setVehicleInputFocused(false);
+                    const related = e.relatedTarget as Node | null;
+                    const stayInDropdown =
+                      pointerDownInsideVehicleRef.current ||
+                      Boolean(related && vehicleBoxRef.current?.contains(related));
+                    pointerDownInsideVehicleRef.current = false;
+                    if (stayInDropdown) return;
+                    const nameMatch = matchSavedVehicleByName(vehicleNumber, savedVehicles);
+                    if (nameMatch) {
+                      setVehicleNumber(nameMatch.number);
+                    }
+                    closeVehicleDropdown();
+                  }}
+                  onChange={(e) => {
+                    const rawVal = e.target.value;
+                    lastRawVehicleTypedRef.current = rawVal;
+                    setVehicleNumber(rawVal.toUpperCase());
+                    setVehicleFilterActive(true);
+                    setVehicleDropdownOpen(true);
+                    setConfirmDeleteVehicleId(null);
+                  }}
+                  placeholder="GJ-03-..."
+                  className={
+                    !vehicleInputFocused && matchedSavedVehicle
+                      ? 'absolute inset-0 w-full h-full opacity-0 cursor-text border-0 p-0 bg-transparent text-sm outline-none'
+                      : 'w-full border-0 p-0 bg-transparent text-sm text-slate-900 outline-none leading-5'
+                  }
+                />
+              </div>
             </div>
-            <div className="min-w-0">
-              <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
-                Tracking no.
-              </label>
-              <input
-                type="text"
-                value={trackingNumber}
-                onChange={(e) => setTrackingNumber(e.target.value)}
-                placeholder="LR / docket"
-                className="w-full px-3 py-2 text-xs sm:text-sm rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900"
-              />
-            </div>
+
+            {vehicleDropdownOpen && (
+              <div
+                style={{ maxHeight: `${vehicleDropdownMaxH}px` }}
+                onMouseDown={(e) => {
+                  const tag = (e.target as HTMLElement).tagName;
+                  if (tag !== 'INPUT') {
+                    // Keep focus in dropdown without triggering outside-blur close
+                    pointerDownInsideVehicleRef.current = true;
+                  }
+                }}
+                className="absolute left-0 top-full mt-1.5 min-w-[280px] w-[min(340px,calc(100vw-2rem))] bg-white rounded-2xl shadow-xl border border-slate-200 z-40 overflow-y-auto divide-y divide-slate-100"
+              >
+                {filteredSavedVehicles.length > 0 && (
+                  <div>
+                    <div className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400 bg-slate-50/80">
+                      My vehicles
+                    </div>
+                    <div className="divide-y divide-slate-100">
+                      {filteredSavedVehicles.map((v) =>
+                        confirmDeleteVehicleId === v.id ? (
+                          <div
+                            key={v.id}
+                            className="px-3 py-2 bg-rose-50/70 flex items-center justify-between gap-2 text-xs"
+                          >
+                            <span className="font-semibold text-rose-900 truncate">
+                              Remove {v.name}?
+                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={deletingVehicleId === v.id}
+                                onClick={async () => {
+                                  setDeletingVehicleId(v.id);
+                                  try {
+                                    await deleteVehicle(v.id);
+                                  } finally {
+                                    setDeletingVehicleId(null);
+                                    setConfirmDeleteVehicleId(null);
+                                  }
+                                }}
+                                className="px-2 py-0.5 rounded-md bg-rose-600 text-white font-bold hover:bg-rose-700 cursor-pointer disabled:opacity-50"
+                              >
+                                Yes
+                              </button>
+                              <button
+                                type="button"
+                                disabled={deletingVehicleId === v.id}
+                                onClick={() => setConfirmDeleteVehicleId(null)}
+                                className="px-2 py-0.5 rounded-md bg-white border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50 cursor-pointer"
+                              >
+                                No
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div
+                            key={v.id}
+                            className="flex items-center justify-between gap-2 px-3 py-2 hover:bg-purple-50/60 transition"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setVehicleNumber(v.number);
+                                lastRawVehicleTypedRef.current = v.number;
+                                setVehicleFilterActive(false);
+                                closeVehicleDropdown();
+                                vehicleInputRef.current?.blur();
+                              }}
+                              className="flex-1 min-w-0 text-left cursor-pointer"
+                            >
+                              <div className="text-xs font-bold text-slate-900 truncate">
+                                {v.name}
+                              </div>
+                              <div className="text-[11px] text-slate-500 font-mono truncate">
+                                {v.number}
+                              </div>
+                            </button>
+                            {permissions.canCreateSales && (
+                              <button
+                                type="button"
+                                aria-label={`Remove ${v.name}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDeleteVehicleId(v.id);
+                                  setAddVehicleOpen(false);
+                                }}
+                                className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer shrink-0"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        )
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {filteredUsedVehicles.length > 0 && (
+                  <div>
+                    <div className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400 bg-slate-50/80">
+                      Used before
+                    </div>
+                    <div className="divide-y divide-slate-100">
+                      {filteredUsedVehicles.map((u) => (
+                        <button
+                          key={u.numberKey}
+                          type="button"
+                          onClick={() => {
+                            setVehicleNumber(u.number);
+                            lastRawVehicleTypedRef.current = u.number;
+                            setVehicleFilterActive(false);
+                            closeVehicleDropdown();
+                            vehicleInputRef.current?.blur();
+                          }}
+                          className="w-full px-3 py-2 flex items-center justify-between gap-2 hover:bg-purple-50/60 text-left cursor-pointer transition"
+                        >
+                          <span className="text-xs font-medium text-slate-900 font-mono truncate">
+                            {u.number}
+                          </span>
+                          {u.billDateLabel && (
+                            <span className="text-[11px] text-slate-400 shrink-0">
+                              {u.billDateLabel}
+                            </span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {permissions.canCreateSales && (
+                  <div className="bg-slate-50/80">
+                    {!addVehicleOpen ? (
+                      <button
+                        type="button"
+                        onClick={openInlineAddVehicle}
+                        className="w-full px-3 py-2.5 text-left text-xs font-bold text-purple-700 hover:bg-purple-50 cursor-pointer transition"
+                      >
+                        ＋ Add to my vehicles
+                      </button>
+                    ) : (
+                      <div className="p-2.5 space-y-2">
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <input
+                            type="text"
+                            value={newVehicleName}
+                            onChange={(e) => {
+                              setNewVehicleName(e.target.value);
+                              setAddVehicleError('');
+                            }}
+                            placeholder="Name"
+                            className="w-full px-2 py-1.5 text-xs rounded-lg border border-slate-300 bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-purple-500"
+                          />
+                          <input
+                            type="text"
+                            value={newVehicleNumber}
+                            onChange={(e) => {
+                              setNewVehicleNumber(e.target.value.toUpperCase());
+                              setAddVehicleError('');
+                            }}
+                            placeholder="Number"
+                            className="w-full px-2 py-1.5 text-xs rounded-lg border border-slate-300 bg-white text-slate-900 font-mono focus:outline-none focus:ring-2 focus:ring-purple-500"
+                          />
+                        </div>
+                        {addVehicleError && (
+                          <div className="text-[11px] font-semibold text-rose-600">
+                            {addVehicleError}
+                          </div>
+                        )}
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAddVehicleOpen(false);
+                              setAddVehicleError('');
+                            }}
+                            className="px-2.5 py-1 text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={addingVehicle}
+                            onClick={handleSaveNewVehicle}
+                            className="px-3 py-1 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            {addingVehicle ? 'Saving…' : 'Save'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
-          {/* Row 4: Notes */}
-          <div>
-            <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1">
-              Notes
-            </label>
+          {/* Tracking no. */}
+          <label className="col-span-1 min-w-0 block rounded-xl border border-slate-300 bg-white px-2.5 py-1 focus-within:ring-2 focus-within:ring-purple-500 transition">
+            <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 leading-tight">
+              Tracking no.
+            </span>
             <input
               type="text"
+              value={trackingNumber}
+              onChange={(e) => setTrackingNumber(e.target.value)}
+              placeholder="LR / docket"
+              className="w-full border-0 p-0 bg-transparent text-sm text-slate-900 outline-none leading-5"
+            />
+          </label>
+
+          {/* Notes */}
+          <label className="col-span-2 sm:col-span-1 min-w-0 block rounded-xl border border-slate-300 bg-white px-2.5 py-1 focus-within:ring-2 focus-within:ring-purple-500 transition">
+            <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 leading-tight">
+              Notes
+            </span>
+            <textarea
+              ref={notesRef}
+              rows={1}
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
               placeholder="Any special terms or remarks"
-              className="w-full px-3 py-2 text-xs sm:text-sm rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-purple-500 text-slate-900"
+              className="w-full border-0 p-0 bg-transparent text-sm text-slate-900 outline-none leading-5 resize-none overflow-hidden block"
             />
-          </div>
+          </label>
         </div>
 
         {/* 3. ITEMS (compact table, fits phone width) */}
