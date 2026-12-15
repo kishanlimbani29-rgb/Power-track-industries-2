@@ -25,6 +25,11 @@ export const inputCls =
 export const qtyInputCls =
   'w-full px-3 py-2 border-2 rounded-xl text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:bg-slate-50 disabled:border-slate-200';
 
+/** Times of our own history.back() calls; the popstate each causes must not close any popup. */
+let ownBackTimes: number[] = [];
+/** The popstate event already recognised as ours, so every open popup ignores it. */
+let ownBackEvent: Event | null = null;
+
 /** Close a popup with the phone's Back button. */
 export function useBackClose(open: boolean, onClose: () => void) {
   const closeRef = useRef(onClose);
@@ -33,14 +38,27 @@ export function useBackClose(open: boolean, onClose: () => void) {
     if (!open) return;
     let popped = false;
     window.history.pushState({ tradeModal: true }, '');
-    const onPop = () => {
+    const onPop = (e: Event) => {
+      // A popup that closed itself calls history.back(); that pop must not close the popup
+      // (or the one below it) that opened right after it.
+      if (e === ownBackEvent) return;
+      const now = Date.now();
+      ownBackTimes = ownBackTimes.filter((t) => now - t < 1000);
+      if (ownBackTimes.length > 0) {
+        ownBackTimes.shift();
+        ownBackEvent = e;
+        return;
+      }
       popped = true;
       closeRef.current();
     };
     window.addEventListener('popstate', onPop);
     return () => {
       window.removeEventListener('popstate', onPop);
-      if (!popped && window.history.state?.tradeModal) window.history.back();
+      if (!popped && window.history.state?.tradeModal) {
+        ownBackTimes.push(Date.now());
+        window.history.back();
+      }
     };
   }, [open]);
 }
