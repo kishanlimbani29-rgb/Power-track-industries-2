@@ -36,11 +36,14 @@ import {
   vehicleNumberKey,
 } from '../../hooks/useVehicles';
 import {
+  canCreatePartyRole,
+  canLinkRolePair,
   findCrossRoleNameConflict,
   findMatchingUnifiedParty,
   personNameKey,
   personPhoneKey,
   searchAndOrderUnifiedParties,
+  toPartyLinkMember,
   UnifiedParty,
 } from './partyDirectory';
 import { UnifiedPartyOptionRow } from './UnifiedPartyOptionRow';
@@ -199,6 +202,7 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     customerAdvances,
     savedCustomers,
     createSale,
+    createCustomer,
     editSale,
     recordBatchCustomerPayments,
     applyCustomerAdvanceToSale,
@@ -491,7 +495,7 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     }
   };
 
-  const { parties: unifiedParties, allAccounts } = useUnifiedParties({ customerAccounts });
+  const { parties: unifiedParties, allAccounts, linkAccounts } = useUnifiedParties({ customerAccounts });
 
   const matchingPartyChoices = useMemo(
     () => searchAndOrderUnifiedParties(unifiedParties, customerName, 'sale', 20),
@@ -839,7 +843,7 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     return Number.isFinite(n) && n > 0 ? round2(n) : 0;
   }, [receivedNow]);
 
-  const customerNameConflict = useMemo(() => {
+  const rawNameConflict = useMemo(() => {
     const nm = customerName.trim();
     const nk = personNameKey(nm);
     if (!nk) return null;
@@ -851,6 +855,16 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     if (isExistingCustomer) return null;
     return findCrossRoleNameConflict(nm, allAccounts);
   }, [customerName, editingSale, selectedAccount, pickedParty, savedCustomers, allAccounts]);
+  // A name that is already a Supplier is not blocked: the customer is created and linked on save.
+  const autoLinkSupplier = useMemo(() => {
+    if (!rawNameConflict || rawNameConflict.role !== 'supplier' || editingSale) return null;
+    if (!canLinkRolePair('customer', 'supplier', role, permissions)) return null;
+    if (!canCreatePartyRole('customer', role, permissions)) return null;
+    return (
+      allAccounts.find((a) => a.role === 'supplier' && a.accountId === rawNameConflict.accountId) || null
+    );
+  }, [rawNameConflict, editingSale, allAccounts, role, permissions]);
+  const customerNameConflict = autoLinkSupplier ? null : rawNameConflict;
 
   // Determine exact validation message / button label
   const validationState = useMemo(() => {
@@ -1216,6 +1230,24 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
     const payAmt = receivedNum;
     const mode = payMode;
     showActionToast('Saving…', `${custTrimmed}`, 'saving');
+
+    if (autoLinkSupplier) {
+      try {
+        const cust = await createCustomer({
+          name: custTrimmed,
+          phone: customerPhone.trim() || undefined,
+          address: customerAddress.trim() || undefined,
+        });
+        await linkAccounts(toPartyLinkMember(autoLinkSupplier), {
+          role: 'customer',
+          accountId: cust.id,
+          altKey: getCustomerKey(cust),
+          name: cust.name,
+        });
+      } catch (e: any) {
+        showActionToast('Customer not linked', e?.message || 'Use "Also a customer" on the supplier page.', 'error');
+      }
+    }
 
     try {
       const savedSale = await createSale({
@@ -1658,6 +1690,9 @@ export const NewSalePage: React.FC<NewSalePageProps> = ({
               )}
 
               <NameConflictBox conflict={customerNameConflict} onBeforeOpen={onCancel} />
+              {autoLinkSupplier && (
+                <div className="text-[11px] font-bold text-sky-700">Supplier · linked on save</div>
+              )}
 
               {customerName.trim() && partyAdvanceRemaining > 0.009 && (
                 <label className="flex items-center justify-between gap-2.5 p-2.5 rounded-xl bg-emerald-50 border border-emerald-300 cursor-pointer select-none">

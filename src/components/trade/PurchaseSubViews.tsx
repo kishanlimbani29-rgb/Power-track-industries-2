@@ -29,11 +29,14 @@ import {
 import { purchaseReturnPdf } from '../../utils/tradeDocuments';
 import { CashAccountSelect } from '../cashbank/CashAccountSelect';
 import {
+  canCreatePartyRole,
+  canLinkRolePair,
   findCrossRoleNameConflict,
   findMatchingUnifiedParty,
   personNameKey,
   personPhoneKey,
   searchAndOrderUnifiedParties,
+  toPartyLinkMember,
   UnifiedParty,
 } from './partyDirectory';
 import { SupplierSummary } from './supplierKhata';
@@ -875,9 +878,9 @@ export const NewPurchasePage: React.FC<{
   onSaved,
 }) => {
   const { items, showActionToast } = useInventory();
-  const { savedSuppliers, createPurchase, receivePurchase, recordPurchasePayment } =
+  const { savedSuppliers, createPurchase, receivePurchase, recordPurchasePayment, saveSupplier } =
     useTrade();
-  const { permissions, realUserUid, realUserName } = useAuth();
+  const { permissions, role, realUserUid, realUserName } = useAuth();
   const [payCashAccountId, setPayCashAccountId] = useState('');
 
   const lastRate = useMemo(() => {
@@ -931,7 +934,7 @@ export const NewPurchasePage: React.FC<{
   const update = (key: string, patch: Partial<NPRow>) =>
     setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...patch } : r)));
 
-  const { parties: unifiedParties, allAccounts } = useUnifiedParties({
+  const { parties: unifiedParties, allAccounts, linkAccounts } = useUnifiedParties({
     supplierList,
     showSupplierAmounts: showPrices,
   });
@@ -944,7 +947,7 @@ export const NewPurchasePage: React.FC<{
   const activeUnifiedMatch =
     (pickedParty && pickedParty.nameKey === supNameKey ? pickedParty : null) ||
     (supNameKey ? findMatchingUnifiedParty(unifiedParties, supplier.name, supplier.phone, 'supplier') : null);
-  const supplierNameConflict = useMemo(() => {
+  const rawNameConflict = useMemo(() => {
     const nm = supplier.name.trim();
     const nk = personNameKey(nm);
     if (!nk) return null;
@@ -955,6 +958,16 @@ export const NewPurchasePage: React.FC<{
     if (isExistingSupplier) return null;
     return findCrossRoleNameConflict(nm, allAccounts);
   }, [supplier.name, pickedParty, supplierList, savedSuppliers, allAccounts]);
+  // A name that is already a Customer is not blocked: the supplier is created and linked on save.
+  const autoLinkCustomer = useMemo(() => {
+    if (!rawNameConflict || rawNameConflict.role !== 'customer') return null;
+    if (!canLinkRolePair('supplier', 'customer', role, permissions)) return null;
+    if (!canCreatePartyRole('supplier', role, permissions)) return null;
+    return (
+      allAccounts.find((a) => a.role === 'customer' && a.accountId === rawNameConflict.accountId) || null
+    );
+  }, [rawNameConflict, allAccounts, role, permissions]);
+  const supplierNameConflict = autoLinkCustomer ? null : rawNameConflict;
   const currentDue = supNameKey
     ? supplierList.find(
         (s) =>
@@ -986,7 +999,30 @@ export const NewPurchasePage: React.FC<{
     const date = billDate || todayISODate();
     showActionToast('Saving…', `Purchase from ${supTrimmed}`, 'saving');
     onClose();
-    createPurchase({ supplier, lines, notes })
+    const customerToLink = autoLinkCustomer;
+    const linkFirst: Promise<void> = customerToLink
+      ? (async () => {
+          const sup = await saveSupplier({
+            details: {
+              name: supTrimmed,
+              phone: supplier.phone,
+              address: supplier.address,
+              gstin: supplier.gstin,
+            },
+          });
+          if (!sup) throw new Error('Could not create supplier.');
+          await linkAccounts(toPartyLinkMember(customerToLink), {
+            role: 'supplier',
+            accountId: sup.id,
+            altKey: `saved:${sup.id}`,
+            name: sup.name,
+          });
+        })().catch((e: any) =>
+          showActionToast('Supplier not linked', e?.message || 'Use "Also a customer" on the supplier page.', 'error')
+        )
+      : Promise.resolve();
+    linkFirst
+      .then(() => createPurchase({ supplier, lines, notes }))
       .then(async (po) => {
         let stockMsg = 'Stock added';
         if (permissions.canReceivePurchase) {
@@ -1123,6 +1159,9 @@ export const NewPurchasePage: React.FC<{
           </div>
         )}
         <NameConflictBox conflict={supplierNameConflict} onBeforeOpen={onClose} />
+        {autoLinkCustomer && (
+          <div className="text-[11px] font-bold text-purple-700">Customer · linked on save</div>
+        )}
         {showPrices && currentDue > 0.009 && (
           <div className="text-[11px] font-semibold text-amber-700">
             Already to pay: {formatINR(currentDue, false)}
