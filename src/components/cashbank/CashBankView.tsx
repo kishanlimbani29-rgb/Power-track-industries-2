@@ -57,6 +57,9 @@ import { formatINR, moneyPosition, newId, round2 } from '../../utils/tradeMath';
 import { buildCustomerAccounts, CustomerAccount } from '../trade/customerKhata';
 import { buildSupplierSummaries, SupplierSummary } from '../trade/supplierKhata';
 import { ErrorBox, useBackClose } from '../trade/TradeUI';
+import { addExpenseCategory, useExpenseCategories } from '../../hooks/useExpenses';
+import { allExpenseTypes, checkNewExpenseName, ExpenseType } from '../../utils/expenseUtils';
+import { takeCashBankScreen } from './startScreen';
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -113,6 +116,8 @@ interface Ctx {
   drivers: DriverPartyItem[];
   staffEntries: StaffLinkedEntry[];
   driverPayments: DriverPayment[];
+  expenseTypes: ExpenseType[];
+  addExpenseType: (name: string) => Promise<ExpenseType>;
   actor: { uid: string; name: string };
   today: string;
   toast: (title: string, message?: string, tone?: 'saving' | 'success' | 'error') => void;
@@ -227,6 +232,11 @@ export const CashBankView: React.FC = () => {
   const canManageRides = Boolean(permissions.canManageRides);
 
   const { accounts, entries, loaded, error } = useCashBank(canManage);
+  const { categories: customExpenseTypes } = useExpenseCategories(canManage);
+  const expenseTypes = useMemo(
+    () => allExpenseTypes(customExpenseTypes.map((c) => ({ id: c.id, name: c.name }))),
+    [customExpenseTypes]
+  );
   const { rides, payments: driverPayments } = useOwnerRides(canManage && canManageRides);
   const [rawStaff, setRawStaff] = useState<{ id: string; name: string }[]>([]);
   const [staffEntries, setStaffEntries] = useState<StaffLinkedEntry[]>([]);
@@ -327,7 +337,10 @@ export const CashBankView: React.FC = () => {
     return list.sort((a, b) => b.due - a.due || a.name.localeCompare(b.name));
   }, [canManageRides, teamMembers, rides, driverPayments]);
 
-  const [stack, setStack] = useState<Screen[]>([{ name: 'home' }]);
+  const [stack, setStack] = useState<Screen[]>(() => {
+    const start = takeCashBankScreen();
+    return start ? [{ name: 'home' }, { name: 'money', kind: start === 'receive' ? 'receive' : 'pay' }] : [{ name: 'home' }];
+  });
   const [openEntryId, setOpenEntryId] = useState<string | null>(null);
   const today = istTodayISO();
   const screen = stack[stack.length - 1];
@@ -344,6 +357,8 @@ export const CashBankView: React.FC = () => {
     drivers,
     staffEntries,
     driverPayments,
+    expenseTypes,
+    addExpenseType: (name: string) => addExpenseCategory({ uid: realUserUid, name: realUserName || 'User' }, name),
     actor: { uid: realUserUid, name: realUserName || 'User' },
     today,
     toast: showActionToast,
@@ -790,6 +805,7 @@ type Party =
   | { kind: 'staff'; id: string; name: string }
   | { kind: 'driver'; id: string; name: string }
   | { kind: 'account'; id: string; name: string }
+  | { kind: 'expense'; id: string; name: string }
   | { kind: 'name'; name: string };
 
 const supBillTime = (p: Purchase) => {
@@ -804,6 +820,7 @@ const ROLE_TAG: Record<Exclude<Party['kind'], 'name'>, { label: string; cls: str
   staff: { label: 'Staff', cls: 'bg-violet-50 text-violet-700' },
   driver: { label: 'Driver', cls: 'bg-sky-50 text-sky-700' },
   account: { label: 'Account', cls: 'bg-slate-100 text-slate-600' },
+  expense: { label: 'Expense', cls: 'bg-rose-50 text-rose-700' },
 };
 
 const PartyPicker: React.FC<{ ctx: Ctx; onPick: (p: Party) => void; onClose: () => void }> = ({ ctx, onPick, onClose }) => {
@@ -822,6 +839,29 @@ const PartyPicker: React.FC<{ ctx: Ctx; onPick: (p: Party) => void; onClose: () 
   const staffItems = ctx.staffList.filter((s) => matches(s.name));
   const driverItems = ctx.drivers.filter((d) => matches(d.name));
   const accountItems = ctx.accounts.filter((a) => matches(a.name));
+  const expenseItems = ctx.expenseTypes.filter((t) => matches(t.name));
+  const thisMonth = ctx.today.slice(0, 7);
+  const monthNet = (id: string) =>
+    ctx.entries
+      .filter((e) => e.expenseId === id && e.date.startsWith(thisMonth))
+      .reduce((n, e) => n + (e.kind === 'out' ? e.amount : -e.amount), 0);
+  const [newTypeOpen, setNewTypeOpen] = useState(false);
+  const [newTypeName, setNewTypeName] = useState('');
+  const [newTypeErr, setNewTypeErr] = useState<string | null>(null);
+  const [newTypeBusy, setNewTypeBusy] = useState(false);
+  const addType = async () => {
+    if (newTypeBusy) return;
+    const problem = checkNewExpenseName(newTypeName, ctx.expenseTypes);
+    if (problem) return setNewTypeErr(problem);
+    setNewTypeBusy(true);
+    try {
+      const t = await ctx.addExpenseType(newTypeName);
+      onPick({ kind: 'expense', id: t.id, name: t.name });
+    } catch (e) {
+      setNewTypeErr(friendlyCashError(e));
+      setNewTypeBusy(false);
+    }
+  };
 
   const exact =
     Boolean(queryLower) &&
@@ -829,10 +869,11 @@ const PartyPicker: React.FC<{ ctx: Ctx; onPick: (p: Party) => void; onClose: () 
       supplierItems.some((s) => s.name.trim().toLowerCase() === queryLower) ||
       staffItems.some((s) => s.name.trim().toLowerCase() === queryLower) ||
       driverItems.some((d) => d.name.trim().toLowerCase() === queryLower) ||
-      accountItems.some((a) => a.name.trim().toLowerCase() === queryLower));
+      accountItems.some((a) => a.name.trim().toLowerCase() === queryLower) ||
+      expenseItems.some((t) => t.name.trim().toLowerCase() === queryLower));
 
   const totalMatches =
-    customerItems.length + supplierItems.length + staffItems.length + driverItems.length + accountItems.length;
+    customerItems.length + supplierItems.length + staffItems.length + driverItems.length + accountItems.length + expenseItems.length;
 
   const GroupHeader: React.FC<{ title: string }> = ({ title }) => (
     <div className="px-1 pt-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
@@ -872,6 +913,81 @@ const PartyPicker: React.FC<{ ctx: Ctx; onPick: (p: Party) => void; onClose: () 
             <div className="text-sm font-semibold text-slate-900">Use “{qTrim}”</div>
             <div className="text-xs text-slate-500">Other name</div>
           </button>
+        )}
+
+        {(expenseItems.length > 0 || !qTrim) && (
+          <div>
+            <GroupHeader title="Expenses" />
+            {expenseItems.map((t) => {
+              const net = monthNet(t.id);
+              return (
+                <button
+                  key={`exp-${t.id}`}
+                  type="button"
+                  onClick={() => onPick({ kind: 'expense', id: t.id, name: t.name })}
+                  className="w-full text-left px-1 py-2.5 border-t border-slate-100 flex items-center gap-2 cursor-pointer hover:bg-slate-50"
+                >
+                  <span className="flex-1 min-w-0 flex items-center gap-1.5">
+                    <span className="text-sm font-semibold text-slate-900 truncate">{t.name}</span>
+                    <RoleBadge kind="expense" />
+                  </span>
+                  {Math.abs(net) > 0.009 && (
+                    <span className="font-mono text-xs font-semibold shrink-0 whitespace-nowrap text-slate-500">
+                      {moneyShort(net)} this month
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+            {newTypeOpen ? (
+              <div className="px-1 py-2.5 border-t border-slate-100 space-y-2">
+                <input
+                  value={newTypeName}
+                  onChange={(e) => {
+                    setNewTypeName(e.target.value);
+                    setNewTypeErr(null);
+                  }}
+                  placeholder="New expense type, e.g. Repairs"
+                  aria-label="New expense type"
+                  maxLength={60}
+                  autoFocus
+                  className={inputCls}
+                />
+                <ErrorBox message={newTypeErr} />
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewTypeOpen(false);
+                      setNewTypeErr(null);
+                    }}
+                    className="flex-1 h-10 rounded-xl border border-slate-200 text-sm font-semibold text-slate-700 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={newTypeBusy}
+                    onClick={addType}
+                    className="flex-1 h-10 rounded-xl bg-slate-900 text-white text-sm font-bold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                  >
+                    {newTypeBusy && <Loader2 className="w-4 h-4 animate-spin" />}Add
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setNewTypeName(qTrim && !exact ? qTrim : '');
+                  setNewTypeOpen(true);
+                }}
+                className="w-full text-left px-1 py-3 border-t border-slate-100 flex items-center gap-2 text-sm font-bold text-indigo-700 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" /> New expense type
+              </button>
+            )}
+          </div>
         )}
 
         {customerItems.length > 0 && (
@@ -1031,6 +1147,7 @@ const MoneyPage: React.FC<{ ctx: Ctx; kind: 'receive' | 'pay'; onBack: () => voi
   const [party, setParty] = useState<Party | null>(null);
   const [accountId, setAccountId] = useState('');
   const [amount, setAmount] = useState('');
+  const [note, setNote] = useState('');
   const [picking, setPicking] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -1277,6 +1394,18 @@ const MoneyPage: React.FC<{ ctx: Ctx; kind: 'receive' | 'pay'; onBack: () => voi
           true
         );
         if (!ok) return;
+      } else if (party.kind === 'expense') {
+        await addCashEntries(ctx.actor, [
+          {
+            accountId: chosen.id,
+            date,
+            kind: rec ? 'in' : 'out',
+            amount: saveAmt,
+            title: party.name,
+            note: note.trim().slice(0, 300),
+            expenseId: party.id,
+          },
+        ]);
       } else {
         await addCashEntries(ctx.actor, [
           { accountId: chosen.id, date, kind: rec ? 'in' : 'out', amount: saveAmt, title: party.name },
@@ -1286,6 +1415,7 @@ const MoneyPage: React.FC<{ ctx: Ctx; kind: 'receive' | 'pay'; onBack: () => voi
       ctx.toast(rec ? 'Received' : 'Paid', moneyShort(saveAmt), 'success');
       setParty(null);
       setAmount('');
+      setNote('');
     } catch (e) {
       setErr(friendlyCashError(e));
     } finally {
@@ -1322,7 +1452,10 @@ const MoneyPage: React.FC<{ ctx: Ctx; kind: 'receive' | 'pay'; onBack: () => voi
                 {e.source === 'transfer' && <span className="text-xs font-medium text-slate-500"> · Transfer</span>}
               </div>
               <div className="flex items-baseline justify-between gap-2">
-                <span className="text-xs text-slate-500">{accounts.find((a) => a.id === e.accountId)?.name}</span>
+                <span className="text-xs text-slate-500 truncate">
+                  {accounts.find((a) => a.id === e.accountId)?.name}
+                  {e.note ? ` · ${e.note}` : ''}
+                </span>
                 <span className={`font-mono font-bold text-[15px] ${rec ? 'text-emerald-700' : 'text-rose-600'}`}>{moneyShort(e.amount)}</span>
               </div>
             </button>
@@ -1366,6 +1499,16 @@ const MoneyPage: React.FC<{ ctx: Ctx; kind: 'receive' | 'pay'; onBack: () => voi
             className={`${inputCls} flex-1 min-w-0 font-mono font-bold text-lg`}
           />
         </div>
+        {party?.kind === 'expense' && (
+          <input
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            placeholder="Note (optional)"
+            aria-label="Note"
+            maxLength={300}
+            className={inputCls}
+          />
+        )}
       </div>
       <ErrorBox message={err} />
       <button

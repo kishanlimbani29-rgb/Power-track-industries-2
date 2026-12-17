@@ -19,6 +19,7 @@ import {
   Smartphone,
   Truck,
   Landmark,
+  Receipt,
 } from 'lucide-react';
 import { useInventory } from '../context/InventoryContext';
 import { useAuth } from '../context/AuthContext';
@@ -211,6 +212,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       color: 'text-emerald-600',
       visible: permissions.canManageCashBank,
     },
+    {
+      id: 'expenses',
+      label: 'Expenses',
+      description: 'Salary, rent, bills & more',
+      icon: Receipt,
+      color: 'text-rose-600',
+      visible: permissions.canManageCashBank,
+    },
   ];
 
   const navItems = allNavItems.filter((item) => item.visible !== false);
@@ -221,7 +230,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     ['Sales', ['quotations', 'sales', 'customers']],
     ['Purchase', ['purchase', 'suppliers']],
     ['People', ['staff', 'rides']],
-    ['Money', ['cashbank']],
+    ['Money', ['cashbank', 'expenses']],
     ['Reports', ['audit', 'analytics']],
   ];
   const orderedNavItems: typeof navItems = [];

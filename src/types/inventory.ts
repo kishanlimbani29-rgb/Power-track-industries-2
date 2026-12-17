@@ -36,11 +36,22 @@ export interface CashEntry {
   /** source 'payment': the payment in another screen this entry mirrors (edit or delete it there) */
   linkType?: 'driver_payment' | 'customer_payment' | 'supplier_payment' | 'staff_payment';
   linkId?: string;
+  /** Entries paid to / received from an expense type (rent, light bill ...): the expense type's id */
+  expenseId?: string;
   /** Interest entries only: month the interest is for, "YYYY-MM" */
   interestMonth?: string;
   createdByUid: string;
   createdByName: string;
   createdAt: any; // Firestore serverTimestamp
+}
+
+/** A custom expense type added by the user (the built-in ones live in expenseUtils). */
+export interface ExpenseCategory {
+  id: string;
+  name: string;
+  createdByUid?: string;
+  createdByName?: string;
+  createdAt?: any;
 }
 
 export type ItemType = 'raw_material' | 'semi_finished' | 'finished_good' | 'both' | 'non_stock';

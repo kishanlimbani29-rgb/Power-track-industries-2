@@ -168,6 +168,8 @@ export interface NewEntry {
   interestMonth?: string;
   linkType?: 'driver_payment' | 'customer_payment' | 'supplier_payment' | 'staff_payment';
   linkId?: string;
+  /** Paid to / received from an expense type: its id */
+  expenseId?: string;
 }
 
 const entryData = (actor: CashActor, e: NewEntry, transferId?: string): Record<string, unknown> => {
@@ -189,6 +191,7 @@ const entryData = (actor: CashActor, e: NewEntry, transferId?: string): Record<s
     data.linkType = e.linkType;
     data.linkId = e.linkId;
   }
+  if (e.expenseId) data.expenseId = e.expenseId;
   return data;
 };
 

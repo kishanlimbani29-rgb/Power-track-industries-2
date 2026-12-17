@@ -911,7 +911,7 @@ service cloud.firestore {
           'createdByUid', 'createdByName', 'createdAt'
         ]) &&
         data.keys().hasOnly([
-          'accountId', 'date', 'kind', 'amount', 'title', 'note', 'source', 'transferId', 'interestMonth', 'linkType', 'linkId',
+          'accountId', 'date', 'kind', 'amount', 'title', 'note', 'source', 'transferId', 'interestMonth', 'linkType', 'linkId', 'expenseId',
           'createdByUid', 'createdByName', 'createdAt'
         ]) &&
         data.accountId is string && data.accountId.size() > 0 && data.accountId.size() <= 128 &&
@@ -922,11 +922,25 @@ service cloud.firestore {
         data.note is string && data.note.size() <= 300 &&
         data.source in ['manual', 'transfer', 'interest', 'payment'] &&
         (!data.keys().hasAny(['linkType']) || (data.linkType in ['driver_payment', 'customer_payment', 'supplier_payment', 'staff_payment'] && data.linkId is string && data.linkId.size() > 0 && data.linkId.size() <= 128)) &&
+        (!data.keys().hasAny(['expenseId']) || (data.expenseId is string && data.expenseId.size() > 0 && data.expenseId.size() <= 128)) &&
         (!data.keys().hasAny(['transferId']) || (data.transferId is string && data.transferId.size() > 0 && data.transferId.size() <= 128)) &&
         (!data.keys().hasAny(['interestMonth']) || (data.interestMonth is string && data.interestMonth.matches('^\\d{4}-\\d{2}$'))) &&
         data.createdByUid == request.auth.uid &&
         data.createdByName is string && data.createdByName.size() > 0 && data.createdByName.size() <= 120 &&
         data.createdAt == request.time;
+    }
+
+    // Custom expense types (Rent, Light bill ...). Same access as Cash & Bank.
+    match /expense_categories/{categoryId} {
+      allow get, list: if canManageCashBank();
+      allow create: if canManageCashBank() && isValidId(categoryId) &&
+        request.resource.data.keys().hasAll(['name', 'createdByUid', 'createdByName', 'createdAt']) &&
+        request.resource.data.keys().hasOnly(['name', 'createdByUid', 'createdByName', 'createdAt']) &&
+        request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 60 &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        request.resource.data.createdByName is string && request.resource.data.createdByName.size() > 0 && request.resource.data.createdByName.size() <= 120 &&
+        request.resource.data.createdAt == request.time;
+      allow update, delete: if false;
     }
 
     match /cash_entries/{entryId} {

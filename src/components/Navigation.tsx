@@ -18,7 +18,7 @@ import {
 import { useInventory } from '../context/InventoryContext';
 import { useAuth } from '../context/AuthContext';
 
-export type ActiveTab = 'inventory' | 'recipes' | 'production' | 'sales' | 'quotations' | 'customers' | 'staff' | 'rides' | 'cashbank' | 'purchase' | 'suppliers' | 'analytics' | 'audit' | 'movements' | 'team';
+export type ActiveTab = 'inventory' | 'recipes' | 'production' | 'sales' | 'quotations' | 'customers' | 'staff' | 'rides' | 'cashbank' | 'expenses' | 'purchase' | 'suppliers' | 'analytics' | 'audit' | 'movements' | 'team';
 
 interface NavigationProps {
   activeTab: ActiveTab;
