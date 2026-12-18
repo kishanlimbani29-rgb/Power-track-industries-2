@@ -1,8 +1,9 @@
-// Custom expense types (the built-in ones — Office expense, Light bill, Rent, Gas bill, Other expenses — are in code).
+// Custom expense types, plus renames / removals of the built-in ones (Office expense, Light bill, Rent, Gas bill,
+// Other expenses live in code; a doc with their id overrides the name or hides them).
 // Collection: expense_categories. Who may use it is the same as Cash & Bank (canManageCashBank).
 
 import { useEffect, useState } from 'react';
-import { collection, doc, onSnapshot, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { collection, doc, onSnapshot, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import type { CashActor } from './useCashBank';
 import { normalizeExpenseName } from '../utils/expenseUtils';
@@ -43,4 +44,44 @@ export async function addExpenseCategory(actor: CashActor, name: string): Promis
   batch.set(ref, { name: clean, createdByUid: actor.uid, createdByName: actor.name, createdAt: serverTimestamp() });
   await batch.commit();
   return { id: ref.id, name: clean };
+}
+
+const offlineCheck = () => {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    throw new Error('No internet connection — nothing was saved. Please try again.');
+  }
+};
+
+/**
+ * Rename a type. A built-in type has no doc until it is first changed: then it is created with the built-in id.
+ * `exists` says whether a doc is already saved for this id.
+ */
+export async function renameExpenseCategory(actor: CashActor, id: string, name: string, exists: boolean): Promise<void> {
+  offlineCheck();
+  const clean = normalizeExpenseName(name);
+  if (exists) {
+    await updateDoc(doc(db, 'expense_categories', id), { name: clean });
+    return;
+  }
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'expense_categories', id), { name: clean, createdByUid: actor.uid, createdByName: actor.name, createdAt: serverTimestamp() });
+  await batch.commit();
+}
+
+/** Hide a type from Pay / Receive. Nothing is deleted: old entries keep counting under the name they were saved with. */
+export async function removeExpenseCategory(actor: CashActor, id: string, currentName: string, exists: boolean): Promise<void> {
+  offlineCheck();
+  if (exists) {
+    await updateDoc(doc(db, 'expense_categories', id), { removed: true });
+    return;
+  }
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'expense_categories', id), {
+    name: currentName,
+    removed: true,
+    createdByUid: actor.uid,
+    createdByName: actor.name,
+    createdAt: serverTimestamp(),
+  });
+  await batch.commit();
 }

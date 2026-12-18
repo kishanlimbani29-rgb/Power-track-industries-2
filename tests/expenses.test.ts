@@ -113,3 +113,32 @@ test('salary and rides ledgers come from staff and driver payments', () => {
   assert.equal(buildExpenseLedger(es, 'rides', '2026-12').rows.length, 1);
   assert.equal(buildExpenseLedger(es, 'default-rent', '2026-12').rows.length, 0);
 });
+
+test('a built-in type can be renamed or removed, custom ones too', () => {
+  const t = allExpenseTypes([
+    { id: 'default-light', name: 'Torrent' },
+    { id: 'default-gas', name: 'Gas bill', removed: true },
+    { id: 'c1', name: 'Repairs' },
+    { id: 'c2', name: 'Old', removed: true },
+  ]);
+  const names = t.map((x) => x.name);
+  assert.ok(names.includes('Torrent'));
+  assert.ok(!names.includes('Light bill'));
+  assert.ok(!names.includes('Gas bill'));
+  assert.ok(!names.includes('Old'));
+  assert.equal(t.find((x) => x.id === 'default-light')?.name, 'Torrent');
+  assert.equal(names[names.length - 1], 'Repairs');
+});
+
+test('renaming to its own name is fine, to another existing name is not', () => {
+  const t = allExpenseTypes([]);
+  assert.equal(checkNewExpenseName('rent', t, 'default-rent'), null);
+  assert.ok(checkNewExpenseName('Rent', t, 'default-light'));
+});
+
+test('a removed type keeps its old entries visible under the saved name', () => {
+  const es = [entry({ expenseId: 'default-gas', title: 'Gas bill', amount: 400 })];
+  const types2 = allExpenseTypes([{ id: 'default-gas', name: 'Gas bill', removed: true }]);
+  const rep = buildExpenseReport(es, types2, '2026-12');
+  assert.equal(rep.rows.find((r) => r.name === 'Gas bill')?.net, 400);
+});

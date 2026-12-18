@@ -231,12 +231,20 @@ export const CashBankView: React.FC = () => {
   const canSeeStaffSalary = Boolean(pAny.canViewStaffSalary);
   const canManageRides = Boolean(permissions.canManageRides);
 
-  const { accounts, entries, loaded, error } = useCashBank(canManage);
+  const { accounts, entries: rawEntries, loaded, error } = useCashBank(canManage);
   const { categories: customExpenseTypes } = useExpenseCategories(canManage);
   const expenseTypes = useMemo(
-    () => allExpenseTypes(customExpenseTypes.map((c) => ({ id: c.id, name: c.name }))),
+    () => allExpenseTypes(customExpenseTypes.map((c) => ({ id: c.id, name: c.name, removed: c.removed }))),
     [customExpenseTypes]
   );
+  // An expense that was renamed shows its new name on every line (old entries were saved with the old name)
+  const entries = useMemo(() => {
+    const names = new Map(expenseTypes.map((t) => [t.id, t.name]));
+    return rawEntries.map((e) => {
+      const n = e.expenseId ? names.get(e.expenseId) : undefined;
+      return n && n !== e.title ? { ...e, title: n } : e;
+    });
+  }, [rawEntries, expenseTypes]);
   const { rides, payments: driverPayments } = useOwnerRides(canManage && canManageRides);
   const [rawStaff, setRawStaff] = useState<{ id: string; name: string }[]>([]);
   const [staffEntries, setStaffEntries] = useState<StaffLinkedEntry[]>([]);

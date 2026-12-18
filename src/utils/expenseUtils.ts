@@ -17,22 +17,40 @@ export const DEFAULT_EXPENSE_TYPES: ExpenseType[] = [
   { id: 'default-other', name: 'Other expenses' },
 ];
 
-/** Built-in types first, then the custom ones A to Z. */
-export function allExpenseTypes(custom: ExpenseType[]): ExpenseType[] {
-  const extra = [...custom].sort((a, b) => a.name.localeCompare(b.name));
-  return [...DEFAULT_EXPENSE_TYPES, ...extra];
+export interface ExpenseTypeDoc extends ExpenseType {
+  removed?: boolean;
+}
+
+/**
+ * Built-in types first (a saved doc with the built-in id renames or removes it), then the custom ones A to Z.
+ * Removed types are left out; their old entries stay visible under the name they were saved with.
+ */
+export function allExpenseTypes(docs: ExpenseTypeDoc[]): ExpenseType[] {
+  const byId = new Map(docs.map((d) => [d.id, d]));
+  const builtIn: ExpenseType[] = [];
+  for (const t of DEFAULT_EXPENSE_TYPES) {
+    const d = byId.get(t.id);
+    if (d?.removed) continue;
+    builtIn.push({ id: t.id, name: d?.name?.trim() ? d.name : t.name });
+  }
+  const builtInIds = new Set(DEFAULT_EXPENSE_TYPES.map((t) => t.id));
+  const extra = docs
+    .filter((d) => !builtInIds.has(d.id) && !d.removed)
+    .map((d) => ({ id: d.id, name: d.name }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return [...builtIn, ...extra];
 }
 
 export const normalizeExpenseName = (name: string): string => name.trim().replace(/\s+/g, ' ');
 
 /** null when the name can be added; otherwise why not. Salary and Rides are reserved (they are automatic). */
-export function checkNewExpenseName(name: string, types: ExpenseType[]): string | null {
+export function checkNewExpenseName(name: string, types: ExpenseType[], exceptId?: string): string | null {
   const n = normalizeExpenseName(name);
   if (!n) return 'Enter a name';
   if (n.length > 60) return 'Name is too long';
   const key = n.toLowerCase();
   if (key === 'salary' || key === 'rides') return `"${n}" is already counted automatically`;
-  if (types.some((t) => t.name.trim().toLowerCase() === key)) return `"${n}" already exists`;
+  if (types.some((t) => t.id !== exceptId && t.name.trim().toLowerCase() === key)) return `"${n}" already exists`;
   return null;
 }
 

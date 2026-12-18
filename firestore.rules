@@ -930,17 +930,23 @@ service cloud.firestore {
         data.createdAt == request.time;
     }
 
-    // Custom expense types (Rent, Light bill ...). Same access as Cash & Bank.
+    // Custom expense types (Rent, Light bill ...), plus renames / removals of the built-in ones. Same access as Cash & Bank.
+    // Never deleted: a removed type is only hidden (removed == true), so old entries keep their name.
     match /expense_categories/{categoryId} {
       allow get, list: if canManageCashBank();
       allow create: if canManageCashBank() && isValidId(categoryId) &&
         request.resource.data.keys().hasAll(['name', 'createdByUid', 'createdByName', 'createdAt']) &&
-        request.resource.data.keys().hasOnly(['name', 'createdByUid', 'createdByName', 'createdAt']) &&
+        request.resource.data.keys().hasOnly(['name', 'removed', 'createdByUid', 'createdByName', 'createdAt']) &&
         request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 60 &&
+        (!('removed' in request.resource.data) || request.resource.data.removed is bool) &&
         request.resource.data.createdByUid == request.auth.uid &&
         request.resource.data.createdByName is string && request.resource.data.createdByName.size() > 0 && request.resource.data.createdByName.size() <= 120 &&
         request.resource.data.createdAt == request.time;
-      allow update, delete: if false;
+      allow update: if canManageCashBank() && isValidId(categoryId) &&
+        onlyChanges(['name', 'removed']) &&
+        request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 60 &&
+        (!('removed' in request.resource.data) || request.resource.data.removed is bool);
+      allow delete: if false;
     }
 
     match /cash_entries/{entryId} {

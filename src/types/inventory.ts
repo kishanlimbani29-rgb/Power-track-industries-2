@@ -49,6 +49,8 @@ export interface CashEntry {
 export interface ExpenseCategory {
   id: string;
   name: string;
+  /** hidden from Pay / Receive; old entries keep their name */
+  removed?: boolean;
   createdByUid?: string;
   createdByName?: string;
   createdAt?: any;
