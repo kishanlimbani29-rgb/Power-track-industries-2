@@ -4,13 +4,14 @@
 // from an expense (a refund) is taken off that row. Everything is read from Cash & Bank entries.
 
 import React, { useMemo, useState } from 'react';
-import { ChevronDown, ChevronLeft, ChevronRight, Loader2 } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Loader2 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useCashBank } from '../../hooks/useCashBank';
 import { useExpenseCategories } from '../../hooks/useExpenses';
-import { allExpenseTypes, buildExpenseReport, ExpenseRow, shiftMonth } from '../../utils/expenseUtils';
-import { fmtDayMonYear, fmtMonthLongYear, istTodayISO } from '../../utils/ridesUtils';
+import { allExpenseTypes, buildExpenseLedger, buildExpenseReport, expenseLedgerMonths, ExpenseRow, shiftMonth } from '../../utils/expenseUtils';
+import { fmtMonthLongYear, istTodayISO } from '../../utils/ridesUtils';
 import { formatINR } from '../../utils/tradeMath';
+import type { CashAccount, CashEntry } from '../../types/inventory';
 import { requestCashBankScreen } from './startScreen';
 
 const money = (n: number) => formatINR(n, Math.abs(n % 1) > 0.004);
@@ -32,11 +33,10 @@ export const ExpensesView: React.FC<{ onOpenCashBank: () => void }> = ({ onOpenC
   const today = istTodayISO();
   const thisMonth = today.slice(0, 7);
   const [month, setMonth] = useState(thisMonth);
-  const [openKey, setOpenKey] = useState<string | null>(null);
+  const [ledgerKey, setLedgerKey] = useState<string | null>(null);
 
   const types = useMemo(() => allExpenseTypes(categories.map((c) => ({ id: c.id, name: c.name }))), [categories]);
   const report = useMemo(() => buildExpenseReport(entries, types, month), [entries, types, month]);
-  const byId = useMemo(() => new Map(entries.map((e) => [e.id, e])), [entries]);
 
   if (!canManage) return null;
   if (!loaded) {
@@ -44,6 +44,22 @@ export const ExpensesView: React.FC<{ onOpenCashBank: () => void }> = ({ onOpenC
       <div className="flex items-center justify-center py-20 text-slate-400">
         <Loader2 className="w-6 h-6 animate-spin" />
       </div>
+    );
+  }
+
+  const ledgerRow = ledgerKey ? report.rows.find((r) => r.key === ledgerKey) ?? null : null;
+  if (ledgerKey) {
+    return (
+      <ExpenseLedgerPage
+        rowKey={ledgerKey}
+        name={ledgerRow?.name ?? 'Expense'}
+        kind={ledgerRow?.kind ?? 'type'}
+        entries={entries}
+        accounts={accounts}
+        thisMonth={thisMonth}
+        startMonth={month}
+        onBack={() => setLedgerKey(null)}
+      />
     );
   }
 
@@ -90,7 +106,6 @@ export const ExpensesView: React.FC<{ onOpenCashBank: () => void }> = ({ onOpenC
               aria-label="Previous month"
               onClick={() => {
                 setMonth(shiftMonth(month, -1));
-                setOpenKey(null);
               }}
               className="w-10 h-10 rounded-xl border border-slate-200 bg-white flex items-center justify-center cursor-pointer"
             >
@@ -103,7 +118,6 @@ export const ExpensesView: React.FC<{ onOpenCashBank: () => void }> = ({ onOpenC
               disabled={month >= thisMonth}
               onClick={() => {
                 setMonth(shiftMonth(month, 1));
-                setOpenKey(null);
               }}
               className="w-10 h-10 rounded-xl border border-slate-200 bg-white flex items-center justify-center cursor-pointer disabled:opacity-40 disabled:cursor-default"
             >
@@ -128,17 +142,12 @@ export const ExpensesView: React.FC<{ onOpenCashBank: () => void }> = ({ onOpenC
 
         <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden lg:order-1">
           {report.rows.map((r, i) => {
-            const open = openKey === r.key;
-            const rowEntries = r.entryIds
-              .map((id) => byId.get(id))
-              .filter((e): e is NonNullable<typeof e> => Boolean(e))
-              .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
             return (
               <div key={r.key} className="border-b border-slate-100 last:border-b-0">
                 <button
                   type="button"
-                  onClick={() => setOpenKey(open ? null : r.key)}
-                  aria-expanded={open}
+                  onClick={() => setLedgerKey(r.key)}
+                  aria-label={`Open ${r.name} ledger`}
                   className="w-full text-left px-3.5 py-3 flex items-center gap-3 cursor-pointer hover:bg-slate-50"
                 >
                   <div className={`w-9 h-9 rounded-[10px] shrink-0 flex items-center justify-center text-sm font-bold ${AVATARS[i % AVATARS.length]}`}>
@@ -158,31 +167,8 @@ export const ExpensesView: React.FC<{ onOpenCashBank: () => void }> = ({ onOpenC
                     <div className="font-mono text-[15px] font-bold text-slate-900">{money(r.net)}</div>
                     <div className="text-xs text-slate-500">{r.share}%</div>
                   </div>
-                  <ChevronDown className={`w-4 h-4 text-slate-400 shrink-0 transition-transform ${open ? 'rotate-180' : ''}`} />
+                  <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
                 </button>
-                {open && (
-                  <div className="px-3.5 pb-3 bg-slate-50/60">
-                    {rowEntries.length === 0 ? (
-                      <div className="text-xs text-slate-500 py-2">No entries in {monthLabel}</div>
-                    ) : (
-                      rowEntries.map((e) => (
-                        <div key={e.id} className="flex items-baseline gap-2 py-1.5 border-t border-slate-100 first:border-t-0">
-                          <div className="flex-1 min-w-0">
-                            <div className="text-[13px] font-semibold text-slate-800 truncate">
-                              {fmtDayMonYear(e.date).replace(/ \d{4}$/, '')}
-                              {r.kind !== 'type' || e.note ? ` · ${r.kind !== 'type' ? e.title : e.note}` : ''}
-                            </div>
-                            <div className="text-[11px] text-slate-500 truncate">{accounts.find((a) => a.id === e.accountId)?.name || ''}</div>
-                          </div>
-                          <div className={`font-mono text-[13px] font-bold ${e.kind === 'in' ? 'text-emerald-700' : 'text-slate-900'}`}>
-                            {e.kind === 'in' ? '+' : ''}
-                            {money(e.amount)}
-                          </div>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                )}
               </div>
             );
           })}
@@ -193,6 +179,109 @@ export const ExpensesView: React.FC<{ onOpenCashBank: () => void }> = ({ onOpenC
           No expenses in {monthLabel}.
         </div>
       )}
+    </div>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// One expense as a ledger (same look as an account statement in Cash & Bank)
+// ---------------------------------------------------------------------------
+
+const ExpenseLedgerPage: React.FC<{
+  rowKey: string;
+  name: string;
+  kind: ExpenseRow['kind'];
+  entries: CashEntry[];
+  accounts: CashAccount[];
+  thisMonth: string;
+  startMonth: string;
+  onBack: () => void;
+}> = ({ rowKey, name, kind, entries, accounts, thisMonth, startMonth, onBack }) => {
+  const months = useMemo(() => expenseLedgerMonths(entries, rowKey, thisMonth), [entries, rowKey, thisMonth]);
+  const [month, setMonth] = useState(months.includes(startMonth) ? startMonth : thisMonth);
+  const led = useMemo(() => buildExpenseLedger(entries, rowKey, month), [entries, rowKey, month]);
+  const cards: [string, string, string][] = [
+    ['PAID', money(led.paid), 'text-rose-600'],
+    ['RECEIVED', money(led.received), 'text-emerald-700'],
+    ['NET', money(led.net), ''],
+  ];
+  return (
+    <div className="max-w-3xl mx-auto pb-24 space-y-3">
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={onBack}
+          aria-label="Back"
+          className="w-11 h-11 rounded-xl border border-slate-200 bg-white flex items-center justify-center cursor-pointer"
+        >
+          <ChevronLeft className="w-5 h-5" />
+        </button>
+        <div className="flex-1 min-w-0">
+          <h2 className="text-lg font-bold text-slate-900 truncate">{name}</h2>
+          <div className="text-xs text-slate-500">{kind === 'salary' ? 'Staff payments' : kind === 'rides' ? 'Driver payments' : 'Expense'}</div>
+        </div>
+      </div>
+      <select
+        value={month}
+        onChange={(e) => setMonth(e.target.value)}
+        aria-label="Month"
+        className="w-full h-11 rounded-xl border border-slate-200 bg-white px-3 text-sm font-semibold"
+      >
+        {months.map((m) => (
+          <option key={m} value={m}>
+            {fmtMonthLongYear(m)}
+          </option>
+        ))}
+      </select>
+      <div className="grid grid-cols-3 gap-2">
+        {cards.map(([l, v, c]) => (
+          <div key={l} className="bg-white border border-slate-200 rounded-xl p-2.5">
+            <div className="text-[10px] font-bold tracking-wider text-slate-500">{l}</div>
+            <div className={`font-mono text-xs font-bold mt-1 ${c}`}>{v}</div>
+          </div>
+        ))}
+      </div>
+      <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+        <table className="w-full text-xs">
+          <thead>
+            <tr className="bg-slate-100 text-[10px] tracking-wider text-slate-500">
+              <th className="text-left p-2">DATE</th>
+              <th className="text-left p-2">DETAIL</th>
+              <th className="text-right p-2">PAID</th>
+              <th className="text-right p-2">RECD</th>
+              <th className="text-right p-2">TOTAL</th>
+            </tr>
+          </thead>
+          <tbody>
+            {led.rows.length === 0 && (
+              <tr>
+                <td colSpan={5} className="p-4 text-center text-slate-500">
+                  No entries in {fmtMonthLongYear(month)}
+                </td>
+              </tr>
+            )}
+            {led.rows.map(({ entry, balance }) => {
+              const detail = kind === 'type' ? entry.note || (entry.kind === 'in' ? 'Money received' : 'Paid') : entry.title;
+              return (
+                <tr key={entry.id} className="border-t border-slate-100 align-top">
+                  <td className="p-2">{entry.date.slice(8)}</td>
+                  <td className="p-2">
+                    <div className="font-bold text-[12px]">{detail}</div>
+                    <div className="text-[11px] text-slate-500">{accounts.find((a) => a.id === entry.accountId)?.name || ''}</div>
+                  </td>
+                  <td className="p-2 text-right font-mono text-rose-600">{entry.kind === 'out' ? money(entry.amount) : '–'}</td>
+                  <td className="p-2 text-right font-mono text-emerald-700">{entry.kind === 'in' ? money(entry.amount) : '–'}</td>
+                  <td className="p-2 text-right font-mono font-bold">{money(balance)}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+        <div className="flex justify-between p-3 bg-slate-100 border-t border-slate-200 text-xs">
+          <b>Total · {fmtMonthLongYear(month)}</b>
+          <b className="font-mono">{money(led.net)}</b>
+        </div>
+      </div>
     </div>
   );
 };

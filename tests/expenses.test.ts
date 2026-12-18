@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   allExpenseTypes,
+  buildExpenseLedger,
   buildExpenseReport,
+  expenseLedgerMonths,
   checkNewExpenseName,
   DEFAULT_EXPENSE_TYPES,
   shiftMonth,
@@ -84,4 +86,30 @@ test('shiftMonth crosses years', () => {
   assert.equal(shiftMonth('2026-01', -1), '2025-12');
   assert.equal(shiftMonth('2026-12', 1), '2027-01');
   assert.equal(shiftMonth('2026-12', 0), '2026-12');
+});
+
+test('ledger lists one expense with a running total and takes refunds off', () => {
+  const es = [
+    entry({ expenseId: 'default-rent', date: '2026-12-05', amount: 1000, note: 'Dec rent' }),
+    entry({ expenseId: 'default-rent', date: '2026-12-09', amount: 300, kind: 'in', note: 'Refund' }),
+    entry({ expenseId: 'default-light', date: '2026-12-06', amount: 500 }),
+    entry({ expenseId: 'default-rent', date: '2026-11-05', amount: 900 }),
+  ];
+  const led = buildExpenseLedger(es, 'default-rent', '2026-12');
+  assert.deepEqual(led.rows.map((r) => r.balance), [1000, 700]);
+  assert.equal(led.paid, 1000);
+  assert.equal(led.received, 300);
+  assert.equal(led.net, 700);
+  assert.deepEqual(expenseLedgerMonths(es, 'default-rent', '2026-12'), ['2026-12', '2026-11']);
+});
+
+test('salary and rides ledgers come from staff and driver payments', () => {
+  const es = [
+    entry({ linkType: 'staff_payment', title: 'Rakesh', amount: 5000 }),
+    entry({ linkType: 'driver_payment', title: 'Ramu', amount: 700 }),
+    entry({ linkType: 'customer_payment', kind: 'in', amount: 99 }),
+  ];
+  assert.equal(buildExpenseLedger(es, 'salary', '2026-12').net, 5000);
+  assert.equal(buildExpenseLedger(es, 'rides', '2026-12').rows.length, 1);
+  assert.equal(buildExpenseLedger(es, 'default-rent', '2026-12').rows.length, 0);
 });

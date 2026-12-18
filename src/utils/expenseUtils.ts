@@ -122,3 +122,49 @@ export function shiftMonth(month: string, delta: number): string {
   const nm = (idx % 12) + 1;
   return `${ny}-${String(nm).padStart(2, '0')}`;
 }
+
+/** Every Cash & Bank entry that belongs to one expense row (all months), oldest first. */
+export function entriesForExpense(entries: CashEntry[], key: string): CashEntry[] {
+  const mine = entries.filter((e) => {
+    if (e.linkType === 'staff_payment') return key === 'salary' && e.kind === 'out';
+    if (e.linkType === 'driver_payment') return key === 'rides' && e.kind === 'out';
+    return key !== 'salary' && key !== 'rides' && e.expenseId === key;
+  });
+  return mine.sort((a, b) => (a.date === b.date ? 0 : a.date < b.date ? -1 : 1));
+}
+
+export interface ExpenseLedger {
+  month: string;
+  rows: { entry: CashEntry; balance: number }[];
+  paid: number;
+  received: number;
+  /** paid minus received for the month */
+  net: number;
+}
+
+/** One month of an expense as a ledger: each entry with the running total for the month. */
+export function buildExpenseLedger(entries: CashEntry[], key: string, month: string): ExpenseLedger {
+  let run = 0;
+  let paid = 0;
+  let received = 0;
+  const rows = entriesForExpense(entries, key)
+    .filter((e) => e.date.startsWith(month))
+    .map((entry) => {
+      if (entry.kind === 'out') {
+        paid += entry.amount;
+        run += entry.amount;
+      } else {
+        received += entry.amount;
+        run -= entry.amount;
+      }
+      return { entry, balance: r2(run) };
+    });
+  return { month, rows, paid: r2(paid), received: r2(received), net: r2(paid - received) };
+}
+
+/** Months that have entries for this expense plus the current one, newest first. */
+export function expenseLedgerMonths(entries: CashEntry[], key: string, currentMonth: string): string[] {
+  const set = new Set<string>([currentMonth]);
+  for (const e of entriesForExpense(entries, key)) set.add(e.date.slice(0, 7));
+  return [...set].sort().reverse();
+}
